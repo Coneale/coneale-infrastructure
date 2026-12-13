@@ -24,6 +24,9 @@ _BEEPER_DESTINATION = "ubuntu@10.0.1.152"
 _BEEPER_KEY = Path(os.environ.get("CONEALE_BEEPER_SSH_KEY", "/etc/personal-ai/beeper_cli_key"))
 _BEEPER_KNOWN_HOSTS = Path(os.environ.get("CONEALE_BEEPER_SSH_KNOWN_HOSTS", "/etc/personal-ai/beeper_known_hosts"))
 _BEEPER_EXECUTOR_MAX = 10 * 1024 * 1024
+_BEEPER_READ_TIMEOUT_TOOLS = _BEEPER_READ_TOOLS
+_BEEPER_SSH_TIMEOUT_SECONDS = 90
+_BEEPER_QUICK_TIMEOUT_SECONDS = 70
 
 BOX_PROBES = frozenset({"hostname", "uptime", "uname -m", "free -m"})
 
@@ -89,7 +92,11 @@ def _call_beeper_cli(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
             _BEEPER_DESTINATION]
     try:
         result = subprocess.run(argv, input=encoded, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=70, check=False,
+                                stderr=subprocess.DEVNULL,
+                                timeout=(_BEEPER_SSH_TIMEOUT_SECONDS
+                                         if tool in _BEEPER_READ_TIMEOUT_TOOLS
+                                         else _BEEPER_QUICK_TIMEOUT_SECONDS),
+                                check=False,
                                 env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8"})
     except subprocess.TimeoutExpired:
         raise RuntimeError("Oracle Beeper operation timed out") from None

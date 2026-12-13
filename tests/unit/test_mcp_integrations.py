@@ -60,7 +60,20 @@ def test_cli_read_uses_fixed_ssh_target_and_json_stdin(monkeypatch, tmp_path):
     assert "-i" in argv and str(integrations._BEEPER_KEY) in argv
     assert "send" not in argv and "--target" not in argv
     assert kwargs["input"] == b'{"tool":"get_accounts","arguments":{}}'
-    assert kwargs["timeout"] == 70 and kwargs["stderr"] is integrations.subprocess.DEVNULL
+    assert kwargs["timeout"] == integrations._BEEPER_SSH_TIMEOUT_SECONDS
+    assert kwargs["stderr"] is integrations.subprocess.DEVNULL
+
+
+def test_beeper_reads_get_a_bounded_ssh_window(monkeypatch, tmp_path):
+    monkeypatch.setattr(integrations, "_BEEPER_KEY", tmp_path / "key")
+    monkeypatch.setattr(integrations, "_BEEPER_KNOWN_HOSTS", tmp_path / "known_hosts")
+    integrations._BEEPER_KEY.write_text("fixture")
+    integrations._BEEPER_KNOWN_HOSTS.write_text("fixture")
+    calls = []
+    monkeypatch.setattr(integrations.subprocess, "run", lambda argv, **kwargs: calls.append(kwargs) or
+                        SimpleNamespace(returncode=0, stdout=b'{"ok":true,"result":{"messages":[]}}'))
+    integrations._call_beeper_cli("list_messages", {"chat_id": "chat-1", "limit": 20})
+    assert calls[0]["timeout"] == integrations._BEEPER_SSH_TIMEOUT_SECONDS
 
 
 def test_cli_read_rejects_shell_or_unknown_tool_before_ssh(monkeypatch):

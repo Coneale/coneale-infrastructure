@@ -47,6 +47,30 @@ def test_manifest_backed_read_surface_and_group_message_targeting():
     assert "--account=whatsapp" in contact_args and contact_args[-2:] == ["--", "Alice"]
 
 
+def test_slow_history_and_attachment_reads_have_aligned_bounded_timeouts(monkeypatch):
+    for tool, arguments in (
+        ("list_messages", {"chat_id": "chat-1", "limit": 20}),
+        ("search_messages", {"query": "lecture", "limit": 10}),
+        ("download_attachment", {"url": "mxc://beeper/media-1"}),
+    ):
+        argv = m.command(tool, arguments)
+        assert "--timeout=75s" in argv
+
+    quick = m.command("get_accounts", {})
+    assert "--timeout=75s" in quick
+    write = m.command("send_message", {
+        "chat_id": "chat-1", "text": "hello", "request_id": str(uuid.uuid4()),
+    })
+    assert "--timeout=55s" in write
+
+    monkeypatch.setattr(m, "_cli_path", lambda: "/fixed/beeper")
+    observed = []
+    monkeypatch.setattr(m, "_run", lambda argv, timeout=60, **kwargs: observed.append(timeout) or b"{}")
+    result = m.execute("list_messages", {"chat_id": "chat-1", "limit": 20})
+    assert observed == [80]
+    assert result == {"tool": "list_messages", "result": {}}
+
+
 def test_normal_mutations_are_write_scoped_and_idempotency_bound():
     rid = str(uuid.uuid4())
     assert "--reply-to=parent" in m.command("send_message", {

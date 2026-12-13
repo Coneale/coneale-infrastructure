@@ -24,6 +24,8 @@ Oracle Beeper is the authoritative messaging source. Coneale calls the installed
 
 The supported command inventory was inspected with `beeper man --json` and command-specific `--help` on the installed 0.6.4 CLI. Global flags follow the command path, for example `beeper accounts list --target=coneale-tasks --json --read-only`; placing `--target` before `accounts list` is invalid and caused the observed timeout. The adapter maps structured requests to fixed argv and never invokes a shell. Group chat IDs are valid targets for reading, replying, and attachments. The shared skill at `pai_mcp/shared_skills/beeper-cli/SKILL.md` documents client-facing routes and recipient disambiguation.
 
+Read operations use a bounded 75-second Beeper CLI timeout, 80-second CLI-process ceiling, and 90-second controller SSH ceiling. Writes retain their existing 55/60/70-second limits and idempotency behavior. This accommodates observed slow authenticated reads without leaving requests unbounded. A timeout is reported as incomplete; it must not be treated as a successful retrieval or used to automatically replay a write.
+
 The CLI uses its existing target session. If an operation returns unauthorized, do not repeat OAuth, log out, re-enroll, or copy another application's credential. Report the sanitized authorization result for owner review.
 
 ## Verification before production use

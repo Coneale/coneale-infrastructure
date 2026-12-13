@@ -28,6 +28,10 @@ TARGET = "coneale-tasks"
 MAX_REQUEST = 10 * 1024 * 1024
 MAX_RESULT = 9 * 1024 * 1024
 MAX_FILE = 6 * 1024 * 1024
+# Authenticated read calls against the headless server can be slow. Keep one
+# explicit upper bound for all reads while leaving writes on their existing
+# wait/idempotency window.
+READ_TIMEOUT_SECONDS = 75
 READ_TOOLS = frozenset({
     "get_accounts", "show_account", "list_chats", "get_chat", "search_chats",
     "list_messages", "search_messages", "get_message", "message_context",
@@ -90,7 +94,8 @@ def command(tool: str, args: dict[str, Any]) -> list[str]:
         raise RequestError("forbidden", "Beeper command is not allowlisted")
     # In the installed CLI v0.6.4 global options are parsed after the command
     # path (the command manifest examples use `accounts list --json`).
-    common = ["--target=" + TARGET, "--json", "--quiet", "--timeout=55s"]
+    cli_timeout = READ_TIMEOUT_SECONDS if readonly else 55
+    common = ["--target=" + TARGET, "--json", "--quiet", f"--timeout={cli_timeout}s"]
     if readonly:
         common.append("--read-only")
     if tool == "get_accounts":
@@ -173,7 +178,7 @@ def command(tool: str, args: dict[str, Any]) -> list[str]:
             raise RequestError("invalid_argument", "Only Beeper media URLs are accepted")
         # The media command streams bytes to stdout; see run() for binary handling.
         return ["media", "download", url, "--out", "-", "--target=" + TARGET,
-                "--quiet", "--read-only", "--timeout=55s"]
+                "--quiet", "--read-only", f"--timeout={READ_TIMEOUT_SECONDS}s"]
     if tool == "send_message":
         _only(args, {"chat_id", "text", "reply_to", "request_id"})
         _require_request_id(args)
@@ -359,8 +364,9 @@ def execute(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(args, dict):
         raise RequestError("invalid_argument", "arguments must be an object")
     argv = command(tool, args)
+    read_timeout = READ_TIMEOUT_SECONDS + 5 if tool in READ_TOOLS else 60
     if tool == "download_attachment":
-        raw = _run(argv, timeout=60, binary=True)
+        raw = _run(argv, timeout=read_timeout, binary=True)
         return {"mime_type": "application/octet-stream", "byte_length": len(raw),
                 "content_base64": base64.b64encode(raw).decode("ascii")}
     if tool in WRITE_TOOLS:
@@ -402,7 +408,7 @@ def execute(tool: str, args: dict[str, Any]) -> dict[str, Any]:
                     os.unlink(upload_path)
                 except FileNotFoundError:
                     pass
-    data = json.loads(_run(argv, timeout=60))
+    data = json.loads(_run(argv, timeout=read_timeout))
     return {"tool": tool, "result": data}
 
 
