@@ -16,9 +16,10 @@ SERVICES = {
     "box": ("https://mcp.box.simular.ai/mcp", "PAI_BOX_MCP_TOKEN", "box:read", frozenset({"box_list"})),
 }
 
-_BEEPER_READ_TOOLS = frozenset({"get_accounts", "get_chat", "search_chats", "search_messages",
-                                 "list_messages", "search_contacts", "download_attachment"})
-_BEEPER_WRITE_TOOLS = frozenset({"send_message", "upload_file"})
+# Keep the OAuth-scoped registry aligned with the actual fixed-argv adapter.
+# Importing these names does not execute the CLI or load any credentials.
+from integrations.beeper.cli_executor import READ_TOOLS as _BEEPER_READ_TOOLS
+from integrations.beeper.cli_executor import WRITE_TOOLS as _BEEPER_WRITE_TOOLS
 _BEEPER_DESTINATION = "ubuntu@10.0.1.152"
 _BEEPER_KEY = Path(os.environ.get("CONEALE_BEEPER_SSH_KEY", "/etc/personal-ai/beeper_cli_key"))
 _BEEPER_KNOWN_HOSTS = Path(os.environ.get("CONEALE_BEEPER_SSH_KNOWN_HOSTS", "/etc/personal-ai/beeper_known_hosts"))

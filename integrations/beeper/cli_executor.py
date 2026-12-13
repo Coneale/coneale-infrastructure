@@ -28,9 +28,19 @@ TARGET = "coneale-tasks"
 MAX_REQUEST = 10 * 1024 * 1024
 MAX_RESULT = 9 * 1024 * 1024
 MAX_FILE = 6 * 1024 * 1024
-READ_TOOLS = frozenset({"get_accounts", "get_chat", "search_chats", "search_messages",
-                        "list_messages", "search_contacts", "download_attachment"})
-WRITE_TOOLS = frozenset({"send_message", "upload_file"})
+READ_TOOLS = frozenset({
+    "get_accounts", "show_account", "list_chats", "get_chat", "search_chats",
+    "list_messages", "search_messages", "get_message", "message_context",
+    "list_contacts", "search_contacts", "get_contact", "download_attachment",
+})
+# Ordinary conversation operations are available to clients explicitly granted
+# beeper:write. Account/profile/authentication changes and destructive deletion
+# remain outside this surface.
+WRITE_TOOLS = frozenset({
+    "start_chat", "send_message", "upload_file", "send_reaction", "edit_message",
+    "archive_chat", "unarchive_chat", "pin_chat", "unpin_chat", "mute_chat",
+    "unmute_chat", "mark_read", "mark_unread", "set_priority",
+})
 IDEMPOTENCY_DB = Path.home() / ".local/state/coneale/beeper-cli-operations.sqlite3"
 
 
@@ -86,6 +96,22 @@ def command(tool: str, args: dict[str, Any]) -> list[str]:
     if tool == "get_accounts":
         _only(args, set())
         return ["accounts", "list", *common]
+    if tool == "show_account":
+        _only(args, {"account"})
+        return ["accounts", "show", _string(args.get("account"), "account", maximum=256), *common]
+    if tool == "list_chats":
+        _only(args, {"limit", "account", "archived", "pinned", "muted", "unread", "low_priority"})
+        out = ["chats", "list", "--limit=" + str(_limit(args.get("limit"))), *common]
+        if args.get("account") is not None:
+            out.append("--account=" + _string(args["account"], "account", maximum=256))
+        for key, flag in (("archived", "--archived"), ("pinned", "--pinned"),
+                          ("muted", "--muted"), ("unread", "--unread"),
+                          ("low_priority", "--low-priority")):
+            if args.get(key) is True:
+                out.append(flag)
+            elif args.get(key) is False:
+                out.append("--no-" + flag[2:])
+        return out
     if tool == "get_chat":
         _only(args, {"chat_id"})
         return ["chats", "show", "--chat=" + _string(args.get("chat_id"), "chat_id"), *common]
@@ -116,6 +142,30 @@ def command(tool: str, args: dict[str, Any]) -> list[str]:
         _only(args, {"query", "limit"})
         return ["contacts", "search", *common, "--limit=" + str(_limit(args.get("limit"))),
                 "--", _string(args.get("query"), "query", maximum=300)]
+    if tool == "list_contacts":
+        _only(args, {"limit", "account", "query"})
+        out = ["contacts", "list", "--limit=" + str(_limit(args.get("limit"))), *common]
+        if args.get("account") is not None:
+            out.append("--account=" + _string(args["account"], "account", maximum=256))
+        if args.get("query") is not None:
+            out.extend(["--", _string(args["query"], "query", maximum=300)])
+        return out
+    if tool == "get_contact":
+        _only(args, {"contact_id", "account"})
+        out = ["contacts", "show", _string(args.get("contact_id"), "contact_id", maximum=512), *common]
+        if args.get("account") is not None:
+            out.append("--account=" + _string(args["account"], "account", maximum=256))
+        return out
+    if tool == "get_message":
+        _only(args, {"chat_id", "message_id"})
+        return ["messages", "show", "--chat=" + _string(args.get("chat_id"), "chat_id"),
+                "--id=" + _string(args.get("message_id"), "message_id"), *common]
+    if tool == "message_context":
+        _only(args, {"chat_id", "message_id", "before", "after"})
+        before, after = _limit(args.get("before"), 10), _limit(args.get("after"), 10)
+        return ["messages", "context", "--chat=" + _string(args.get("chat_id"), "chat_id"),
+                "--id=" + _string(args.get("message_id"), "message_id"),
+                "--before=" + str(before), "--after=" + str(after), *common]
     if tool == "download_attachment":
         _only(args, {"url"})
         url = _string(args.get("url"), "attachment URL", maximum=2048)
@@ -126,8 +176,7 @@ def command(tool: str, args: dict[str, Any]) -> list[str]:
                 "--quiet", "--read-only", "--timeout=55s"]
     if tool == "send_message":
         _only(args, {"chat_id", "text", "reply_to", "request_id"})
-        _string(args.get("request_id"), "request_id", maximum=36)
-        _uuid(args["request_id"])
+        _require_request_id(args)
         if not isinstance(args.get("text"), str) or not args["text"].strip() or len(args["text"]) > 8000 or "\x00" in args["text"]:
             raise RequestError("invalid_argument", "Message text must be 1–8000 characters")
         out = ["send", "text", "--to=" + _string(args.get("chat_id"), "chat_id"),
@@ -135,10 +184,52 @@ def command(tool: str, args: dict[str, Any]) -> list[str]:
         if args.get("reply_to") is not None:
             out.append("--reply-to=" + _string(args["reply_to"], "reply_to"))
         return out
+    if tool == "start_chat":
+        _only(args, {"user", "account", "title", "request_id"})
+        _require_request_id(args)
+        out = ["chats", "start", _string(args.get("user"), "user", maximum=512), *common]
+        if args.get("account") is not None:
+            out.append("--account=" + _string(args["account"], "account", maximum=256))
+        if args.get("title") is not None:
+            out.append("--title=" + _string(args["title"], "title", maximum=180))
+        return out
+    if tool == "send_reaction":
+        _only(args, {"chat_id", "message_id", "reaction", "request_id"})
+        _require_request_id(args)
+        return ["send", "react", "--to=" + _string(args.get("chat_id"), "chat_id"),
+                "--id=" + _string(args.get("message_id"), "message_id"),
+                "--reaction=" + _string(args.get("reaction"), "reaction", maximum=128),
+                *common]
+    if tool == "edit_message":
+        _only(args, {"chat_id", "message_id", "text", "request_id"})
+        _require_request_id(args)
+        text = args.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > 8000 or "\x00" in text:
+            raise RequestError("invalid_argument", "Edited message text must be 1–8000 characters")
+        return ["messages", "edit", "--chat=" + _string(args.get("chat_id"), "chat_id"),
+                "--id=" + _string(args.get("message_id"), "message_id"), "--message=" + text, *common]
+    if tool in {"archive_chat", "unarchive_chat", "pin_chat", "unpin_chat", "mute_chat",
+                "unmute_chat", "mark_read", "mark_unread"}:
+        _only(args, {"chat_id", "request_id"})
+        _require_request_id(args)
+        command_name = {
+            "archive_chat": ("chats", "archive"), "unarchive_chat": ("chats", "unarchive"),
+            "pin_chat": ("chats", "pin"), "unpin_chat": ("chats", "unpin"),
+            "mute_chat": ("chats", "mute"), "unmute_chat": ("chats", "unmute"),
+            "mark_read": ("chats", "mark-read"), "mark_unread": ("chats", "mark-unread"),
+        }[tool]
+        return [*command_name, "--chat=" + _string(args.get("chat_id"), "chat_id"), *common]
+    if tool == "set_priority":
+        _only(args, {"chat_id", "level", "request_id"})
+        _require_request_id(args)
+        level = args.get("level")
+        if level not in {"inbox", "low"}:
+            raise RequestError("invalid_argument", "level must be inbox or low")
+        return ["chats", "priority", "--chat=" + _string(args.get("chat_id"), "chat_id"),
+                "--level=" + level, *common]
     if tool == "upload_file":
         _only(args, {"chat_id", "filename", "content_base64", "mime_type", "caption", "request_id"})
-        _string(args.get("request_id"), "request_id", maximum=36)
-        _uuid(args["request_id"])
+        _require_request_id(args)
         name = Path(_string(args.get("filename"), "filename", maximum=180)).name
         if name in {"", ".", ".."}:
             raise RequestError("invalid_argument", "Invalid filename")
@@ -171,6 +262,12 @@ def _uuid(value: str) -> None:
         uuid.UUID(value)
     except (ValueError, TypeError, AttributeError):
         raise RequestError("invalid_argument", "request_id must be a UUID") from None
+
+
+def _require_request_id(args: dict[str, Any]) -> str:
+    value = _string(args.get("request_id"), "request_id", maximum=36)
+    _uuid(value)
+    return value
 
 
 def _request_hash(tool: str, args: dict[str, Any]) -> str:
@@ -266,54 +363,55 @@ def execute(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         raw = _run(argv, timeout=60, binary=True)
         return {"mime_type": "application/octet-stream", "byte_length": len(raw),
                 "content_base64": base64.b64encode(raw).decode("ascii")}
-    if tool == "send_message":
+    if tool in WRITE_TOOLS:
+        request_id = _require_request_id(args)
         cached, prior, db = _begin_idempotent(tool, args)
         if cached:
             return {**prior, "duplicate_request": True}
+        upload_path = None
         try:
+            if tool == "upload_file":
+                content = base64.b64decode(args["content_base64"], validate=True)
+                fd, upload_path = tempfile.mkstemp(prefix="coneale-beeper-upload-")
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(content)
+                argv = _command_for_upload(argv, upload_path)
             data = json.loads(_run(argv, timeout=60))
-            result = {"accepted": True, "tool": tool, "status": "sent",
-                      "chat_id": args["chat_id"], "message_id": data.get("messageID") or data.get("id")}
-            _finish_idempotent(db, args["request_id"], "completed", result)
+            result = {"accepted": True, "tool": tool,
+                      "status": "sent" if tool in {"send_message", "upload_file", "send_reaction"} else "completed"}
+            chat_id = args.get("chat_id")
+            if isinstance(chat_id, str):
+                result["chat_id"] = chat_id
+            message_id = data.get("messageID") or data.get("id")
+            if isinstance(message_id, (str, int)):
+                result["message_id"] = str(message_id)
+            chat = data.get("chat") or data.get("chatID")
+            if isinstance(chat, (str, int)) and tool == "start_chat":
+                result["chat_id"] = str(chat)
+            if tool == "upload_file":
+                result["filename"] = Path(args["filename"]).name
+            _finish_idempotent(db, request_id, "completed", result)
             return result
         except BaseException:
-            _finish_idempotent(db, args["request_id"], "uncertain")
-            raise
-    if tool == "upload_file":
-        content = base64.b64decode(args["content_base64"], validate=True)
-        cached, prior, db = _begin_idempotent(tool, args)
-        if cached:
-            return {**prior, "duplicate_request": True}
-        fd, path = tempfile.mkstemp(prefix="coneale-beeper-upload-")
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(content)
-            send_argv = _command_for_upload(command(tool, args), path)
-            data = json.loads(_run(send_argv, timeout=60))
-            result = {"accepted": True, "tool": tool, "status": "sent", "chat_id": args["chat_id"],
-                      "filename": Path(args["filename"]).name,
-                      "message_id": data.get("messageID") or data.get("id")}
-            _finish_idempotent(db, args["request_id"], "completed", result)
-            return result
-        except BaseException:
-            _finish_idempotent(db, args["request_id"], "uncertain")
+            _finish_idempotent(db, request_id, "uncertain")
             raise
         finally:
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
+            if upload_path:
+                try:
+                    os.unlink(upload_path)
+                except FileNotFoundError:
+                    pass
     data = json.loads(_run(argv, timeout=60))
     return {"tool": tool, "result": data}
 
 
 def _command_for_upload(argv: list[str], path: str) -> list[str]:
-    # Replace the absent file argument with the private temporary path.
+    # Replace the absent file argument; _run() adds the CLI executable itself.
     marker = "--file=__CONEALE_PRIVATE_UPLOAD__"
     if argv.count(marker) != 1:
         raise RequestError("invalid_argument", "Upload command could not be constructed")
-    return [_cli_path(), *("--file=" + path if item == marker else item for item in argv)]
+    return ["--file=" + path if item == marker else item for item in argv]
 
 
 def main() -> int:

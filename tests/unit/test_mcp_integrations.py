@@ -27,15 +27,12 @@ def test_oracle_beeper_is_opt_in_and_has_separate_read_write_scopes(monkeypatch)
     monkeypatch.setattr(integrations, "_beeper_executor_ready", lambda: False)
     assert available_integrations({"beeper:read"}) == {"integrations": [{
         "name": "beeper", "configured": False, "transport": "restricted-oracle-cli",
-        "allowed_tools": sorted({"get_accounts", "search_chats", "get_chat",
-                                  "search_messages", "list_messages", "download_attachment",
-                                  "search_contacts"}), "status": "executor_not_installed",
+        "allowed_tools": sorted(integrations._BEEPER_READ_TOOLS), "status": "executor_not_installed",
     }]}
     write_tools = set(available_integrations({"beeper:read", "beeper:write"})["integrations"][0]["allowed_tools"])
-    assert {"send_message", "upload_file"} <= write_tools
-    assert "edit_message" not in write_tools and "start_chat" not in write_tools
+    assert integrations._BEEPER_WRITE_TOOLS <= write_tools
     write_only = available_integrations({"beeper:write"})["integrations"][0]["allowed_tools"]
-    assert "send_message" in write_only
+    assert set(write_only) == set(integrations._BEEPER_WRITE_TOOLS)
     assert "get_accounts" not in write_only
     with pytest.raises(PermissionError):
         asyncio.run(call_beeper_write("send_message", {"chat_id": "fixture"}, {"nodes:admin"}))

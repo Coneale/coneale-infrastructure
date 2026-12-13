@@ -682,8 +682,8 @@ def list_integrations() -> dict[str, Any]:
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def read_integration(integration: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Invoke an allowlisted read-only upstream MCP tool, without Hermes inference.
-    Use list_integrations first. Do not use this tool to send messages or execute commands."""
+    """Invoke an allowlisted read-only Oracle Beeper CLI or upstream MCP operation.
+    Use list_integrations first. This route cannot send messages or change chats."""
     identity = await asyncio.to_thread(client_capabilities)
     if integration.startswith("custom-"):
         return await call_custom_integration(identity,integration,tool,arguments)
@@ -694,9 +694,9 @@ async def read_integration(integration: str, tool: str, arguments: dict[str, Any
 async def write_integration(integration: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """Invoke an allowlisted Oracle Beeper write action.
 
-    Requires an owner-issued beeper:write scope and the separate upstream
-    Beeper grant. The external client cannot add this scope to itself. Keep the
-    client confirmation UI enabled for messaging and chat changes.
+    Requires the client's independently owner-issued beeper:write scope. The
+    external client cannot add this scope to itself. Keep client confirmation
+    enabled for messaging and chat changes.
     """
     if integration != "beeper":
         raise PermissionError("Only Oracle Beeper supports write operations")

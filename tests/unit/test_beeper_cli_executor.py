@@ -31,6 +31,62 @@ def test_write_arguments_have_a_single_private_file_placeholder():
     m._cli_path = lambda: "/fixed/beeper"
     actual = m._command_for_upload(upload, "/tmp/private-upload")
     assert "--file=/tmp/private-upload" in actual and "__CONEALE_PRIVATE_UPLOAD__" not in " ".join(actual)
+    assert actual[0] == "send"  # _run adds the executable exactly once.
+
+
+def test_manifest_backed_read_surface_and_group_message_targeting():
+    assert {"list_chats", "show_account", "list_contacts", "get_contact",
+            "get_message", "message_context", "download_attachment"} <= m.READ_TOOLS
+    assert m.command("list_chats", {"limit": 10, "account": "whatsapp"})[:2] == ["chats", "list"]
+    group_id = "!group:beeper.local"
+    assert "--chat=" + group_id in m.command("list_messages", {"chat_id": group_id, "limit": 5})
+    assert "--id=msg-1" in m.command("message_context", {
+        "chat_id": group_id, "message_id": "msg-1", "before": 3, "after": 4,
+    })
+    contact_args = m.command("list_contacts", {"query": "Alice", "account": "whatsapp"})
+    assert "--account=whatsapp" in contact_args and contact_args[-2:] == ["--", "Alice"]
+
+
+def test_normal_mutations_are_write_scoped_and_idempotency_bound():
+    rid = str(uuid.uuid4())
+    assert "--reply-to=parent" in m.command("send_message", {
+        "chat_id": "group", "text": "reply", "reply_to": "parent", "request_id": rid,
+    })
+    assert "--title=Study Group" in m.command("start_chat", {
+        "user": "group-user", "title": "Study Group", "request_id": rid,
+    })
+    reaction_argv = m.command("send_reaction", {
+        "chat_id": "group", "message_id": "msg-1", "reaction": "👍", "request_id": rid,
+    })
+    assert "send" in reaction_argv and "react" in reaction_argv
+    assert "--id=msg-1" in reaction_argv and "--transaction=" + rid not in reaction_argv
+    assert "--level=low" in m.command("set_priority", {
+        "chat_id": "group", "level": "low", "request_id": rid,
+    })
+    for tool in ("start_chat", "send_reaction", "edit_message", "archive_chat", "set_priority"):
+        assert tool in m.WRITE_TOOLS
+    for tool in ("messages_delete", "accounts_remove", "profile_reset"):
+        assert tool not in m.READ_TOOLS | m.WRITE_TOOLS
+    with pytest.raises(m.RequestError):
+        m.command("set_priority", {"chat_id": "group", "level": "admin", "request_id": rid})
+
+
+def test_all_write_operations_share_duplicate_protection(monkeypatch, tmp_path):
+    monkeypatch.setattr(m, "IDEMPOTENCY_DB", tmp_path / "state" / "ops.sqlite3")
+    monkeypatch.setattr(m, "_cli_path", lambda: "/fixed/beeper")
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return type("R", (), {"returncode": 0, "stdout": b'{"success":true,"data":{"messageID":"m-1"}}', "stderr": b""})()
+
+    monkeypatch.setattr(m.subprocess, "run", run)
+    rid = str(uuid.uuid4())
+    args = {"chat_id": "group", "message_id": "m-0", "reaction": "👍", "request_id": rid}
+    first = m.execute("send_reaction", args)
+    second = m.execute("send_reaction", args)
+    assert first["status"] == "sent" and first["message_id"] == "m-1"
+    assert second["duplicate_request"] is True and len(calls) == 1
 
 
 def test_rejects_non_mxc_attachment_and_invalid_idempotency():

@@ -13,8 +13,8 @@ Oracle Beeper is the authoritative messaging source. Coneale calls the installed
 
 ## Authorization model
 
-- Coneale `beeper:read` allows only `get_accounts`, `get_chat`, `search_chats`, `search_messages`, `list_messages`, `search_contacts`, and bounded `download_attachment`.
-- Coneale `beeper:write` separately allows only `send_message` and `upload_file`. Native Coneale's grant and each external client's grant remain independent.
+- Coneale `beeper:read` allows account and contact details, chat listing/search/details, paginated messages, message details/context, and bounded attachment downloads.
+- Coneale `beeper:write` separately allows starting chats, sending/replying, uploading files, reactions, edits, and ordinary archive/pin/mute/read/priority actions. Native Coneale's grant and each external client's grant remain independent. Account/profile/authentication changes and message/chat deletion are excluded.
 - Coneale Tasks receives read-only message access and must not receive `beeper:write`.
 - Each write has a UUID request ID. A durable operation record prevents automatic replay after an uncertain timeout. Resolve uncertainty by checking the conversation before another send.
 - The controller's SSH identity must be dedicated and server-side restricted to the JSON CLI adapter. It must not allow a shell, port forwarding, profile management, account changes, or credential reads. Host-key verification is mandatory.
@@ -22,7 +22,7 @@ Oracle Beeper is the authoritative messaging source. Coneale calls the installed
 
 ## CLI operations
 
-The supported command inventory was inspected with `beeper man --json` on the installed 0.6.4 CLI. Commands used by the adapter are `accounts list`, `chats show/search`, `messages list/search`, `contacts search`, `media download`, `send text`, and `send file`. The shared skill at `pai_mcp/shared_skills/beeper-cli/SKILL.md` documents client-facing routes and recipient disambiguation.
+The supported command inventory was inspected with `beeper man --json` and command-specific `--help` on the installed 0.6.4 CLI. Global flags follow the command path, for example `beeper accounts list --target=coneale-tasks --json --read-only`; placing `--target` before `accounts list` is invalid and caused the observed timeout. The adapter maps structured requests to fixed argv and never invokes a shell. Group chat IDs are valid targets for reading, replying, and attachments. The shared skill at `pai_mcp/shared_skills/beeper-cli/SKILL.md` documents client-facing routes and recipient disambiguation.
 
 The CLI uses its existing target session. If an operation returns unauthorized, do not repeat OAuth, log out, re-enroll, or copy another application's credential. Report the sanitized authorization result for owner review.
 
