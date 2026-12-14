@@ -43,7 +43,8 @@ def test_all_registered_skills_have_pinned_files(monkeypatch):
             assert hashlib.sha256(data["text"].encode()).hexdigest()==info["sha256"]
             continue
         if name=="study-notes":
-            assert info["original_prompt"]=="not recovered verbatim"
+            assert info["original_prompt"].startswith("recovered verbatim")
+            assert "Drive PROMPT.md" in info["original_learn"]
             assert m.read_shared_skill(name,"reference/workflow.md")["text"]
             continue
         if name=="video-production":

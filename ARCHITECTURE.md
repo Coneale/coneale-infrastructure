@@ -18,12 +18,12 @@ Layer 1 — AI Gateway: https://ai.bchbenjamin.in
 - No access to Personal AI API, personal files, nodes, databases or memory.
 
 Layer 2 — Coneale Personal AI (product identity; upstream Hermes Agent runtime retained):
-- `https://hermes.bchbenjamin.in` remains the existing frontend compatibility hostname; new Coneale DNS names are not active yet.
-- `https://relay-gcp.bchbenjamin.in/pi/mcp/mcp` remains the externally registered authenticated MCP URL.
+- `https://hermes.bchbenjamin.in` remains an existing compatibility hostname.
+- `https://relay-gcp.bchbenjamin.in/pi/mcp/mcp` remains the externally registered authenticated MCP URL; its Coneale route currently terminates at Oracle's dedicated Cloudflare Tunnel.
 - Oracle `hermes-network-vnic` (`10.0.1.42`) is authoritative for orchestration, API/MCP, OAuth and persistent task/context state.
-- Oracle Beeper `10.0.1.212` is a separate integration host reached over the private VCN, not through the Pi.
+- Oracle Beeper `10.0.1.152` is a separate integration host reached over the private VCN, not through the Pi. Coneale invokes its official CLI through a forced-command SSH adapter; no Beeper shell or credential API is exposed through MCP.
 - The Pi (`100.73.46.31`) is an optional execution worker with the existing Wayland desktop, browser profile, hardware telemetry and KDE Connect.
-- GCP remains the independent public relay and inference gateway. Personal context credentials are not sent to the inference-only gateway.
+- Coneale's dedicated Cloudflare Tunnel terminates on Oracle. GCP retains the separate AI Gateway and portfolio routes; it is not in Coneale's MCP/OAuth ingress path. Personal context credentials are not sent to the inference-only gateway.
 
 ## 3. Control plane and MCP
 
@@ -49,8 +49,8 @@ Each managed node runs a dedicated unprivileged pai-agent daemon.
 
 ## 5. Oracle and worker placement
 
-Oracle `hermes-network-vnic` is the Coneale control plane and runs the upstream Hermes Agent runtime. Its API, MCP and OAuth services use a single-writer database on the Oracle boot volume. Its low-memory environment is production-only; source builds and heavy tests run on development workers/CI. The Oracle Hermes gateway is enabled, but Telegram polling is held for cutover until the owner confirms transfer and only one poller can be active.
+Oracle `hermes-network-vnic` is the Coneale control plane and runs the upstream Hermes Agent runtime. Its API, MCP and OAuth services use a single-writer database on the Oracle boot volume. Its low-memory environment is production-only; source builds and heavy tests run on development workers/CI. The Oracle Hermes gateway unit is active, but its unit description states Telegram polling is held for cutover; do not infer that incoming Telegram polling is active without checking the effective gateway configuration and poller state.
 
-The Raspberry Pi remains a registered worker and the only current graphical desktop node. It is not required for Oracle-to-Beeper connectivity. The Beeper host no longer runs Tailscale; the controller's `coneale-beeper-vcn-tunnel.service` is installed as an `opc` user unit with lingering enabled and is intended to create a loopback-only forward from controller port 23375 to Beeper port 23374. A dedicated key is constrained to that single forwarding destination and cannot open a shell. A Beeper health request returned HTTP 200 over this route before a restart; the next SSH connection was rejected with `Permission denied (publickey,...)`, so the controller tunnel is disabled until the host authorized-key policy is repaired. The Beeper Server also reports `needs-login`; message tools are not yet functionally verified. See `docs/deployment/oracle-beeper-vcn.md` for recovery details.
+The Raspberry Pi remains a registered worker and the current graphical desktop node. It is not required for Oracle-to-Beeper connectivity. The central integration connects to the Ubuntu Beeper VM (`10.0.1.152`) on the private VCN using a dedicated forced-command key and the existing `coneale-tasks` CLI target. The live integration reports ready; authenticated account listing and message reads were verified. Read and write scopes remain separate, and the current ChatGPT grant has read only. Attachment download is bounded to 6 MiB per item. See `docs/deployment/oracle-beeper-vcn.md` for the current route and limits.
 
 The project identity is Coneale (Cognitive Orchestration Network for Execution, Automation, Learning and Expansion). Existing `hermes.*` hosts, `hermes_session` cookies, upstream Hermes Agent paths and Beeper profile/service identifiers remain compatibility names until their owners authorize and verify their replacements.

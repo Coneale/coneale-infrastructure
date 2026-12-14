@@ -409,7 +409,27 @@ def execute(tool: str, args: dict[str, Any]) -> dict[str, Any]:
                 except FileNotFoundError:
                     pass
     data = json.loads(_run(argv, timeout=read_timeout))
-    return {"tool": tool, "result": data}
+    result = {"tool": tool, "result": data}
+    if tool == "list_messages":
+        # Beeper CLI v0.6.4 strips the Desktop API's page envelope. Its messages
+        # still carry sortKey, which is the actual API cursor. The CLI flags are
+        # documented as message IDs, but upstream currently forwards them as
+        # cursors; returning these exact sort keys lets clients page correctly.
+        page = data.get("data") if isinstance(data, dict) else None
+        # The CLI JSON transport may wrap the message array in its own `data`
+        # object. Accept both response shapes, while leaving the original result
+        # untouched for clients that need the provider's complete envelope.
+        if isinstance(page, dict):
+            page = page.get("data")
+        if isinstance(page, list) and page:
+            newest = page[0].get("sortKey") if isinstance(page[0], dict) else None
+            oldest = page[-1].get("sortKey") if isinstance(page[-1], dict) else None
+            if isinstance(newest, str) and isinstance(oldest, str):
+                result["newest_cursor"] = newest
+                result["oldest_cursor"] = oldest
+                result["returned_count"] = len(page)
+                result["requested_limit"] = _limit(args.get("limit"))
+    return result
 
 
 def _command_for_upload(argv: list[str], path: str) -> list[str]:

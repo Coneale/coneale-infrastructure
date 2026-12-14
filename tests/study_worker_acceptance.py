@@ -121,12 +121,15 @@ class StudyTest(unittest.TestCase):
         entry["origin"]["group_id"]="other"
         with self.assertRaises(ValueError):m.origin(entry)
     def test_owner_prompt_override(self):
-        j=self.make_job();(m.ROOT/"owner-prompt.md").write_text("Owner supplied original")
+        j=self.make_job();(m.ROOT/"owner-prompt.md").write_text("Owner supplied original" + " x" * 7800)
         (m.ROOT/"learn-skill.md").write_text("Reviewed learning skill")
         p=m.get_prompt(j)
         self.assertEqual(p["prompt_status"],"owner-supplied")
-        self.assertEqual(p["prompt"],"Owner supplied original")
-        self.assertIn("No question-paper",p["scope_override"])
+        self.assertTrue(p["prompt"].startswith("Owner supplied original"))
+        self.assertGreater(len(p["prompt"]),12000)
+        self.assertIsNone(p["scope_override"])
+        (m.ROOT/"owner-prompt.md").write_text("x" * 24001)
+        self.assertNotEqual(m.get_prompt(j)["prompt_status"],"owner-supplied")
     @unittest.skipUnless(shutil.which("tesseract"),"Tesseract is optional")
     def test_scanned_pdf_ocr(self):
         doc=pdf.open()

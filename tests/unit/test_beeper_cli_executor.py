@@ -71,6 +71,33 @@ def test_slow_history_and_attachment_reads_have_aligned_bounded_timeouts(monkeyp
     assert result == {"tool": "list_messages", "result": {}}
 
 
+def test_list_messages_returns_sort_key_cursors_for_real_pagination(monkeypatch):
+    monkeypatch.setattr(m, "_cli_path", lambda: "/fixed/beeper")
+    page = {"data": [
+        {"id": "newer", "sortKey": "300"},
+        {"id": "middle", "sortKey": "200"},
+        {"id": "older", "sortKey": "100"},
+    ]}
+    response = {"success": True, "data": page}
+    monkeypatch.setattr(m, "_run", lambda *args, **kwargs: json.dumps(response).encode())
+    result = m.execute("list_messages", {"chat_id": "chat-1", "limit": 3})
+    assert result["oldest_cursor"] == "100"
+    assert result["newest_cursor"] == "300"
+    assert result["returned_count"] == result["requested_limit"] == 3
+    assert result["result"] == response
+
+    older = m.command("list_messages", {
+        "chat_id": "chat-1", "limit": 3,
+        "before_cursor": result["oldest_cursor"],
+    })
+    newer = m.command("list_messages", {
+        "chat_id": "chat-1", "limit": 3,
+        "after_cursor": result["newest_cursor"],
+    })
+    assert "--before-cursor=100" in older
+    assert "--after-cursor=300" in newer
+
+
 def test_normal_mutations_are_write_scoped_and_idempotency_bound():
     rid = str(uuid.uuid4())
     assert "--reply-to=parent" in m.command("send_message", {

@@ -5,6 +5,6 @@
   "upstream": "https://github.com/beeper/cli",
   "upstream_version": "0.6.4",
   "license": "MIT",
-  "sha256": "7658c638c4b23add06fb9ddb021cbedf0a7a634a78f606ca2af6639052ee5970",
+  "sha256": "99a1b1e668241f2ad2edf6af90771644d4afd2da6bb1f988acd8fdab442b90aa",
   "review": "Command names and bounded read/write operations checked against installed `beeper man --json` and official CLI docs; no upstream scripts copied."
 }

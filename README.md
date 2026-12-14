@@ -12,7 +12,7 @@ The design has two isolated layers:
    - `https://relay-gcp.bchbenjamin.in/pi/api/`: authenticated API/control-plane relay.
    - `https://relay-gcp.bchbenjamin.in/pi/mcp/mcp`: OAuth-authenticated MCP Streamable HTTP relay.
 
-Oracle VM `hermes-network-vnic` (`10.0.1.42`) is the authoritative Coneale control plane, running the upstream Hermes Agent orchestration runtime. It owns the API/MCP services, OAuth authorization service, persistent control-plane database, credentials and task queue. The Raspberry Pi (`100.73.46.31`) is a registered, independently optional execution/desktop/hardware worker; it is not an intermediary for Oracle Beeper. Oracle Beeper (`10.0.1.212`) is reachable directly over the private VCN, though its controller forwarding service is currently disabled after a restart authentication failure pending authorized-key repair. GCP keeps independent public relay and inference-gateway responsibilities. Telegram remains on the held-for-cutover gateway until a single-poller transfer is verified.
+Oracle VM `hermes-network-vnic` (`10.0.1.42`) is the authoritative Coneale control plane, running the upstream Hermes Agent orchestration runtime. It owns the API/MCP services, OAuth authorization service, persistent control-plane database, credentials and task queue. The dedicated Cloudflare Tunnel for Coneale terminates on Oracle; the legacy `relay-gcp.bchbenjamin.in` OAuth/MCP hostname remains stable for existing clients. GCP retains the independent AI Gateway and portfolio services. The Raspberry Pi (`100.73.46.31`) is an independently optional execution/desktop/hardware worker and is not an intermediary for Oracle Beeper. Oracle Beeper (`10.0.1.152`) is reached by the restricted CLI executor over the private VCN. Authenticated MCP account listing, three-page history retrieval and a small attachment download were verified; the current ChatGPT grant is read-only.
 
 The API and MCP adapter do not route personal context to the AI Gateway. Nodes call the gateway for inference independently; the gateway cannot initiate calls into Layer 2.
 
@@ -73,7 +73,7 @@ Supported task operations: exec, shell, service_status, and service_restart. Ord
 - Essential control-plane state belongs on the Oracle boot volume; the Pi's microSD contains its local worker state and the removable SSD is optional bulk storage.
 - No unauthenticated public MCP endpoint is supported.
 
-## Development on the Simular Box
+## Development on Pi5 or Codespaces
 
 Create a Python virtual environment, install requirements.txt, set PAI_DB_PATH to a local development SQLite file and set PAI_BOOTSTRAP_TOKEN to a random secret. Run the API with:
 

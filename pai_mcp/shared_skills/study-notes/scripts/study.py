@@ -374,15 +374,16 @@ def list_resources():
     files=[]
     for p in sorted((ROOT/"inbox").iterdir()):
         if p.is_file() and not p.is_symlink() and p.suffix.lower() in {".pdf",".pptx",".docx",".txt",".md"}:files.append({"file":p.name,"bytes":p.stat().st_size})
-    return {"inbox":str(ROOT/"inbox"),"files":files[:200],"beeper":"manifest adapter only; live collection not configured"}
+    return {"inbox":str(ROOT/"inbox"),"files":files[:200],"beeper":"Oracle Beeper reads are available through scoped MCP; files must still be staged in this worker inbox before study processing"}
 
 def get_prompt(job_id):
     d,m=job(job_id)
     p=Path(__file__).resolve().parents[1]/"reference"/"notes-prompt.md"
     original=ROOT/"owner-prompt.md"; learn=ROOT/"learn-skill.md"
-    def reviewed(q):
-        return q.is_file() and not q.is_symlink() and q.stat().st_size<=12000
-    return {"title":m["title"],"topics":m["topics"],"prompt":original.read_text(encoding="utf-8") if reviewed(original) else p.read_text(encoding="utf-8"),"prompt_status":"owner-supplied" if reviewed(original) else m["prompt_status"],"learn_skill":learn.read_text(encoding="utf-8") if reviewed(learn) else None,"scope_override":"No question-paper/QB analysis; supplied sources only."}
+    def reviewed(q, max_bytes=12000):
+        return q.is_file() and not q.is_symlink() and q.stat().st_size<=max_bytes
+    owner_prompt_ok=reviewed(original, max_bytes=24000)
+    return {"title":m["title"],"topics":m["topics"],"prompt":original.read_text(encoding="utf-8") if owner_prompt_ok else p.read_text(encoding="utf-8"),"prompt_status":"owner-supplied" if owner_prompt_ok else m["prompt_status"],"learn_skill":learn.read_text(encoding="utf-8") if reviewed(learn) else None,"scope_override":None}
 
 def search(job_id,query,limit=8):
     d,m=job(job_id)

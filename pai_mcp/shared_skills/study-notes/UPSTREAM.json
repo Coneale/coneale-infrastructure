@@ -1,8 +1,8 @@
 {
   "name": "study-notes",
-  "mode": "original Coneale workflow; reconstructed owner prompt",
-  "original_learn": "not recovered",
-  "original_prompt": "not recovered verbatim",
-  "runtime": "PyMuPDF 1.26.7 on trusted worker; optional system Tesseract; native model inference",
-  "as_of": "2026-12-05"
+  "mode": "original owner-supplied prompt recovered",
+  "original_learn": "source fetched from Google Drive PROMPT.md (file id 1mnCgHeffjFek8QcddSFb_HuXXDx9Mkz_); exact /learn prompt is preserved privately on Pi5",
+  "original_prompt": "recovered verbatim; external file is owner-private and not committed",
+  "runtime": "PyMuPDF on trusted worker; optional Tesseract; native or authorized external model inference",
+  "as_of": "2026-12-14"
 }
