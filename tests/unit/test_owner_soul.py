@@ -42,13 +42,28 @@ def test_owner_soul_rejects_symlink(monkeypatch, tmp_path):
         m.read_owner_soul()
 
 
+def test_owner_soul_accepts_bounded_current_profile_size(monkeypatch, tmp_path):
+    path = tmp_path / "SOUL.md"
+    path.write_bytes(b"x" * 14_106)
+    monkeypatch.setattr(m, "OWNER_SOUL_PATH", path)
+    monkeypatch.setattr(m, "client_capabilities", lambda: {"scopes": ["context:read"]})
+    monkeypatch.setattr(m.grp, "getgrnam", lambda name: SimpleNamespace(gr_gid=2001))
+    monkeypatch.setattr(m.os, "fstat", lambda fd: SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o640, st_uid=0, st_gid=2001,
+        st_size=14_106))
+
+    result = m.read_owner_soul()
+    assert len(result["owner_preferences"].encode("utf-8")) == 14_106
+    assert m.OWNER_SOUL_MAX_BYTES == 16_384
+
+
 def test_owner_sync_helper_has_fixed_paths_and_bounded_source():
     from pathlib import Path
     helper = Path(__file__).resolve().parents[2] / "deployment/oracle/sync-owner-soul.py"
     source = helper.read_text()
     assert 'SOURCE = pathlib.Path("/home/opc/.hermes-pi/SOUL.md")' in source
     assert 'DESTINATION = pathlib.Path("/var/lib/pai-mcp/owner/SOUL.md")' in source
-    assert "MAX_BYTES = 12_000" in source
+    assert "MAX_BYTES = 16_384" in source
     assert "O_NOFOLLOW" in source
     assert "st_nlink != 1" in source
     assert "os.replace(temp_name, DESTINATION)" in source

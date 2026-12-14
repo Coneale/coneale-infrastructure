@@ -10,7 +10,9 @@ import tempfile
 
 SOURCE = pathlib.Path("/home/opc/.hermes-pi/SOUL.md")
 DESTINATION = pathlib.Path("/var/lib/pai-mcp/owner/SOUL.md")
-MAX_BYTES = 12_000
+# Keep the owner-maintained profile bounded while allowing the current 14 KB
+# Oracle source of truth to be published to the isolated MCP service.
+MAX_BYTES = 16_384
 
 
 def main() -> None:
@@ -29,7 +31,7 @@ def main() -> None:
         with os.fdopen(fd, "rb", closefd=False) as source:
             data = source.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
-            raise SystemExit("Owner SOUL exceeds the 12 KB limit")
+            raise SystemExit("Owner SOUL exceeds the 16 KiB limit")
         data.decode("utf-8")
     finally:
         os.close(fd)

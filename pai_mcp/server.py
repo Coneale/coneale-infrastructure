@@ -463,6 +463,7 @@ def read_shared_skill(name: str, file: str = "SKILL.md", offset: int = 0, limit:
 
 
 OWNER_SOUL_PATH = Path("/var/lib/pai-mcp/owner/SOUL.md")
+OWNER_SOUL_MAX_BYTES = 16_384
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -482,10 +483,10 @@ def read_owner_soul() -> dict[str, Any]:
         info=os.fstat(f.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0
                 or info.st_gid!=grp.getgrnam("pai-mcp").gr_gid
-                or stat.S_IMODE(info.st_mode)!=0o640 or info.st_size>12000):
+                or stat.S_IMODE(info.st_mode)!=0o640 or info.st_size>OWNER_SOUL_MAX_BYTES):
             raise ValueError("Authoritative Oracle SOUL is not a bounded root-owned regular file")
-        data=f.read(12001)
-    if len(data)>12000:
+        data=f.read(OWNER_SOUL_MAX_BYTES + 1)
+    if len(data)>OWNER_SOUL_MAX_BYTES:
         raise ValueError("Authoritative Oracle SOUL exceeds limit")
     text=data.decode("utf-8")
     return {"source":"/home/opc/.hermes-pi/SOUL.md","sha256":hashlib.sha256(data).hexdigest(),"owner_preferences":text}

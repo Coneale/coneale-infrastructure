@@ -283,7 +283,7 @@ def test_authoritative_oracle_soul_is_synchronized_and_deployed_atomically():
     assert "SOURCE = pathlib.Path(\"/home/opc/.hermes-pi/SOUL.md\")" in helper
     assert "DESTINATION = pathlib.Path(\"/var/lib/pai-mcp/owner/SOUL.md\")" in helper
     assert "os.replace(temp_name, DESTINATION)" in helper
-    assert "st_nlink != 1" in helper and "MAX_BYTES = 12_000" in helper
+    assert "st_nlink != 1" in helper and "MAX_BYTES = 16_384" in helper
 
 def test_custom_registry_release_preserves_distinct_credentials_and_readiness():
     installer=(ROOT/"deployment/oracle/update-owner-controls.sh").read_text()

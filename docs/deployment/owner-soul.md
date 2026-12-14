@@ -6,7 +6,7 @@ tokens or private keys. Native Hermes reads its active profile normally.
 
 The isolated MCP service does not read the owner home directory. A root-owned
 synchronizer copies only this exact regular file, after checking its owner,
-link count, UTF-8 encoding and 12 KB size limit, to
+link count, UTF-8 encoding and 16 KiB size limit, to
 `/var/lib/pai-mcp/owner/SOUL.md` with mode `0640` and group `pai-mcp`. A systemd
 path unit refreshes it when the canonical file changes; the MCP unit also
 requires a one-shot synchronization before startup. The tool checks
