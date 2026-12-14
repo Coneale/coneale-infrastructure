@@ -278,6 +278,31 @@ def test_native_profile_user_manager_start_error_is_categorized_without_raw_stde
     assert "private-token-value" not in str(error.value)
 
 
+def test_native_profile_child_import_error_is_sanitized(monkeypatch, tmp_path):
+    import runpy
+    from pathlib import Path
+    from types import SimpleNamespace
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["install_native_profile"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
+    calls=[]
+    def fake_run(argv,**kwargs):
+        calls.append(argv)
+        if argv[0]=="systemd-run":
+            stderr="Traceback (most recent call last):\nModuleNotFoundError: No module named 'ruamel.yaml'; token=never-store"
+            return SimpleNamespace(returncode=1,stdout="",stderr=stderr)
+        if "show" in argv:
+            return SimpleNamespace(returncode=0,stdout="Result=success\nExecMainCode=0\nExecMainStatus=1\n",stderr="")
+        return SimpleNamespace(returncode=0,stdout="",stderr="")
+    monkeypatch.setattr(executor["subprocess"],"run",fake_run)
+    with pytest.raises(RuntimeError,match="python_module_missing") as error:
+        executor["install_native_profile"]("e"*40,root)
+    assert error.value.diagnostics["native_failure_category"]=="python_module_missing"
+    assert error.value.diagnostics["native_failure_module"]=="ruamel_yaml"
+    assert error.value.diagnostics["native_failure_exception"]=="ModuleNotFoundError"
+    assert "never-store" not in str(error.value)
+
+
 def test_native_profile_staged_inputs_are_readable_but_not_writable_by_gateway_user(tmp_path, monkeypatch):
     import runpy
     import stat

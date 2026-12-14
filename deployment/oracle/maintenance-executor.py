@@ -395,6 +395,24 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         systemd_result = fields.get("Result", "unknown")
         if systemd_result not in allowed_results:
             systemd_result = "unknown"
+        child_exception = None
+        child_module = None
+        if "Traceback (most recent call last)" in result.stderr:
+            exception = re.search(
+                r"(?m)^([A-Za-z_][A-Za-z0-9_.]*)(?::|$)", result.stderr.splitlines()[-1]
+                if result.stderr.splitlines() else "",
+            )
+            if exception:
+                child_exception = exception.group(1).rsplit(".", 1)[-1]
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,47}", child_exception):
+                    child_exception = "Other"
+            module = re.search(r"No module named ['\"]([A-Za-z0-9_.-]{1,80})['\"]", result.stderr)
+            if module:
+                child_module = module.group(1).replace(".", "_").replace("-", "_")
+                child_module = re.sub(r"[^A-Za-z0-9_]", "_", child_module)[:80]
+                systemd_result = "python_module_missing"
+            elif child_exception:
+                systemd_result = "python_" + child_exception.lower()
         if systemd_result == "unknown":
             stderr = result.stderr.lower()
             for text, category in (
@@ -428,7 +446,9 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
             diagnostics={"native_failure_stage": "user_manager_unit",
                          "native_failure_category": systemd_result,
                          "native_failure_status": main_status,
-                         "native_failure_systemd_code": main_code},
+                         "native_failure_systemd_code": main_code,
+                         **({"native_failure_module": child_module} if child_module else {}),
+                         **({"native_failure_exception": child_exception} if child_exception else {})},
         )
     marker = f"CONEALE_NATIVE_PROFILE status=installed release={release} "
     records = [line for line in result.stdout.splitlines() if line.startswith(marker)]
