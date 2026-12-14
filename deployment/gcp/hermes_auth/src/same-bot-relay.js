@@ -10,6 +10,14 @@ import { approvalExpiry, taskDigest, validTask } from './approval-bridge.js';
 const equal=(a,b)=>typeof a==='string'&&typeof b==='string'&&Buffer.byteLength(a)===Buffer.byteLength(b)&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
 const escaped=value=>JSON.stringify(value).replace(/[\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
 const terminal=new Set(['completed','failed','cancelled','expired','rejected']);
+const SAFE_TRANSPORT_CODES=new Set(['ECONNRESET','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH','EAI_AGAIN','ETIMEDOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_SOCKET']);
+function notificationFailure(error){
+  if(Number.isInteger(error?.responseStatus))return {failure_category:'http_rejection',http_status:error.responseStatus};
+  const code=error?.code??error?.cause?.code;
+  if(typeof code==='string'&&SAFE_TRANSPORT_CODES.has(code))return {failure_category:'transport_'+code.toLowerCase()};
+  if(error?.name==='AbortError'||error?.name==='TimeoutError')return {failure_category:'request_timeout'};
+  return {failure_category:'transport_error'};
+}
 const approvalText=(task,status='pending')=>{
   const date=new Date(approvalExpiry(task)*1000);
   if(!Number.isFinite(date.getTime()))throw new Error('Invalid approval expiry');
@@ -185,8 +193,8 @@ export class SameBotRelay {
           if(Number.isInteger(error?.responseStatus)){
             this.sent.delete(t.task_id);await this.persist();
             if(this.nextAttempt<=Date.now())this.nextAttempt=Date.now()+60000;
-            console.warn(JSON.stringify({event:'approval_notification_rejected',task:t.task_id,http_status:error.responseStatus}));
-          }else console.warn(JSON.stringify({event:'approval_notification_uncertain',task:t.task_id}));
+            console.warn(JSON.stringify({event:'approval_notification_rejected',task:t.task_id,...notificationFailure(error)}));
+          }else console.warn(JSON.stringify({event:'approval_notification_uncertain',task:t.task_id,...notificationFailure(error)}));
           continue;
         }
         if(!Number.isSafeInteger(message?.message_id)||message.message_id<=0||String(message.chat?.id)!==this.owner){console.warn(JSON.stringify({event:'approval_notification_unconfirmed',task:t.task_id}));continue;}

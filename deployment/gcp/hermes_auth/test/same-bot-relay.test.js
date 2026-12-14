@@ -222,3 +222,28 @@ test('gateway disconnect cancels its Telegram long poll and concurrent requests 
   server.close();await once(server,'close');await rm(dir,{recursive:true,force:true});
  }
 });
+
+test('ambiguous Telegram delivery logs only a sanitized transport category and never retries the message',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-approval-send-diagnostic-'));
+ const task=newTask();let sends=0,logged='';
+ const bridge={token:key,botToken:bot,chatId:owner,pending:async()=>[task],status:async()=>({})};
+ const fetcher=async(url,opts)=>{
+  const method=url.split('/').at(-1);
+  if(method==='sendMessage'){
+   sends++;
+   const error=new Error('raw body contains sensitive message text and credential');error.cause={code:'ETIMEDOUT'};throw error;
+  }
+  const result=method==='getMe'?{id:botId,is_bot:true}:method==='getWebhookInfo'?{url:''}:method==='getChat'?{id:123,type:'private'}:true;
+  return {status:200,json:async()=>({ok:true,result})};
+ };
+ const original=console.warn;
+ try{
+  console.warn=value=>{logged+=String(value);};
+  const relay=new SameBotRelay({bridge,stateFile:join(dir,'state.json'),fetcher});await relay.init();relay.lastPoll=Date.now();await relay.notify();await relay.notify();
+  const record=relay.sent.get(task.task_id);
+  assert.equal(sends,1,'an ambiguous Telegram send must not be repeated');
+  assert.equal(record.status,'notification_uncertain');
+  assert.match(logged,/"failure_category":"transport_etimedout"/);
+  assert.doesNotMatch(logged,/raw body|sensitive message text|credential|existing-primary-bot-token/);
+ }finally{console.warn=original;await rm(dir,{recursive:true,force:true});}
+});
