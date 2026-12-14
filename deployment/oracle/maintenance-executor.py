@@ -58,6 +58,16 @@ SAFE_BEEPER_FAILURE = re.compile(
 )
 
 
+class NativeInstallerFailure(RuntimeError):
+    """Sanitized native installer failure with explicit rollback evidence."""
+
+    def __init__(self, message: str, *, rollback: str = "unverified",
+                 diagnostics: dict[str, str] | None = None):
+        super().__init__(message)
+        self.rollback_status = rollback
+        self.diagnostics = diagnostics or {}
+
+
 def deployment_failure(stderr: str) -> tuple[str, dict[str, str]]:
     """Extract only fixed, allowlisted, secret-free installer diagnostics."""
     native = None
@@ -328,7 +338,10 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                 "--property=ProtectSystem=full", "--property=ProtectHome=read-only",
                 "--property=ReadWritePaths=/home/opc/.hermes-pi",
                 "--property=PrivateTmp=yes", "--property=UMask=0077",
-                "--property=MemoryMax=128M", "--property=CPUQuota=30%",
+                # The profile check plus Hermes MCP discovery peaks at ~161 MiB
+                # on this host. Keep bounded headroom so the verified child
+                # processes don't get killed inside a 128 MiB cgroup.
+                "--property=MemoryMax=192M", "--property=CPUQuota=30%",
                 "--property=RuntimeMaxSec=900", "--property=TimeoutStopSec=15s",
                 "--", "/usr/bin/python3", str(installer), "--apply", "--release", release,
             ],
@@ -339,7 +352,12 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
     except (OSError, subprocess.TimeoutExpired) as exc:
         # Persist only a stable category, never the full exception/path.
         category = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "spawn_or_access_error"
-        raise RuntimeError(f"Native profile installer {category}") from None
+        raise NativeInstallerFailure(
+            f"Native profile installer {category}", rollback="unverified",
+            diagnostics={"native_failure_stage": "user_manager_start",
+                         "native_failure_category": category,
+                         "native_failure_status": "124" if category == "timeout" else "127"},
+        ) from None
     finally:
         shutil.rmtree(readable_root, ignore_errors=True)
     if result.returncode != 0:
@@ -351,17 +369,32 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         if failure:
             stage, category, status = failure.groups()
             suffix = f"; rollback {rollback.group(1)}" if rollback else ""
-            raise RuntimeError(f"Native profile installation failed at {stage} ({category}, status {status}){suffix}")
-        raise RuntimeError(
+            raise NativeInstallerFailure(
+                f"Native profile installation failed at {stage} ({category}, status {status}){suffix}",
+                rollback=rollback.group(1) if rollback else "unverified",
+                diagnostics={"native_failure_stage": stage, "native_failure_category": category,
+                             "native_failure_status": status,
+                             **({"native_rollback_status": rollback.group(1)} if rollback else {})},
+            )
+        raise NativeInstallerFailure(
             f"Native profile user-manager unit {unit} exited before emitting a safe failure marker "
-            f"(status {result.returncode})"
+            f"(status {result.returncode})",
+            rollback="unverified",
+            diagnostics={"native_failure_stage": "user_manager_unit",
+                         "native_failure_category": "no_safe_failure_marker",
+                         "native_failure_status": str(result.returncode)},
         )
     marker = f"CONEALE_NATIVE_PROFILE status=installed release={release} "
     records = [line for line in result.stdout.splitlines() if line.startswith(marker)]
     if len(records) != 1 or records[0] not in {
         marker + "gateway=active", marker + "gateway=stopped",
     }:
-        raise RuntimeError("Native profile installer did not return verified completion evidence")
+        raise NativeInstallerFailure(
+            "Native profile installer did not return verified completion evidence",
+            rollback="unverified",
+            diagnostics={"native_failure_stage": "completion_evidence",
+                         "native_failure_category": "missing_marker", "native_failure_status": "1"},
+        )
     return {"release": release, "gateway": records[0].rsplit("=", 1)[-1]}
 
 
@@ -483,6 +516,8 @@ def execute(task: dict[str, Any]) -> None:
         })
         LOG.info(json.dumps({"event": "maintenance_completed", "task_id": task_id, "release": release}))
     except Exception as exc:
+        rollback = getattr(exc, "rollback_status", rollback)
+        diagnostic.update(getattr(exc, "diagnostics", {}))
         message = str(exc)
         # Child output is never persisted. Only the installer's strict
         # fixed-format failure record may add phase/line/status context.

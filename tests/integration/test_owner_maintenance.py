@@ -203,6 +203,7 @@ def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypa
     assert "--property=NoNewPrivileges=yes" in argv
     assert "--property=RestrictSUIDSGID=yes" in argv
     assert "--property=ReadWritePaths=/home/opc/.hermes-pi" in argv
+    assert "--property=MemoryMax=192M" in argv
     assert argv[-3:]==["--apply","--release",release]
     assert "--setenv=PYTHONDONTWRITEBYTECODE=1" in argv
     assert "runuser" not in argv and "bash" not in argv
@@ -216,8 +217,10 @@ def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypa
     marker="CONEALE_NATIVE_FAILURE stage=runtime-profile-check category=spawn_error status=127"
     monkeypatch.setattr(executor["subprocess"],"run",lambda *a,**k:SimpleNamespace(
         returncode=1,stdout=marker+"\n",stderr=""))
-    with pytest.raises(RuntimeError,match="runtime-profile-check"):
+    with pytest.raises(RuntimeError,match="runtime-profile-check") as error:
         executor["install_native_profile"](release,root)
+    assert error.value.rollback_status=="unverified"
+    assert error.value.diagnostics["native_failure_category"]=="spawn_error"
 
 
 def test_native_profile_staged_inputs_are_readable_but_not_writable_by_gateway_user(tmp_path, monkeypatch):
@@ -257,3 +260,4 @@ def test_native_installer_spawn_error_is_sanitized(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError,match="spawn_or_access_error") as error:
         executor["install_native_profile"]("a"*40,root)
     assert "/secret" not in str(error.value)
+    assert error.value.rollback_status=="unverified"
