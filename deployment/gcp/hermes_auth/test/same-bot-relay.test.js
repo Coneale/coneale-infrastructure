@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { once } from 'node:events';
 import { SameBotRelay, approvalButton, parseApprovalCallback, approvalText } from '../src/same-bot-relay.js';
 import { taskDigest } from '../src/approval-bridge.js';
 
@@ -181,4 +182,43 @@ test('maintenance failure includes safe phase and rollback but omits raw output'
  const message=approvalText(task,'failed');
  for(const label of [task.task_id,'oracle','Phase: readiness','Exit code: 1','Previous release restored'])assert.ok(message.includes(label));
  assert.doesNotMatch(message,/private fixture output/);
+});
+
+test('gateway disconnect cancels its Telegram long poll and concurrent requests never masquerade as Telegram 409',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-approval-poll-drain-'));
+ let resolveStarted,resolveAborted,calls=0;
+ const started=new Promise(resolve=>{resolveStarted=resolve;});
+ const aborted=new Promise(resolve=>{resolveAborted=resolve;});
+ const bridge={token:key,botToken:bot,chatId:owner,pending:async()=>[],status:async()=>({})};
+ const fetcher=async(_url,opts)=>{
+  calls++;
+  if(calls===1)return await new Promise((_resolve,reject)=>{
+   resolveStarted();
+   opts.signal.addEventListener('abort',()=>{resolveAborted();const error=new Error('aborted');error.name='AbortError';reject(error);},{once:true});
+  });
+  return {status:200,json:async()=>({ok:true,result:[]})};
+ };
+ const relay=new SameBotRelay({bridge,stateFile:join(dir,'state.json'),fetcher});relay.botId=botId;
+ const server=relay.server();server.listen(0,'127.0.0.1');await once(server,'listening');
+ const origin=`http://127.0.0.1:${server.address().port}`;
+ const poll=signal=>fetch(origin+'/getUpdates',{method:'POST',headers:{Authorization:`Bearer ${bot}`,'Content-Type':'application/json'},body:JSON.stringify({timeout:0,allowed_updates:['message']}),signal});
+ try{
+  const controller=new AbortController();
+  const first=poll(controller.signal).catch(error=>error.name);
+  await started;
+  const overlap=await poll();
+  assert.equal(overlap.status,503);
+  assert.doesNotMatch(await overlap.text(),/Another poll is active/);
+  controller.abort();
+  assert.equal(await first,'AbortError');
+  await aborted;
+  for(let attempt=0;relay.polling&&attempt<20;attempt++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(relay.polling,false);
+  const recovered=await poll();
+  assert.equal(recovered.status,200);
+  assert.equal((await recovered.json()).ok,true);
+  assert.equal(calls,2,'the aborted upstream long poll is cancelled and one replacement poll is made');
+ }finally{
+  server.close();await once(server,'close');await rm(dir,{recursive:true,force:true});
+ }
 });

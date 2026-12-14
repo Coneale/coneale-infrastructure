@@ -75,9 +75,11 @@ export class SameBotRelay {
     Object.assign(this,{bridge,stateFile,fetcher});
     this.owner=String(bridge.chatId);this.botId=null;this.sent=new Map();this.busy=false;this.polling=false;this.inFlight=new Set();this.nextAttempt=0;this.lastPoll=0;this.persistTail=Promise.resolve();
   }
-  async telegram(method,body,timeout=15000){
+  async telegram(method,body,timeout=15000,signal){
+    const timeoutSignal=AbortSignal.timeout(timeout);
     const response=await this.fetcher('https://api.telegram.org/bot'+this.bridge.botToken+'/'+method,{
-      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(timeout),
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),redirect:'error',
+      signal:signal?AbortSignal.any([signal,timeoutSignal]):timeoutSignal,
     });
     const envelope=await response.json();
     return {status:response.status,envelope};
@@ -312,11 +314,15 @@ export class SameBotRelay {
     }
     return {...envelope,result};
   }
-  async poll(params){
-    if(this.polling)return {status:409,envelope:{ok:false,error_code:409,description:'Another poll is active'}};
+  async poll(params,signal){
+    // A gateway restart can close its local HTTP request before Telegram's
+    // long poll finishes. The server aborts that upstream request on client
+    // disconnect; during the short drain window, return a transient 503. A
+    // Telegram 409 here would falsely look like a second Telegram poller.
+    if(this.polling)return {status:503,envelope:{ok:false,error_code:503,description:'Polling relay is draining; retry shortly'}};
     this.polling=true;
     try{
-      const response=await this.telegram('getUpdates',params,Math.max(15000,(params.timeout||0)*1000+12000));
+      const response=await this.telegram('getUpdates',params,Math.max(15000,(params.timeout||0)*1000+12000),signal);
       if(response.status===200&&response.envelope?.ok===true)this.lastPoll=Date.now();
       return {...response,envelope:await this.filterUpdates(response.envelope)};
     }finally{this.polling=false;}
@@ -335,7 +341,9 @@ export class SameBotRelay {
         for(const [key,low,high] of [['offset',0,Number.MAX_SAFE_INTEGER],['limit',1,100],['timeout',0,50]])if(params[key]!==undefined&&(!Number.isSafeInteger(params[key])||params[key]<low||params[key]>high))return send(400,{ok:false,error_code:400,description:'Invalid poll parameters'});
         if(params.allowed_updates!==undefined&&(!Array.isArray(params.allowed_updates)||params.allowed_updates.length>64||params.allowed_updates.some(x=>typeof x!=='string'||!/^[a-z_]{1,60}$/.test(x))))return send(400,{ok:false,error_code:400,description:'Invalid update types'});
         if(Array.isArray(params.allowed_updates)&&params.allowed_updates.length&&!params.allowed_updates.includes('callback_query'))params.allowed_updates.push('callback_query');
-        const result=await this.poll(params);send(result.status,result.envelope);
+        const controller=new AbortController();
+        res.once('close',()=>{if(!res.writableEnded)controller.abort();});
+        const result=await this.poll(params,controller.signal);send(result.status,result.envelope);
       }catch{send(502,{ok:false,error_code:502,description:'Telegram polling relay unavailable'});}
     });
     server.requestTimeout=75000;server.headersTimeout=10000;return server;
