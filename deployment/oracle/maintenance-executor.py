@@ -50,6 +50,7 @@ SAFE_INSTALL_FAILURE = re.compile(
 SAFE_NATIVE_FAILURE = re.compile(
     r"CONEALE_NATIVE_FAILURE stage=([a-zA-Z0-9_-]{1,48}) category=([a-zA-Z0-9_-]{1,64}) status=([0-9]{1,3})"
 )
+SAFE_NATIVE_STAGE = re.compile(r"CONEALE_NATIVE_STAGE stage=([a-zA-Z0-9_-]{1,48})")
 SAFE_NATIVE_ROLLBACK = re.compile(
     r"CONEALE_NATIVE_ROLLBACK status=(verified|failed)(?: stage=([a-zA-Z0-9_-]{1,48}))?"
 )
@@ -332,6 +333,7 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                 "--wait", "--pipe", "--service-type=exec",
                 "--unit=" + unit,
                 "--setenv=HOME=/home/opc", "--setenv=PYTHONDONTWRITEBYTECODE=1",
+                "--setenv=PYTHONUNBUFFERED=1",
                 "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
                 "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
                 "--property=NoNewPrivileges=yes", "--property=RestrictSUIDSGID=yes",
@@ -362,6 +364,9 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         shutil.rmtree(readable_root, ignore_errors=True)
     if result.returncode != 0:
         output = result.stdout + "\n" + result.stderr
+        stages = [match.group(1) for line in output.splitlines()
+                  if (match := SAFE_NATIVE_STAGE.fullmatch(line.strip()))]
+        last_stage = stages[-1] if stages else None
         failure = next((SAFE_NATIVE_FAILURE.fullmatch(line.strip()) for line in output.splitlines()
                         if SAFE_NATIVE_FAILURE.fullmatch(line.strip())), None)
         rollback = next((SAFE_NATIVE_ROLLBACK.fullmatch(line.strip()) for line in output.splitlines()
@@ -436,6 +441,8 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
             main_status = str(result.returncode) if 0 < result.returncode <= 255 else "0"
         if systemd_result == "success" and main_status != "0":
             systemd_result = "child_exit_unclassified"
+        elif systemd_result == "unknown" and not last_stage:
+            systemd_result = "child_exit_before_stage_marker"
         subprocess.run(
             ["systemctl", "--user", "--machine=opc@.host", "reset-failed", unit + ".service"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -444,12 +451,13 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         )
         raise NativeInstallerFailure(
             f"Native profile user-manager unit {unit} exited before emitting a safe failure marker "
-            f"(systemd {systemd_result}, main status {main_status})",
+            f"(systemd {systemd_result}, stage {last_stage or 'unknown'}, main status {main_status})",
             rollback="unverified",
             diagnostics={"native_failure_stage": "user_manager_unit",
                          "native_failure_category": systemd_result,
                          "native_failure_status": main_status,
                          "native_failure_systemd_code": main_code,
+                         **({"native_failure_last_stage": last_stage} if last_stage else {}),
                          **({"native_failure_module": child_module} if child_module else {}),
                          **({"native_failure_exception": child_exception} if child_exception else {})},
         )

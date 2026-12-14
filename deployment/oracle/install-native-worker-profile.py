@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install the native routing profile as the existing gateway user, not root."""
 import argparse, importlib.util, os, pathlib, re, shutil, stat, subprocess, sys, tempfile, time
+print("CONEALE_NATIVE_STAGE stage=python-entry", flush=True)
 import yaml
 P=pathlib.Path
 ROOT=P(__file__).resolve().parents[2]
@@ -148,12 +149,16 @@ def wait_gateway_active(*,stage="gateway-active-check",attempts=10,delay=1):
     raise RuntimeError("Native gateway did not become active")
 
 def main():
+    print("CONEALE_NATIVE_STAGE stage=argument-parse",flush=True)
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument("--apply",action="store_true");parser.add_argument("--release",default="");args=parser.parse_args()
     if args.release and not re.fullmatch(r"[0-9a-f]{40}",args.release):raise SystemExit("Invalid reviewed release")
+    print("CONEALE_NATIVE_STAGE stage=identity-check",flush=True)
     if os.getuid()==0 or run(["hostname","-s"],stage="identity-check").strip()!="hermes-network-vnic":raise SystemExit("Run as the native Oracle gateway user")
+    print("CONEALE_NATIVE_STAGE stage=profile-planning",flush=True)
     files,settings=plan(PROFILE)
     print("Configured Telegram toolsets:",", ".join(settings["platform_toolsets"]["telegram"]))
     if not args.apply:return
+    print("CONEALE_NATIVE_STAGE stage=gateway-state",flush=True)
     state=subprocess.run(["systemctl","--user","is-active",SERVICE],capture_output=True,text=True)
     if state.returncode not in (0,3):
         _failure("gateway-state","systemctl_state_unknown",state.returncode)
@@ -162,6 +167,7 @@ def main():
     # The maintenance executor's systemd sandbox grants write access only to
     # the existing native profile subtree, while keeping the rest of /home
     # read-only. Store rollback snapshots inside that same private subtree.
+    print("CONEALE_NATIVE_STAGE stage=backup-creation",flush=True)
     base=PROFILE/".coneale-profile-backups";base.mkdir(mode=0o700,parents=True,exist_ok=True)
     backup=P(tempfile.mkdtemp(prefix="rollback-",dir=base));before={}
     for p in files:
@@ -171,11 +177,15 @@ def main():
     print("Private rollback backup:",backup,flush=True)
     restarted=False
     try:
+        print("CONEALE_NATIVE_STAGE stage=profile-write",flush=True)
         for p,content in files.items():atomic(p,content.encode())
+        print("CONEALE_NATIVE_STAGE stage=profile-verification",flush=True)
         verify()
         if was_active:
             restarted=True
+            print("CONEALE_NATIVE_STAGE stage=gateway-restart",flush=True)
             run(["systemctl","--user","restart",SERVICE],timeout=45,stage="gateway-restart")
+            print("CONEALE_NATIVE_STAGE stage=gateway-health",flush=True)
             wait_gateway_active()
             print("Native continuation profile applied; gateway restarted and active.",flush=True)
         else:

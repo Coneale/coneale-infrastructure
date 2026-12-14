@@ -207,6 +207,7 @@ def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypa
     assert "--property=MemoryMax=192M" in argv
     assert argv[-3:]==["--apply","--release",release]
     assert "--setenv=PYTHONDONTWRITEBYTECODE=1" in argv
+    assert "--setenv=PYTHONUNBUFFERED=1" in argv
     assert "runuser" not in argv and "bash" not in argv
     readable_installer=Path(argv[argv.index("/usr/bin/python3")+1])
     assert readable_installer.name=="install-native-worker-profile.py"
@@ -321,6 +322,31 @@ def test_success_result_with_nonzero_exit_is_not_reported_as_success(monkeypatch
         executor["install_native_profile"]("e"*40,root)
     assert error.value.diagnostics["native_failure_category"]=="child_exit_unclassified"
     assert error.value.diagnostics["native_failure_status"]=="1"
+
+
+def test_native_profile_records_last_flushed_stage_without_raw_output(monkeypatch, tmp_path):
+    import runpy
+    from pathlib import Path
+    from types import SimpleNamespace
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["install_native_profile"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
+    def fake_run(argv,**kwargs):
+        if argv[0]=="systemd-run":
+            return SimpleNamespace(returncode=1,
+                stdout="CONEALE_NATIVE_STAGE stage=profile-planning\nprivate-profile-data",
+                stderr="token=never-store")
+        if "show" in argv:
+            return SimpleNamespace(returncode=0,
+                stdout="Result=success\nExecMainCode=0\nExecMainStatus=1\n",stderr="")
+        return SimpleNamespace(returncode=0,stdout="",stderr="")
+    monkeypatch.setattr(executor["subprocess"],"run",fake_run)
+    with pytest.raises(RuntimeError,match="stage profile-planning") as error:
+        executor["install_native_profile"]("e"*40,root)
+    assert error.value.diagnostics["native_failure_last_stage"]=="profile-planning"
+    assert error.value.diagnostics["native_failure_category"]=="child_exit_unclassified"
+    assert "private-profile-data" not in str(error.value)
+    assert "never-store" not in str(error.value)
 
 
 def test_native_profile_staged_inputs_are_readable_but_not_writable_by_gateway_user(tmp_path, monkeypatch):
