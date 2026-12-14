@@ -90,6 +90,8 @@ api_files=(
  integrations/beeper/__init__.py
  integrations/beeper/cli_executor.py
  pai_mcp/shared_skills/beeper-cli/SKILL.md
+ pai_mcp/shared_skills/coneale-motion-design/SKILL.md
+ pai_mcp/shared_skills/coneale-motion-design/reference/repositories.md
  pai_mcp/shared_skills/beeper-cli/UPSTREAM.json
  pai_mcp/shared_skills/video-production/SKILL.md
  pai_mcp/shared_skills/video-production/UPSTREAM.json

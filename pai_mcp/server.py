@@ -625,7 +625,7 @@ def query_context(query: str, limit: int = 10) -> dict[str, Any]:
     for words, names in [
         ("bug fix error failure debug", ("systematic-debugging",)),
         ("code coding develop software deploy test engineering", ("ponytail", "superpowers-tdd", "superpowers-verification")),
-        ("design ui ux frontend interface", ("impeccable", "claude-design")),
+        ("design ui ux frontend interface animation motion", ("impeccable", "claude-design", "coneale-motion-design")),
         ("study notes syllabus textbook exam module", ("study-notes",)),
     ]:
         if any(re.search(r"\b" + re.escape(word) + r"\w*\b", q) for word in words.split()):

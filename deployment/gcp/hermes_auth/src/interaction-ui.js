@@ -28,6 +28,29 @@ nav[aria-label="Administration"] a{padding:6px 8px}
 #overview{display:grid;gap:16px;grid-template-columns:repeat(2,minmax(0,1fr))}
 #overview .panel{margin-top:0}dl{overflow-wrap:anywhere}dd{margin:0 0 12px;color:var(--white)}
 @media(max-width:700px){#overview{grid-template-columns:1fr}}
+/* Motion system: local, finite, interruptible; no remote assets. */
+:root{--motion-fast:140ms;--motion-state:220ms;--motion-enter:300ms;--motion-ease:cubic-bezier(.22,1,.36,1)}
+main:not(.login-layout) .brand{margin-bottom:20px}
+main:has(nav[aria-label="Administration"]) .eyebrow{margin-bottom:8px}
+nav[aria-label="Administration"]{gap:6px;align-items:center;border-bottom:1px solid var(--border);font-size:0;padding-bottom:12px}
+nav[aria-label="Administration"] a{font-size:14px;text-decoration:none;min-height:44px;display:inline-flex;align-items:center;padding:8px 14px;border-radius:999px;color:#b5b5b5;transition:background-color var(--motion-state),color var(--motion-fast),transform var(--motion-fast) var(--motion-ease)}
+nav[aria-label="Administration"] a:hover,nav[aria-label="Administration"] a[aria-current]{background:var(--raised);color:white}
+nav[aria-label="Administration"] a:active{transform:scale(.97)}
+main:not(.login-layout) button{transition:transform var(--motion-fast) var(--motion-ease),background-color var(--motion-state),border-color var(--motion-state)}
+main:not(.login-layout) button:active:not(:disabled){transform:scale(.98)}
+main:not(.login-layout) input,main:not(.login-layout) select{transition:border-color var(--motion-fast),background-color var(--motion-state)}
+main:not(.login-layout) input:focus,main:not(.login-layout) select:focus{border-color:var(--accent)}
+.permission-check{border-radius:8px;transition:background-color var(--motion-state)}
+.permissions li:has(input:checked){background:rgba(255,255,255,.035)}
+@keyframes coneale-enter{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+@media(prefers-reduced-motion:no-preference){
+ main:not(.login-layout)>.identity,main:not(.login-layout)>nav,main:not(.login-layout)>section,main:not(.login-layout)>#overview{animation:coneale-enter var(--motion-enter) var(--motion-ease) both}
+ #overview>.panel:nth-child(2){animation:coneale-enter 300ms var(--motion-ease) 30ms both}
+ #overview>.panel:nth-child(3){animation:coneale-enter 300ms var(--motion-ease) 60ms both}
+ #overview>.panel:nth-child(4){animation:coneale-enter 300ms var(--motion-ease) 90ms both}
+ details[open]>:not(summary){animation:coneale-enter var(--motion-state) var(--motion-ease) both}
+}
+@media(prefers-reduced-motion:reduce){main:not(.login-layout) *{animation:none!important;transition:none!important;transform:none!important}}
 /* Coneale authentication: Morphic tokens, restrained motion, no remote assets. */
 .login-layout{--ease-out:cubic-bezier(.22,1,.36,1);max-width:1080px;min-height:100svh;display:grid;align-content:center;gap:0;padding:40px 24px;position:relative}
 .login-layout .identity{max-width:490px}
@@ -75,6 +98,12 @@ nav[aria-label="Administration"] a{padding:6px 8px}
 
 `;
 const SCRIPT = `
+const adminNav=document.querySelector('nav[aria-label="Administration"]');
+if(adminNav){
+ const links=[...adminNav.querySelectorAll('a[href]')];
+ function syncNav(){let best=null;for(const link of links){link.removeAttribute('aria-current');const url=new URL(link.href,location.href);if(url.pathname===location.pathname&&url.search===location.search&&url.hash===location.hash)best=link;}if(best)best.setAttribute('aria-current','page');}
+ syncNav();window.addEventListener('hashchange',syncNav);
+}
 const form=document.querySelector('form[data-login]');
 if(form){
  const method=form.elements.namedItem('method'),email=form.querySelector('[name=email]'),cred=form.querySelector('[name=credential]'),label=document.getElementById('credential-label'),emailField=document.getElementById('email-field');
@@ -85,7 +114,7 @@ if(form){
 for(const f of document.querySelectorAll('form')){
  const b=f.querySelector('button[type=submit]'),original=b?.textContent;
  let timer;
- f.addEventListener('submit',()=>{f.setAttribute('aria-busy','true');if(b){b.disabled=true;b.textContent=b.dataset.pending||'Continuing…';}const status=document.getElementById('status');if(status){status.textContent='Processing your request…';clearTimeout(timer);timer=setTimeout(()=>{status.textContent='The authorization is taking longer than expected. If it does not complete, return to the requesting application and start a new sign-in. Do not submit this request twice.';},20000);}});
+ f.addEventListener('submit',event=>{f.setAttribute('aria-busy','true');if(event.submitter?.name){event.submitter.setAttribute('aria-busy','true');}if(b){b.disabled=true;b.textContent=b.dataset.pending||'Continuing…';}const status=document.getElementById('status');if(status){status.textContent='Processing your request…';clearTimeout(timer);timer=setTimeout(()=>{status.textContent='The authorization is taking longer than expected. If it does not complete, return to the requesting application and start a new sign-in. Do not submit this request twice.';},20000);}});
  window.addEventListener('pageshow',event=>{if(event.persisted){f.removeAttribute('aria-busy');clearTimeout(timer);if(b){b.disabled=false;b.textContent=original;}const status=document.getElementById('status');if(status)status.textContent='';}});
 }
 `;

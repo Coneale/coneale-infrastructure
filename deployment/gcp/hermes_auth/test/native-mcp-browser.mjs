@@ -30,6 +30,9 @@ try{
   assert.equal(await page.getByRole('link',{name:'Authorize with provider'}).getAttribute('href'),'https://example.com/authorize?state=fixture');
   await mkdir('browser-evidence',{recursive:true});
   await page.screenshot({path:'browser-evidence/native-mcp-'+width+'.png',fullPage:true});
+  await page.emulateMedia({reducedMotion:'reduce'});
+  assert.equal(await page.locator('#native-connectors').evaluate(e=>getComputedStyle(e).animationName),'none');
+  assert.equal(await page.locator('button.primary').first().evaluate(e=>getComputedStyle(e).transitionDuration),'0s');
   await page.close();
   console.log('Browser form and viewport verified:',width);
  }

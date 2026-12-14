@@ -495,7 +495,10 @@
       "scope": "context:read",
       "access": "read_shared_skill; exact owner-authorized Beeper CLI tool routes",
       "state": "reviewed-cli-adapter-guidance-staged",
-      "dependencies": ["Official Beeper CLI v0.6.4", "Oracle scoped CLI adapter"],
+      "dependencies": [
+        "Official Beeper CLI v0.6.4",
+        "Oracle scoped CLI adapter"
+      ],
       "doc": "integrations/beeper/README.md"
     },
     {
@@ -506,6 +509,15 @@
       "state": "reviewed-shared-reference",
       "dependencies": [],
       "doc": "docs/deployment/skill-stack.md"
+    },
+    {
+      "id": "coneale-motion-design",
+      "kind": "skill",
+      "scope": "context:read",
+      "access": "Reviewed local motion guidance and 14 upstream references",
+      "state": "staged",
+      "dependencies": [],
+      "doc": "pai_mcp/shared_skills/coneale-motion-design/reference/repositories.md"
     }
   ]
 }
