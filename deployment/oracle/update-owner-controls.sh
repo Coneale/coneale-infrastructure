@@ -271,16 +271,6 @@ wait_api() {
  echo 'API health check failed' >&2
  return 1
 }
-schedule_executor_refresh() {
- [[ -n "$approved_task_id" ]] || return 0
- local refresh_id="${approved_task_id#task_}"
- [[ "$refresh_id" =~ ^[a-f0-9]{24}$ ]] || { echo 'Approved task ID cannot be used for the executor refresh unit.' >&2; return 1; }
- # The installer is itself running inside the maintenance executor. A
- # delayed, fixed systemd restart lets it persist the approval outcome first,
- # then creates a fresh systemd sandbox so updated BindReadOnlyPaths apply.
- systemd-run --quiet --collect --unit="coneale-maintenance-refresh-${refresh_id}.timer" \
-   --on-active=60s /usr/bin/systemctl restart coneale-maintenance-executor.service >/dev/null
-}
 rollback() {
   local failure_status=${1:-1}
   local failure_line=${2:-unknown}
@@ -317,7 +307,6 @@ rollback() {
   if [[ "$native_profile_attempted" == 1 && "$native_gateway_was_active" == 1 ]]; then native_user_systemctl restart hermes-gateway-oracle.service || restore_ok=0; fi
   if [[ "$executor_was_enabled" == 1 ]]; then systemctl enable coneale-maintenance-executor.service || restore_ok=0; fi
   if [[ "$executor_was_active" == 1 && -z "$approved_task_id" ]]; then systemctl restart coneale-maintenance-executor.service || restore_ok=0; fi
-  if [[ -n "$approved_task_id" ]]; then schedule_executor_refresh || restore_ok=0; fi
   local ready=0
   for _ in $(seq 1 30); do
     if probe_services && probe_mcp && probe_auth_health; then ready=1; break; fi
@@ -589,7 +578,6 @@ PY_HEALTH
  done
  [[ "$relay_ready" == 1 ]] || { echo 'Existing Telegram bot polling did not recover.' >&2; false; }
 fi
-if [[ -n "$approved_task_id" ]]; then schedule_executor_refresh; fi
 echo 'Existing Hermes Telegram polling transport and single-click owner approvals installed.'
 if [[ -n "$approved_task_id" ]]; then
   echo "CONEALE_NATIVE_PROFILE status=owner_install_required"

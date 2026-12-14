@@ -93,16 +93,15 @@ def test_production_maintenance_executor_is_fixed_and_installed_with_rollback_su
     assert "owner_action_required" not in executor
 
 
-def test_approved_owner_controls_deployment_refreshes_executor_mount_namespace():
+def test_executor_refresh_waits_until_the_deployment_task_outcome_is_persisted():
     installer = (ROOT / "deployment/oracle/update-owner-controls.sh").read_text()
-    refresh = installer.split("schedule_executor_refresh() {", 1)[1].split("\n}", 1)[0]
-    assert '[[ -n "$approved_task_id" ]] || return 0' in refresh
-    assert '[[ "$refresh_id" =~ ^[a-f0-9]{24}$ ]]' in refresh
-    assert 'systemd-run --quiet --collect --unit="coneale-maintenance-refresh-${refresh_id}.timer"' in refresh
-    assert "--on-active=60s /usr/bin/systemctl restart coneale-maintenance-executor.service" in refresh
-    assert 'if [[ -n "$approved_task_id" ]]; then schedule_executor_refresh || restore_ok=0; fi' in installer
+    executor = (ROOT / "deployment/oracle/maintenance-executor.py").read_text()
+    assert "schedule_executor_refresh" not in installer
+    assert "coneale-maintenance-refresh-" not in installer
+    assert 'get_store().finish_task(task_id, outcome)' in executor
+    assert executor.index("execute(task)") < executor.index("current_unit_mtime = UNIT_PATH.stat().st_mtime_ns")
+    assert '"systemctl", "--no-block", "restart", "coneale-maintenance-executor.service"' in executor
     assert installer.rstrip().endswith('trap - ERR INT TERM')
-    assert installer.count('if [[ -n "$approved_task_id" ]]; then schedule_executor_refresh; fi') == 1
 
 
 def test_maintenance_failure_diagnostics_accept_only_fixed_sanitized_record():
