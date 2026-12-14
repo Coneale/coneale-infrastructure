@@ -197,7 +197,8 @@ def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypa
     result=executor["install_native_profile"](release,root)
     assert result=={"release":release,"gateway":"active"}
     argv=calls[0][0]
-    assert argv[0:5]==["systemd-run","--quiet","--user","--machine=opc@.host","--wait"]
+    assert argv[0:5]==["systemd-run","--user","--machine=opc@.host","--wait","--pipe"]
+    assert "--collect" not in argv
     assert "--user" in argv and "--machine=opc@.host" in argv
     assert not any(value.startswith("--uid=") or value.startswith("--gid=") for value in argv)
     assert "--property=NoNewPrivileges=yes" in argv
@@ -221,6 +222,60 @@ def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypa
         executor["install_native_profile"](release,root)
     assert error.value.rollback_status=="unverified"
     assert error.value.diagnostics["native_failure_category"]=="spawn_error"
+
+
+def test_native_profile_unit_failure_records_only_allowlisted_systemd_status(monkeypatch, tmp_path):
+    import runpy
+    from pathlib import Path
+    from types import SimpleNamespace
+    release="e"*40
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["install_native_profile"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
+    calls=[]
+    def fake_run(argv,**kwargs):
+        calls.append((argv,kwargs))
+        if argv[0]=="systemd-run":
+            return SimpleNamespace(returncode=1,stdout="private output token=do-not-save\n",
+                                   stderr="provider path /private/profile.yaml token=do-not-save")
+        if "show" in argv:
+            return SimpleNamespace(returncode=0,
+                stdout="Result=oom-kill\nExecMainCode=2\nExecMainStatus=9\n",stderr="")
+        return SimpleNamespace(returncode=0,stdout="",stderr="")
+    monkeypatch.setattr(executor["subprocess"],"run",fake_run)
+    with pytest.raises(RuntimeError,match="systemd oom-kill") as error:
+        executor["install_native_profile"](release,root)
+    assert error.value.rollback_status=="unverified"
+    assert error.value.diagnostics=={
+        "native_failure_stage":"user_manager_unit",
+        "native_failure_category":"oom-kill",
+        "native_failure_status":"9",
+        "native_failure_systemd_code":"2",
+    }
+    assert "token=do-not-save" not in str(error.value)
+    assert ["systemctl","--user","--machine=opc@.host","show"]==calls[1][0][:4]
+    assert "reset-failed" in calls[2][0]
+
+
+def test_native_profile_user_manager_start_error_is_categorized_without_raw_stderr(monkeypatch, tmp_path):
+    import runpy
+    from pathlib import Path
+    from types import SimpleNamespace
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["install_native_profile"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
+    calls=[]
+    def fake_run(argv,**kwargs):
+        calls.append((argv,kwargs))
+        if argv[0]=="systemd-run":
+            return SimpleNamespace(returncode=1,stdout="",stderr="Failed to connect to bus: private-token-value")
+        return SimpleNamespace(returncode=1,stdout="",stderr="not found")
+    monkeypatch.setattr(executor["subprocess"],"run",fake_run)
+    with pytest.raises(RuntimeError,match="user_manager_unavailable") as error:
+        executor["install_native_profile"]("e"*40,root)
+    assert error.value.diagnostics["native_failure_category"]=="user_manager_unavailable"
+    assert error.value.diagnostics["native_failure_status"]=="1"
+    assert "private-token-value" not in str(error.value)
 
 
 def test_native_profile_staged_inputs_are_readable_but_not_writable_by_gateway_user(tmp_path, monkeypatch):

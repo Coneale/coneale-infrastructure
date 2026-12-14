@@ -328,8 +328,8 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
     try:
         result = subprocess.run(
             [
-                "systemd-run", "--quiet", "--user", "--machine=opc@.host",
-                "--wait", "--pipe", "--collect", "--service-type=exec",
+                "systemd-run", "--user", "--machine=opc@.host",
+                "--wait", "--pipe", "--service-type=exec",
                 "--unit=" + unit,
                 "--setenv=HOME=/home/opc", "--setenv=PYTHONDONTWRITEBYTECODE=1",
                 "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
@@ -376,13 +376,59 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                              "native_failure_status": status,
                              **({"native_rollback_status": rollback.group(1)} if rollback else {})},
             )
+        # Retain the failed transient unit long enough to read systemd's
+        # structured result. Raw stderr can contain local paths or profile
+        # data, so persist only the allowlisted result/code/status fields.
+        unit_state = subprocess.run(
+            ["systemctl", "--user", "--machine=opc@.host", "show", unit + ".service",
+             "--property=Result", "--property=ExecMainCode", "--property=ExecMainStatus", "--no-pager"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=8, check=False,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
+        )
+        fields = {}
+        if unit_state.returncode == 0:
+            fields = dict(line.split("=", 1) for line in unit_state.stdout.splitlines()
+                          if "=" in line)
+        allowed_results = {"success", "resources", "protocol", "timeout", "exit-code", "signal",
+                           "core-dump", "watchdog", "start-limit-hit", "oom-kill"}
+        systemd_result = fields.get("Result", "unknown")
+        if systemd_result not in allowed_results:
+            systemd_result = "unknown"
+        if systemd_result == "unknown":
+            stderr = result.stderr.lower()
+            for text, category in (
+                ("failed to connect to bus", "user_manager_unavailable"),
+                ("failed to start transient service", "transient_start_failed"),
+                ("failed to create transient", "transient_start_failed"),
+                ("permission denied", "permission_denied"),
+                ("no such file or directory", "missing_executable_or_input"),
+                ("already exists", "unit_name_conflict"),
+                ("timed out", "timeout"),
+            ):
+                if text in stderr:
+                    systemd_result = category
+                    break
+        raw_code = fields.get("ExecMainCode", "0")
+        main_code = raw_code if raw_code in {"0", "1", "2"} else "0"
+        raw_status = fields.get("ExecMainStatus", "0")
+        main_status = raw_status if raw_status.isdigit() and int(raw_status) <= 255 else "0"
+        if main_status == "0":
+            main_status = str(result.returncode) if 0 < result.returncode <= 255 else "0"
+        subprocess.run(
+            ["systemctl", "--user", "--machine=opc@.host", "reset-failed", unit + ".service"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=8, check=False,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
+        )
         raise NativeInstallerFailure(
             f"Native profile user-manager unit {unit} exited before emitting a safe failure marker "
-            f"(status {result.returncode})",
+            f"(systemd {systemd_result}, main status {main_status})",
             rollback="unverified",
             diagnostics={"native_failure_stage": "user_manager_unit",
-                         "native_failure_category": "no_safe_failure_marker",
-                         "native_failure_status": str(result.returncode)},
+                         "native_failure_category": systemd_result,
+                         "native_failure_status": main_status,
+                         "native_failure_systemd_code": main_code},
         )
     marker = f"CONEALE_NATIVE_PROFILE status=installed release={release} "
     records = [line for line in result.stdout.splitlines() if line.startswith(marker)]
@@ -395,6 +441,12 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
             diagnostics={"native_failure_stage": "completion_evidence",
                          "native_failure_category": "missing_marker", "native_failure_status": "1"},
         )
+    subprocess.run(
+        ["systemctl", "--user", "--machine=opc@.host", "reset-failed", unit + ".service"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=8, check=False,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
+    )
     return {"release": release, "gateway": records[0].rsplit("=", 1)[-1]}
 
 
