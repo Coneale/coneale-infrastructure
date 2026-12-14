@@ -30,6 +30,7 @@ from control_plane.storage import get_store
 LOG = logging.getLogger("coneale-maintenance-executor")
 REPO = "https://github.com/bchbenjamin/coneale-infrastructure.git"
 STAGE_ROOT = pathlib.Path("/var/lib/coneale-maintenance/staging")
+NATIVE_INPUT_ROOT = pathlib.Path("/var/lib/coneale-maintenance/native-profile-inputs")
 ALLOWED_DEPLOY_SCRIPT = "deployment/oracle/update-owner-controls.sh"
 ALLOWED_DEPLOY_SCRIPTS = {
     ACTION: ALLOWED_DEPLOY_SCRIPT,
@@ -262,19 +263,75 @@ bash "$script" '{run_id}' '{revision}' '{digest}'
     return {"revision": revision, "artifact_sha256": digest, "workflow_run_id": run_id}
 
 
-def install_native_profile(release: str, installer: pathlib.Path) -> dict[str, str]:
+NATIVE_PROFILE_INPUTS = (
+    "deployment/oracle/install-native-worker-profile.py",
+    "deployment/oracle/worker-only-native-config.py",
+    "integrations/hermes/worker-routing.md",
+    "integrations/hermes/skills/worker-routing/SKILL.md",
+    "integrations/hermes/skills/browser-workflow/SKILL.md",
+    "pai_mcp/shared_skills/study-notes/SKILL.md",
+    "pai_mcp/shared_skills/video-production/SKILL.md",
+)
+
+
+def prepare_native_profile_inputs(checkout: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Make only reviewed, non-secret installer inputs readable by opc.
+
+    Release extraction remains under the root-only staging directory. The
+    native installer must run as opc to write the profile, so copy its fixed
+    source inputs to a root-owned directory that opc may traverse and read but
+    cannot alter. This avoids relaxing permissions on the release checkout.
+    """
+    NATIVE_INPUT_ROOT.mkdir(mode=0o711, parents=True, exist_ok=True)
+    info = NATIVE_INPUT_ROOT.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022 or info.st_mode & 0o700 != 0o700):
+        raise RuntimeError("Native installer handoff directory permissions are unsafe")
+    NATIVE_INPUT_ROOT.chmod(0o711)
+    root = pathlib.Path(tempfile.mkdtemp(prefix="native-profile-", dir=NATIVE_INPUT_ROOT))
+    root.chmod(0o711)
+    try:
+        for relative in NATIVE_PROFILE_INPUTS:
+            source = checkout / relative
+            if source.is_symlink() or not source.is_file():
+                raise RuntimeError("Approved native profile input is missing or unsafe")
+            destination = root / relative
+            destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            parent = destination.parent
+            while parent != root:
+                parent.chmod(0o755)
+                parent = parent.parent
+            shutil.copyfile(source, destination, follow_symlinks=False)
+            destination.chmod(0o644)
+        installer = root / NATIVE_PROFILE_INPUTS[0]
+        return root, installer
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+
+
+def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, str]:
     """Run only the reviewed native profile installer as the gateway owner."""
-    result = subprocess.run(
-        [
-            "runuser", "-u", "opc", "--", "env",
-            "HOME=/home/opc", "XDG_RUNTIME_DIR=/run/user/1000",
-            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
-            "/usr/bin/python3", str(installer), "--apply", "--release", release,
-        ],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, timeout=MAX_SECONDS, check=False,
-        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
-    )
+    readable_root, installer = prepare_native_profile_inputs(checkout)
+    try:
+        result = subprocess.run(
+            [
+                "runuser", "-u", "opc", "--", "env",
+                "HOME=/home/opc", "PYTHONDONTWRITEBYTECODE=1",
+                "XDG_RUNTIME_DIR=/run/user/1000",
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+                "/usr/bin/python3", str(installer), "--apply", "--release", release,
+            ],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=MAX_SECONDS, check=False,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        # Persist only a stable category, never the full exception/path.
+        category = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "spawn_or_access_error"
+        raise RuntimeError(f"Native profile installer {category}") from None
+    finally:
+        shutil.rmtree(readable_root, ignore_errors=True)
     if result.returncode != 0:
         failure = next((SAFE_NATIVE_FAILURE.fullmatch(line.strip()) for line in result.stderr.splitlines()
                         if SAFE_NATIVE_FAILURE.fullmatch(line.strip())), None)
@@ -332,7 +389,7 @@ def execute(task: dict[str, Any]) -> None:
         installer = stage / installer_relative
         if payload["action"] == NATIVE_PROFILE_ACTION:
             phase = "native-profile-installation"
-            installed = install_native_profile(release, installer)
+            installed = install_native_profile(release, stage)
             verification = (
                 f"Native profile from release {release} installed; gateway {installed['gateway']}; "
                 "Telegram settings, required MCP tool discovery, and rollback behavior verified by installer."

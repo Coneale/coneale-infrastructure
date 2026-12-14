@@ -176,7 +176,7 @@ def test_beeper_cli_executor_deployment_is_exact_telegram_approved_release(tmp_p
         assert release in owner_message({"payload":payload})
 
 
-def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypatch):
+def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypatch, tmp_path):
     import runpy
     from pathlib import Path
     from types import SimpleNamespace
@@ -190,16 +190,60 @@ def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypa
     assert release in message and "rolls back on failure" in message
     root=Path(__file__).resolve().parents[2]
     executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["install_native_profile"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
     calls=[]
     monkeypatch.setattr(executor["subprocess"],"run",lambda argv,**kwargs:(calls.append((argv,kwargs)) or SimpleNamespace(
         returncode=0,stdout=f"CONEALE_NATIVE_PROFILE status=installed release={release} gateway=active\n",stderr="")))
-    result=executor["install_native_profile"](release,Path("/stage/profile.py"))
+    result=executor["install_native_profile"](release,root)
     assert result=={"release":release,"gateway":"active"}
     argv=calls[0][0]
     assert argv[:5]==["runuser","-u","opc","--","env"]
     assert argv[-3:]==["--apply","--release",release]
+    assert "PYTHONDONTWRITEBYTECODE=1" in argv
     assert "bash" not in argv
+    readable_installer=Path(argv[argv.index("/usr/bin/python3")+1])
+    assert readable_installer.name=="install-native-worker-profile.py"
+    assert not readable_installer.exists(), "temporary reviewed installer inputs must be removed"
     monkeypatch.setattr(executor["subprocess"],"run",lambda *a,**k:SimpleNamespace(
         returncode=0,stdout="CONEALE_NATIVE_PROFILE status=installed release="+"d"*40+" gateway=active\n",stderr=""))
     with pytest.raises(RuntimeError,match="completion evidence"):
-        executor["install_native_profile"](release,Path("/stage/profile.py"))
+        executor["install_native_profile"](release,root)
+
+
+def test_native_profile_staged_inputs_are_readable_but_not_writable_by_gateway_user(tmp_path, monkeypatch):
+    import runpy
+    import stat
+    from pathlib import Path
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["prepare_native_profile_inputs"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
+    accessible,installer=executor["prepare_native_profile_inputs"](root)
+    try:
+        assert stat.S_IMODE(accessible.stat().st_mode)==0o711
+        for relative in executor["NATIVE_PROFILE_INPUTS"]:
+            copied=accessible/relative
+            assert copied.is_file() and not copied.is_symlink()
+            assert stat.S_IMODE(copied.stat().st_mode)==0o644
+            parent=copied.parent
+            while parent != accessible:
+                assert stat.S_IMODE(parent.stat().st_mode)==0o755
+                parent=parent.parent
+        assert stat.S_IMODE(installer.stat().st_mode)==0o644
+        assert installer.name=="install-native-worker-profile.py"
+    finally:
+        import shutil
+        shutil.rmtree(accessible)
+
+
+def test_native_installer_spawn_error_is_sanitized(monkeypatch, tmp_path):
+    import runpy
+    from pathlib import Path
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["install_native_profile"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
+    def fail(*args,**kwargs):
+        raise PermissionError("private staging path /secret")
+    monkeypatch.setattr(executor["subprocess"],"run",fail)
+    with pytest.raises(RuntimeError,match="spawn_or_access_error") as error:
+        executor["install_native_profile"]("a"*40,root)
+    assert "/secret" not in str(error.value)
