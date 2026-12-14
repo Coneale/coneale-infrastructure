@@ -303,6 +303,26 @@ def test_native_profile_child_import_error_is_sanitized(monkeypatch, tmp_path):
     assert "never-store" not in str(error.value)
 
 
+def test_success_result_with_nonzero_exit_is_not_reported_as_success(monkeypatch, tmp_path):
+    import runpy
+    from pathlib import Path
+    from types import SimpleNamespace
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["install_native_profile"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
+    def fake_run(argv,**kwargs):
+        if argv[0]=="systemd-run":
+            return SimpleNamespace(returncode=1,stdout="",stderr="")
+        if "show" in argv:
+            return SimpleNamespace(returncode=0,stdout="Result=success\nExecMainCode=0\nExecMainStatus=1\n",stderr="")
+        return SimpleNamespace(returncode=0,stdout="",stderr="")
+    monkeypatch.setattr(executor["subprocess"],"run",fake_run)
+    with pytest.raises(RuntimeError,match="child_exit_unclassified") as error:
+        executor["install_native_profile"]("e"*40,root)
+    assert error.value.diagnostics["native_failure_category"]=="child_exit_unclassified"
+    assert error.value.diagnostics["native_failure_status"]=="1"
+
+
 def test_native_profile_staged_inputs_are_readable_but_not_writable_by_gateway_user(tmp_path, monkeypatch):
     import runpy
     import stat

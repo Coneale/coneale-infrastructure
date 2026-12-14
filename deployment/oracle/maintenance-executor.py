@@ -395,18 +395,19 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         systemd_result = fields.get("Result", "unknown")
         if systemd_result not in allowed_results:
             systemd_result = "unknown"
+        child_output = result.stdout + "\n" + result.stderr
         child_exception = None
         child_module = None
-        if "Traceback (most recent call last)" in result.stderr:
+        if "Traceback (most recent call last)" in child_output:
             exception = re.search(
-                r"(?m)^([A-Za-z_][A-Za-z0-9_.]*)(?::|$)", result.stderr.splitlines()[-1]
-                if result.stderr.splitlines() else "",
+                r"(?m)^([A-Za-z_][A-Za-z0-9_.]*)(?::|$)", child_output.splitlines()[-1]
+                if child_output.splitlines() else "",
             )
             if exception:
                 child_exception = exception.group(1).rsplit(".", 1)[-1]
                 if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,47}", child_exception):
                     child_exception = "Other"
-            module = re.search(r"No module named ['\"]([A-Za-z0-9_.-]{1,80})['\"]", result.stderr)
+            module = re.search(r"No module named ['\"]([A-Za-z0-9_.-]{1,80})['\"]", child_output)
             if module:
                 child_module = module.group(1).replace(".", "_").replace("-", "_")
                 child_module = re.sub(r"[^A-Za-z0-9_]", "_", child_module)[:80]
@@ -414,7 +415,7 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
             elif child_exception:
                 systemd_result = "python_" + child_exception.lower()
         if systemd_result == "unknown":
-            stderr = result.stderr.lower()
+            stderr = child_output.lower()
             for text, category in (
                 ("failed to connect to bus", "user_manager_unavailable"),
                 ("failed to start transient service", "transient_start_failed"),
@@ -433,6 +434,8 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         main_status = raw_status if raw_status.isdigit() and int(raw_status) <= 255 else "0"
         if main_status == "0":
             main_status = str(result.returncode) if 0 < result.returncode <= 255 else "0"
+        if systemd_result == "success" and main_status != "0":
+            systemd_result = "child_exit_unclassified"
         subprocess.run(
             ["systemctl", "--user", "--machine=opc@.host", "reset-failed", unit + ".service"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
