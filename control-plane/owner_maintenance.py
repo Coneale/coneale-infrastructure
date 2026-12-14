@@ -8,6 +8,7 @@ TASKS_ACTION = "deploy_coneale_tasks"
 TASKS_REPOSITORY = "bchbenjamin/coneale-tasks"
 TASKS_ARTIFACT = "coneale-tasks-native-preview-x64"
 BEEPER_EXECUTOR_ACTION = "deploy_beeper_cli_executor"
+NATIVE_PROFILE_ACTION = "install_native_worker_profile"
 APPROVED_STATUS = "queued"
 
 def validate_request(target, payload):
@@ -20,6 +21,10 @@ def validate_request(target, payload):
     if payload.get("action") == BEEPER_EXECUTOR_ACTION:
         if set(payload) != {"action", "release"} or not isinstance(payload["release"], str) or not re.fullmatch(r"[0-9a-f]{40}", payload["release"]):
             raise ValueError("Use deploy_beeper_cli_executor and a full reviewed Git commit SHA")
+        return payload
+    if payload.get("action") == NATIVE_PROFILE_ACTION:
+        if set(payload) != {"action", "release"} or not isinstance(payload["release"], str) or not re.fullmatch(r"[0-9a-f]{40}", payload["release"]):
+            raise ValueError("Use install_native_worker_profile and a full reviewed Git commit SHA")
         return payload
     if payload.get("action") == TASKS_ACTION:
         expected = {"action", "repository", "revision", "workflow_run_id", "artifact", "artifact_sha256"}
@@ -48,6 +53,11 @@ def owner_message(task):
                 "to the existing Oracle Beeper VM. The action replaces only the fixed executor, preserves the Beeper profile and operation database, "
                 "backs up the prior executor, verifies its SHA-256 and runs a read-only account-list smoke check; it rolls back if verification fails. "
                 "Approve or reject once in this Telegram message; no authenticator code or follow-up confirmation is required.")
+    if isinstance(payload, dict) and payload.get("action") == NATIVE_PROFILE_ACTION:
+        return (f"Installs the native Hermes worker-routing and continuation profile from exact reviewed release {payload.get('release', 'unknown')[:40]} "
+                "for the existing Oracle gateway user. The installer preserves credentials, history, models and unrelated settings, "
+                "backs up changed files, verifies Telegram toolsets, auto-resume and MCP discovery, and rolls back on failure. "
+                "The gateway is restarted only if it was already active. Approve or reject once in this Telegram message.")
     return ("This legacy owner_action_required request cannot be executed or approved in place. "
             "Submit a fresh request for the exact reviewed Coneale control-plane release. "
             "The current Telegram approval bridge can authorize that request with one button; "

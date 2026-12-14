@@ -148,7 +148,8 @@ def wait_gateway_active(*,stage="gateway-active-check",attempts=10,delay=1):
     raise RuntimeError("Native gateway did not become active")
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument("--apply",action="store_true");args=parser.parse_args()
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument("--apply",action="store_true");parser.add_argument("--release",default="");args=parser.parse_args()
+    if args.release and not re.fullmatch(r"[0-9a-f]{40}",args.release):raise SystemExit("Invalid reviewed release")
     if os.getuid()==0 or run(["hostname","-s"],stage="identity-check").strip()!="hermes-network-vnic":raise SystemExit("Run as the native Oracle gateway user")
     files,settings=plan(PROFILE)
     print("Configured Telegram toolsets:",", ".join(settings["platform_toolsets"]["telegram"]))
@@ -158,7 +159,10 @@ def main():
         _failure("gateway-state","systemctl_state_unknown",state.returncode)
         raise RuntimeError("Could not determine native gateway state")
     was_active=state.returncode==0 and state.stdout.strip()=="active"
-    base=P.home()/".local/share/coneale-native-profile";base.mkdir(mode=0o700,parents=True,exist_ok=True)
+    # The maintenance executor's systemd sandbox grants write access only to
+    # the existing native profile subtree, while keeping the rest of /home
+    # read-only. Store rollback snapshots inside that same private subtree.
+    base=PROFILE/".coneale-profile-backups";base.mkdir(mode=0o700,parents=True,exist_ok=True)
     backup=P(tempfile.mkdtemp(prefix="rollback-",dir=base));before={}
     for p in files:
         before[p]=p.read_bytes() if checked(p,PROFILE) else None
@@ -176,6 +180,9 @@ def main():
             print("Native continuation profile applied; gateway restarted and active.",flush=True)
         else:
             print("Native continuation profile installed and verified; gateway was stopped and remains stopped.",flush=True)
+        if args.release:
+            gateway="active" if was_active else "stopped"
+            print(f"CONEALE_NATIVE_PROFILE status=installed release={args.release} gateway={gateway}",flush=True)
     except BaseException:
         rollback_stage="restore_files"
         try:

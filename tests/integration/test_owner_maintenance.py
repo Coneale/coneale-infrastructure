@@ -174,3 +174,32 @@ def test_beeper_cli_executor_deployment_is_exact_telegram_approved_release(tmp_p
         assert claimed["task_id"]==task["task_id"] and claimed["payload"]==payload
         assert store.claim_approved_maintenance() is None
         assert release in owner_message({"payload":payload})
+
+
+def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypatch):
+    import runpy
+    from pathlib import Path
+    from types import SimpleNamespace
+    from control_plane.owner_maintenance import NATIVE_PROFILE_ACTION, owner_message, validate_request
+    release="c"*40
+    payload={"action":NATIVE_PROFILE_ACTION,"release":release}
+    assert validate_request("oracle",payload)==payload
+    for invalid in ({**payload,"command":"id"},{"action":NATIVE_PROFILE_ACTION,"release":"main"}):
+        with pytest.raises(ValueError): validate_request("oracle",invalid)
+    message=owner_message({"payload":payload})
+    assert release in message and "rolls back on failure" in message
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    calls=[]
+    monkeypatch.setattr(executor["subprocess"],"run",lambda argv,**kwargs:(calls.append((argv,kwargs)) or SimpleNamespace(
+        returncode=0,stdout=f"CONEALE_NATIVE_PROFILE status=installed release={release} gateway=active\n",stderr="")))
+    result=executor["install_native_profile"](release,Path("/stage/profile.py"))
+    assert result=={"release":release,"gateway":"active"}
+    argv=calls[0][0]
+    assert argv[:5]==["runuser","-u","opc","--","env"]
+    assert argv[-3:]==["--apply","--release",release]
+    assert "bash" not in argv
+    monkeypatch.setattr(executor["subprocess"],"run",lambda *a,**k:SimpleNamespace(
+        returncode=0,stdout="CONEALE_NATIVE_PROFILE status=installed release="+"d"*40+" gateway=active\n",stderr=""))
+    with pytest.raises(RuntimeError,match="completion evidence"):
+        executor["install_native_profile"](release,Path("/stage/profile.py"))

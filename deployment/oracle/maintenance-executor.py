@@ -24,7 +24,7 @@ import time
 from typing import Any
 
 from control_plane.audit.logger import AuditLogger
-from control_plane.owner_maintenance import ACTION, BEEPER_EXECUTOR_ACTION, TASKS_ACTION, TARGET, validate_request
+from control_plane.owner_maintenance import ACTION, BEEPER_EXECUTOR_ACTION, NATIVE_PROFILE_ACTION, TASKS_ACTION, TARGET, validate_request
 from control_plane.storage import get_store
 
 LOG = logging.getLogger("coneale-maintenance-executor")
@@ -34,6 +34,7 @@ ALLOWED_DEPLOY_SCRIPT = "deployment/oracle/update-owner-controls.sh"
 ALLOWED_DEPLOY_SCRIPTS = {
     ACTION: ALLOWED_DEPLOY_SCRIPT,
     BEEPER_EXECUTOR_ACTION: "deployment/oracle/update-beeper-cli-executor.sh",
+    NATIVE_PROFILE_ACTION: "deployment/oracle/install-native-worker-profile.py",
 }
 POLL_SECONDS = 5
 MAX_SECONDS = 900
@@ -261,6 +262,38 @@ bash "$script" '{run_id}' '{revision}' '{digest}'
     return {"revision": revision, "artifact_sha256": digest, "workflow_run_id": run_id}
 
 
+def install_native_profile(release: str, installer: pathlib.Path) -> dict[str, str]:
+    """Run only the reviewed native profile installer as the gateway owner."""
+    result = subprocess.run(
+        [
+            "runuser", "-u", "opc", "--", "env",
+            "HOME=/home/opc", "XDG_RUNTIME_DIR=/run/user/1000",
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+            "/usr/bin/python3", str(installer), "--apply", "--release", release,
+        ],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, timeout=MAX_SECONDS, check=False,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
+    )
+    if result.returncode != 0:
+        failure = next((SAFE_NATIVE_FAILURE.fullmatch(line.strip()) for line in result.stderr.splitlines()
+                        if SAFE_NATIVE_FAILURE.fullmatch(line.strip())), None)
+        rollback = next((SAFE_NATIVE_ROLLBACK.fullmatch(line.strip()) for line in result.stderr.splitlines()
+                         if SAFE_NATIVE_ROLLBACK.fullmatch(line.strip())), None)
+        if failure:
+            stage, category, status = failure.groups()
+            suffix = f"; rollback {rollback.group(1)}" if rollback else ""
+            raise RuntimeError(f"Native profile installation failed at {stage} ({category}, status {status}){suffix}")
+        raise RuntimeError(f"Native profile installer exited with status {result.returncode}")
+    marker = f"CONEALE_NATIVE_PROFILE status=installed release={release} "
+    records = [line for line in result.stdout.splitlines() if line.startswith(marker)]
+    if len(records) != 1 or records[0] not in {
+        marker + "gateway=active", marker + "gateway=stopped",
+    }:
+        raise RuntimeError("Native profile installer did not return verified completion evidence")
+    return {"release": release, "gateway": records[0].rsplit("=", 1)[-1]}
+
+
 def execute(task: dict[str, Any]) -> None:
     task_id = task["task_id"]
     phase = "artifact-verification"
@@ -297,6 +330,21 @@ def execute(task: dict[str, Any]) -> None:
         stage, archive_path, archive_sha256 = stage_release(release)
         installer_relative = ALLOWED_DEPLOY_SCRIPTS[payload["action"]]
         installer = stage / installer_relative
+        if payload["action"] == NATIVE_PROFILE_ACTION:
+            phase = "native-profile-installation"
+            installed = install_native_profile(release, installer)
+            verification = (
+                f"Native profile from release {release} installed; gateway {installed['gateway']}; "
+                "Telegram settings, required MCP tool discovery, and rollback behavior verified by installer."
+            )
+            if not get_store().finish_task(task_id, {"returncode": 0, "verification": verification}):
+                raise RuntimeError("Could not record native profile installation completion")
+            audit(task, "native_profile_installation_completed", "completed", {
+                "release": release, "source_archive_sha256": archive_sha256, "gateway": installed["gateway"],
+            })
+            LOG.info(json.dumps({"event": "native_profile_installation_completed", "task_id": task_id,
+                                 "release": release, "gateway": installed["gateway"]}))
+            return
         # The installer independently verifies the running approved task,
         # exact payload and SHA before making changes. No SHA prompt or shell
         # command from the requester is accepted.

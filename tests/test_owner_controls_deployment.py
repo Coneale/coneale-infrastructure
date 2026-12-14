@@ -85,6 +85,7 @@ def test_production_maintenance_executor_is_fixed_and_installed_with_rollback_su
     assert "requires_approval" in executor and "deploy:execute" in executor
     assert "ProtectSystem=full" in unit and "NoNewPrivileges=yes" in unit
     assert "ProtectHome=read-only" in unit
+    assert "ReadWritePaths=" in unit and "/home/opc/.hermes-pi" in unit
     assert "BindReadOnlyPaths=/home/opc/.ssh/pai-pi-execution-ed25519 /home/opc/.ssh/known_hosts" in unit
     assert "UNIT_PATH = pathlib.Path(\"/etc/systemd/system/coneale-maintenance-executor.service\")" in executor
     assert '"systemctl", "--no-block", "restart", "coneale-maintenance-executor.service"' in executor
@@ -201,6 +202,8 @@ def test_executor_passes_the_actual_hashed_archive_to_installer(tmp_path, monkey
     installer.write_text("#!/bin/bash\nexit 0\n")
     beeper_installer = source / "deployment/oracle/update-beeper-cli-executor.sh"
     beeper_installer.write_text("#!/bin/bash\nexit 0\n")
+    native_installer = source / "deployment/oracle/install-native-worker-profile.py"
+    native_installer.write_text("raise SystemExit(0)\n")
 
     def git(*args):
         return subprocess.check_output(("git", "-C", str(source), *args), text=True).strip()
