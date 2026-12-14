@@ -267,6 +267,7 @@ def execute(task: dict[str, Any]) -> None:
     diagnostic = {}
     exit_code = 1
     rollback = "not-needed"
+    beeper_executor_sha256 = None
     try:
         payload = validate_request(task.get("target_node"), task.get("payload"))
         if (
@@ -323,6 +324,8 @@ def execute(task: dict[str, Any]) -> None:
                 rollback = diagnostic["native_rollback_status"]
             if diagnostic.get("beeper_rollback_status") in {"verified", "failed"}:
                 rollback = diagnostic["beeper_rollback_status"]
+            elif diagnostic.get("beeper_rollback_status") == "not_needed":
+                rollback = "not-needed"
             if diagnostic:
                 raise RuntimeError(message)
             raise RuntimeError(f"Constrained installer exited with status {result.returncode}")
@@ -338,6 +341,7 @@ def execute(task: dict[str, Any]) -> None:
             if (deployed != expected or not isinstance(expected["sha256"], str)
                     or not re.fullmatch(r"[0-9a-f]{64}", expected["sha256"])):
                 raise RuntimeError("Beeper executor installer did not return verified deployment evidence")
+            beeper_executor_sha256 = expected["sha256"]
             verification = (f"Beeper CLI executor from release {release} installed on the Oracle Beeper VM; "
                             "file checksum and read-only authenticated account-list probe passed; previous executor backed up.")
         else:
@@ -347,6 +351,8 @@ def execute(task: dict[str, Any]) -> None:
                 raise RuntimeError("Personal AI API post-deployment health probe failed")
             verification = f"Release {release} installed; API health passed; rollback backup created by installer."
         outcome = {"returncode": 0, "verification": verification}
+        if beeper_executor_sha256:
+            outcome["beeper_executor_sha256"] = beeper_executor_sha256
         if "CONEALE_NATIVE_PROFILE status=owner_install_required" in result.stdout.splitlines():
             outcome["native_profile_status"] = "owner_install_required"
             outcome["verification"] += " Native profile requires separate owner installation."
@@ -354,6 +360,7 @@ def execute(task: dict[str, Any]) -> None:
             raise RuntimeError("Could not record deployment completion")
         audit(task, "maintenance_executor_completed", "completed", {
             "release": release, "source_archive_sha256": archive_sha256,
+            **({"beeper_executor_sha256": beeper_executor_sha256} if beeper_executor_sha256 else {}),
         })
         LOG.info(json.dumps({"event": "maintenance_completed", "task_id": task_id, "release": release}))
     except Exception as exc:

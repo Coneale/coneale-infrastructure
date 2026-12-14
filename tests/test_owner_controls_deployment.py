@@ -121,6 +121,8 @@ def test_beeper_executor_is_a_fixed_release_bound_maintenance_action():
     message,details=parsed("token=never-log\nCONEALE_BEEPER_EXECUTOR_FAILURE phase=postinstall_probe status=1 rollback=verified\n")
     assert message=="Beeper CLI executor deployment failed during postinstall_probe (status 1); rollback verified"
     assert details["beeper_rollback_status"]=="verified" and "never-log" not in message
+    _,not_needed=parsed("CONEALE_BEEPER_EXECUTOR_FAILURE phase=private_ssh status=1 rollback=not_needed\n")
+    assert not_needed["beeper_rollback_status"]=="not_needed"
 
 
 def test_executor_refresh_waits_until_the_deployment_task_outcome_is_persisted():
