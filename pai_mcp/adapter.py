@@ -61,6 +61,8 @@ AVAILABLE_TOOLS = [
     {"name": "client_capabilities", "description": "Inspect authenticated scopes.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "read_context_document", "description": "Read a bounded memory page.", "inputSchema": {"type": "object", "properties": {"document_id": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}, "required": ["document_id"]}},
     {"name": "remember_context", "description": "Save explicitly owner-approved memory.", "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}, "body": {"type": "string"}, "kind": {"type": "string"}, "owner_confirmed": {"type": "boolean"}}, "required": ["title", "body", "owner_confirmed"]}},
+    {"name": "save_workflow_checkpoint", "description": "Create or revision-checkpoint your own compact durable workflow state. Do not include secrets or raw tool output.", "inputSchema": {"type": "object", "properties": {"workflow_id": {"type": "string", "maxLength": 128}, "record": {"type": "object", "properties": {"revision": {"type": "integer", "minimum": 0}, "objective": {"type": "string", "maxLength": 2000}, "status": {"type": "string", "enum": ["planned", "running", "approval_required", "blocked", "completed", "failed", "rejected", "expired", "cancelled"]}, "completed": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "pending": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "next_action": {"type": "string", "maxLength": 2000}, "references": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "artifact_refs": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "task_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "dependencies": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "repositories": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "acceptance": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "evidence": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "blockers": {"type": "array", "items": {"type": "string"}, "maxItems": 50}}, "required": ["revision", "objective", "status"], "additionalProperties": False}}, "required": ["workflow_id", "record"]}},
+    {"name": "read_workflow_checkpoint", "description": "Read your own workflow checkpoint by id; checkpoints are isolated by OAuth client and owner identity.", "inputSchema": {"type": "object", "properties": {"workflow_id": {"type": "string", "maxLength": 128}}, "required": ["workflow_id"]}},
 ]
 
 
@@ -103,6 +105,16 @@ class MCPProtocolAdapter:
         routes = {
             "client_capabilities": ("GET", "/v1/auth/me", None),
             "remember_context": ("POST", "/v1/context/remember", arguments),
+            "save_workflow_checkpoint": (
+                "POST",
+                f"/v1/context/workflows/{quote(str(arguments.get('workflow_id', '')), safe='')}",
+                arguments.get("record", {}),
+            ),
+            "read_workflow_checkpoint": (
+                "GET",
+                f"/v1/context/workflows/{quote(str(arguments.get('workflow_id', '')), safe='')}",
+                None,
+            ),
             "read_context_document": (
                 "GET",
                 f"/v1/context/documents/{quote(str(arguments.get('document_id', '')), safe='')}?offset={int(arguments.get('offset', 0))}&limit={int(arguments.get('limit', 12000))}",

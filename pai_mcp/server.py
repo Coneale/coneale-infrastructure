@@ -672,6 +672,22 @@ def remember_context(title: str, body: str, owner_confirmed: bool = False, kind:
     })
 
 
+@server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False))
+def save_workflow_checkpoint(workflow_id: str, record: dict[str, Any]) -> dict[str, Any]:
+    """Persist compact workflow progress with an expected revision; scoped to this client and owner."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", workflow_id):
+        raise ValueError("Invalid workflow id")
+    return _api("POST", f"/v1/context/workflows/{quote(workflow_id, safe='')}", record)
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def read_workflow_checkpoint(workflow_id: str) -> dict[str, Any]:
+    """Resume this client's persisted workflow checkpoint without exposing other clients' work."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", workflow_id):
+        raise ValueError("Invalid workflow id")
+    return _api("GET", f"/v1/context/workflows/{quote(workflow_id, safe='')}")
+
+
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def list_integrations() -> dict[str, Any]:
     """Discover explicitly owner-enabled, scoped upstream MCP integrations and approved tool schemas."""

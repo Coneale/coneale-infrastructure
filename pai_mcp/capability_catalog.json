@@ -19,7 +19,7 @@
     {
       "id": "shared_memory",
       "kind": "native-mcp",
-      "access": "query_context / remember_context",
+      "access": "query_context / remember_context / save_workflow_checkpoint / read_workflow_checkpoint",
       "scope": "context:read",
       "state": "live",
       "dependencies": [

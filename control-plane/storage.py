@@ -614,32 +614,139 @@ class SQLiteStore:
         result["next_offset"] = end if end < result["total_chars"] else None
         return result
 
+    def save_workflow(
+        self,
+        client_id: str,
+        user_identity: str,
+        workflow_id: str,
+        record: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Create or revision-checkpoint a workflow in the caller's namespace.
+
+        The caller supplies the revision it last read (zero for a new workflow).
+        A compare-and-swap update prevents concurrent continuations from silently
+        overwriting each other's state. Workflow bodies are deliberately bounded.
+        """
+        if not all(isinstance(v, str) and v and len(v) <= 256 for v in
+                   (client_id, user_identity, workflow_id)):
+            raise ValueError("workflow identity fields must be non-empty strings of at most 256 characters")
+        if not isinstance(record, dict) or not isinstance(record.get("revision"), int):
+            raise ValueError("workflow record must include an integer revision")
+        allowed_fields = {
+            "objective", "status", "completed", "pending", "next_action",
+            "references", "artifact_refs", "task_ids", "dependencies",
+            "repositories", "acceptance", "evidence", "blockers", "revision",
+        }
+        if set(record) - allowed_fields:
+            raise ValueError("workflow record contains unsupported fields")
+        if record.get("status") not in {
+            "planned", "running", "approval_required", "blocked", "completed",
+            "failed", "rejected", "expired", "cancelled",
+        }:
+            raise ValueError("workflow status is invalid")
+        for key, value in record.items():
+            if key == "revision":
+                continue
+            if key == "status":
+                continue
+            if isinstance(value, str):
+                if len(value) > 2000:
+                    raise ValueError("workflow field exceeds the 2 KB limit")
+            elif isinstance(value, list):
+                if len(value) > 50 or any(not isinstance(item, str) or len(item) > 1000 for item in value):
+                    raise ValueError("workflow list fields accept at most 50 strings of 1 KB each")
+            else:
+                raise ValueError("workflow fields must be strings, string lists, status, or revision")
+        if record["revision"] < 0:
+            raise ValueError("workflow revision cannot be negative")
+        body = canonical_json(record)
+        if len(body.encode("utf-8")) > 64_000:
+            raise ValueError("workflow checkpoint exceeds the 64 KB limit")
+
+        namespace = hashlib.sha256(
+            (client_id + "\0" + user_identity + "\0" + workflow_id).encode("utf-8")
+        ).hexdigest()
+        document_id = "workflow_" + namespace
+        source = "workflow:" + client_id
+        now = utcnow()
+        with self._lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT body FROM context_documents WHERE document_id=?", (document_id,)
+            ).fetchone()
+            if row is None:
+                if record["revision"] != 0:
+                    db.rollback()
+                    raise ValueError("workflow revision conflict")
+                next_revision = 1
+                title = "Workflow " + workflow_id
+                saved = {**record, "revision": next_revision}
+                db.execute(
+                    "INSERT INTO context_documents VALUES(?,?,?,?,?)",
+                    (document_id, title, canonical_json(saved), source, now),
+                )
+            else:
+                current = json.loads(row["body"])
+                if current.get("revision") != record["revision"]:
+                    db.rollback()
+                    raise ValueError("workflow revision conflict")
+                next_revision = record["revision"] + 1
+                saved = {**record, "revision": next_revision}
+                db.execute(
+                    "UPDATE context_documents SET body=?,updated_at=? WHERE document_id=?",
+                    (canonical_json(saved), now, document_id),
+                )
+            db.commit()
+        return {
+            "document_id": document_id,
+            "workflow_id": workflow_id,
+            "revision": next_revision,
+            "updated_at": now,
+        }
+
+    def get_workflow(
+        self, client_id: str, user_identity: str, workflow_id: str
+    ) -> dict[str, Any] | None:
+        if not all(isinstance(v, str) and v and len(v) <= 256 for v in
+                   (client_id, user_identity, workflow_id)):
+            raise ValueError("workflow identity fields must be non-empty strings of at most 256 characters")
+        namespace = hashlib.sha256(
+            (client_id + "\0" + user_identity + "\0" + workflow_id).encode("utf-8")
+        ).hexdigest()
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT document_id,body,updated_at FROM context_documents WHERE document_id=? AND source=?",
+                ("workflow_" + namespace, "workflow:" + client_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "document_id": row["document_id"],
+            "workflow_id": workflow_id,
+            "record": json.loads(row["body"]),
+            "updated_at": row["updated_at"],
+        }
+
     def query_context(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        terms = [t.strip() for t in query.split() if t.strip()]
+        import re
+        stop = {"the","and","for","with","from","this","that","what","how","can","you","your","my","please","is","of","to","in","a","an","it","on","our","do"}
+        terms = list(dict.fromkeys(t for t in re.findall(r"[\w-]+",query.lower()) if len(t)>1 and t not in stop))[:24]
         if not terms:
             return []
-        clauses = " OR ".join(
-            ["lower(title) LIKE ? OR lower(body) LIKE ?" for _ in terms]
-        )
-        params: list[str] = []
-        for term in terms:
-            needle = f"%{term.lower()}%"
-            params.extend([needle, needle])
+        # Rank title hits and distinct matching terms before recency. instr treats
+        # wildcard characters literally rather than turning them into SQL patterns.
+        scores = " + ".join(["(CASE WHEN instr(lower(title),?)>0 THEN 4 ELSE 0 END + CASE WHEN instr(lower(body),?)>0 THEN 1 ELSE 0 END)" for _ in terms])
+        params = [t for t in terms for _ in range(2)]
         with self.connect() as db:
             rows = db.execute(
-                f"SELECT document_id,title,body,source,updated_at FROM context_documents WHERE {clauses} ORDER BY updated_at DESC LIMIT ?",
-                (*params, max(1, min(limit, 50))),
+                f"""SELECT document_id,title,substr(body,1,600) AS snippet,source,updated_at,
+                    ({scores}) AS relevance FROM context_documents
+                    WHERE source NOT LIKE 'workflow:%' AND relevance>0
+                    ORDER BY relevance DESC,updated_at DESC,document_id LIMIT ?""",
+                (*params,max(1,min(limit,6))),
             ).fetchall()
-        return [
-            {
-                "document_id": r["document_id"],
-                "title": r["title"],
-                "snippet": r["body"][:1200],
-                "source": r["source"],
-                "updated_at": r["updated_at"],
-            }
-            for r in rows
-        ]
+        return [{k:r[k] for k in ("document_id","title","snippet","source","updated_at")} for r in rows]
+
 
 
 _store: SQLiteStore | None = None

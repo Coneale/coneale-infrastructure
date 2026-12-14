@@ -1,6 +1,7 @@
 """Explicit personal-context indexing and scoped search endpoints."""
 
 import json
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import BaseModel, Field, model_validator
@@ -100,6 +101,66 @@ def remember_context(body: ExternalMemoryBody, client: dict = Depends(require_sc
                       "context:remember", document_id, "owner_confirmation_asserted",
                       "success", None, {"kind": body.kind, "body_bytes": len(body.body.encode("utf-8"))})
     return {"document_id": document_id, "status": "indexed", "source": source}
+
+
+class WorkflowCheckpointBody(BaseModel):
+    model_config = {"extra": "forbid"}
+    revision: int = Field(ge=0)
+    objective: str = Field(min_length=1, max_length=2000)
+    status: Literal["planned", "running", "approval_required", "blocked", "completed", "failed", "rejected", "expired", "cancelled"]
+    completed: list[str] = Field(default_factory=list, max_length=50)
+    pending: list[str] = Field(default_factory=list, max_length=50)
+    next_action: str = Field(default="", max_length=2000)
+    references: list[str] = Field(default_factory=list, max_length=50)
+    artifact_refs: list[str] = Field(default_factory=list, max_length=50)
+    task_ids: list[str] = Field(default_factory=list, max_length=50)
+    dependencies: list[str] = Field(default_factory=list, max_length=50)
+    repositories: list[str] = Field(default_factory=list, max_length=50)
+    acceptance: list[str] = Field(default_factory=list, max_length=50)
+    evidence: list[str] = Field(default_factory=list, max_length=50)
+    blockers: list[str] = Field(default_factory=list, max_length=50)
+
+    @model_validator(mode="after")
+    def bounded_list_items(self):
+        for name in ("completed", "pending", "references", "artifact_refs", "task_ids",
+                     "dependencies", "repositories", "acceptance", "evidence", "blockers"):
+            if any(not isinstance(item, str) or len(item) > 1000 for item in getattr(self, name)):
+                raise ValueError(f"{name} entries must be strings of at most 1000 characters")
+        if len(self.model_dump_json().encode("utf-8")) > 64000:
+            raise ValueError("workflow checkpoint exceeds 64 KB")
+        return self
+
+
+@router.post("/context/workflows/{workflow_id}")
+def save_workflow_checkpoint(
+    workflow_id: str = Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"),
+    body: WorkflowCheckpointBody = ...,
+    client: dict = Depends(require_scope("context:write")),
+):
+    try:
+        result = get_store().save_workflow(
+            client["client_id"], client["user"], workflow_id, body.model_dump()
+        )
+    except ValueError as exc:
+        status = 409 if "revision conflict" in str(exc) else 422
+        raise HTTPException(status, str(exc)) from exc
+    AuditLogger().log(
+        client["client_id"], client["user"], "personal-context", "workflow:checkpoint",
+        workflow_id, "not_required", "success", None,
+        {"revision": result["revision"], "status": body.status},
+    )
+    return result | {"status": body.status}
+
+
+@router.get("/context/workflows/{workflow_id}")
+def read_workflow_checkpoint(
+    workflow_id: str = Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"),
+    client: dict = Depends(require_scope("context:read")),
+):
+    result = get_store().get_workflow(client["client_id"], client["user"], workflow_id)
+    if result is None:
+        raise HTTPException(404, "Workflow not found")
+    return result
 
 
 @router.get("/context/documents/{document_id}")
