@@ -2,7 +2,7 @@ export const MCP_RESOURCE = 'https://relay-gcp.bchbenjamin.in/pi/mcp/mcp';
 export const PUBLIC_SCOPES = Object.freeze([
   'context:read', 'context:write', 'nodes:read', 'files:read', 'files:write',
   'terminal:execute', 'services:manage', 'deploy:execute', 'sessions:read',
-  'box:read', 'box:execute', 'beeper:read', 'beeper:write',
+  'box:read', 'box:execute', 'beeper:read', 'beeper:write', 'integrations:read', 'integrations:write',
 ]);
 export const RESERVED_SCOPES = Object.freeze(['nodes:admin', 'tasks:approve']);
 export const OIDC_SCOPES = Object.freeze(['openid', 'offline_access', ...PUBLIC_SCOPES]);

@@ -18,7 +18,7 @@ test('HTTPS and public IPv4 policy denies private, ambiguous or alternate origin
  for(const ip of ['0.0.0.0','10.0.0.1','100.64.0.1','127.0.0.1','169.254.169.254','172.16.0.1','192.168.1.1','192.0.2.1','198.18.0.1','198.51.100.1','203.0.113.1','224.0.0.1','::1'])assert.equal(publicIPv4(ip),false,ip);
  assert.equal(publicIPv4('8.8.8.8'),true);
 });
-test('registry encrypts and binds tools to exact owner-selected client; revocation and drift fail closed',async()=>{
+test('registry stores one provider with per-client read/write grants; revocation and drift fail closed',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'coneale-registry-'));try{
  const f=fixture(),key=randomBytes(32),path=join(dir,'registry.enc'),r=new Registry(path,key,f.transport);
  assert.deepEqual(await r.adminList(),[]);
@@ -42,12 +42,25 @@ test('registry encrypts and binds tools to exact owner-selected client; revocati
  assert.equal(f.calls,0);
  assert.deepEqual((await r.call(form.client,'custom-docs','search',{query:'test'})).result,['fixture result']);
  assert.equal(f.calls,1);
+ await r.setGrant('custom-docs','second-client',['search']);
+ assert.equal((await r.list('second-client')).length,1);
+ assert.equal((await r.list('other')).length,0);
+ await assert.rejects(()=>r.call('second-client','custom-docs','search',{},'write'));
+ const writeForm={...form,name:'messaging',tools:'search,delete',writes:'delete',write_ack:'yes',client:'writer-client'};
+ await r.add(writeForm);
+ assert.equal(await r.test('custom-messaging'),true,'runtime health accepts a reviewed write-capable tool inventory');
+ assert.equal((await r.list('writer-client'))[0].write_tools[0],'delete');
+ await assert.rejects(()=>r.call('writer-client','custom-messaging','delete',{},'read'));
+ await assert.rejects(()=>r.setGrant('custom-messaging','another-client',['search'],['delete']));
+ await r.setGrant('custom-messaging','another-client',['search'],['delete'],true);
+ assert.equal((await r.list('another-client'))[0].write_tools[0],'delete');
+ assert.deepEqual((await r.call('writer-client','custom-messaging','delete',{},'write')).result,['fixture result']);
  const fresh=new Registry(path,key,f.transport);assert.equal((await fresh.list(form.client)).length,1);
  await assert.rejects(()=>new Registry(path,randomBytes(32),f.transport).load());
  f.tools=[{name:'search',description:'Changed',inputSchema:schema,annotations:{readOnlyHint:true}}];
  assert.equal(await r.test('custom-docs'),false);
  await assert.rejects(()=>r.call(form.client,'custom-docs','search',{}));
- assert.equal(f.calls,1);
+ assert.equal(f.calls,2);
  await r.remove('custom-docs');assert.equal((await fresh.list(form.client)).length,0);
  }finally{await rm(dir,{recursive:true,force:true});}
 });
@@ -64,10 +77,38 @@ test('private broker requires dedicated secret and validates identity',async()=>
  }finally{await new Promise(r=>server.close(r));}
 });
 
-test('native destination validates actual identity',async()=>{
+test('integration permission selection accepts multiple client principals without device routing',async()=>{
  const {resolveDestination}=await import('../src/mcp-registry.js');
- const rows=[{client_id:'hermes-agent',client_type:'hermes'}];
- assert.equal(resolveDestination({destination:'native:hermes-agent'},rows),'hermes-agent');
- assert.throws(()=>resolveDestination({destination:'native:unknown'},rows));
- assert.throws(()=>resolveDestination({destination:'native:hermes-agent'},[]));
+ assert.deepEqual(resolveDestination({clients:['chatgpt','native-hermes']}),['chatgpt','native-hermes']);
+ assert.throws(()=>resolveDestination({clients:['bad client']}));
+ assert.throws(()=>resolveDestination({clients:[]}));
+});
+test('legacy client-bound registry records migrate to a central grant without losing access',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-registry-migration-'));
+ try{
+  const path=join(dir,'registry.enc'),key=randomBytes(32),legacy=new Registry(path,key,fixture().transport);
+  await legacy.save([{name:'custom-legacy',url:'https://docs.example.com/mcp',client:'old-client',token:'fixture-token',tools:['search'],enabled:true,inventory:[{name:'search',description:'Search',inputSchema:schema}]}]);
+  const migrated=new Registry(path,key,fixture().transport);
+  await migrated.migrateLegacy();
+  assert.equal((await migrated.list('old-client'))[0].read_tools[0],'search');
+  const raw=await migrated.load();
+  assert.equal(raw[0].client,undefined);
+  assert.equal(raw[0].grants[0].client,'old-client');
+  assert.equal(raw[0].inventory[0].read_only,true);
+ }finally{await rm(dir,{recursive:true,force:true});}
+});
+test('owner provider credential is opt-in per client and never inherited by new grants',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-registry-credentials-'));
+ try{
+  const path=join(dir,'registry.enc'),key=randomBytes(32);let used=[];
+  const transport=async(_url,token,fn)=>{used.push(token);return fn(async(method)=>method==='tools/list'?{tools:[{name:'search',description:'Search',inputSchema:schema,annotations:{readOnlyHint:true}}]}:{content:[{type:'text',text:'ok'}]});};
+  const registry=new Registry(path,key,transport);
+  await registry.add({name:'shared',url:'https://docs.example.com/mcp',client:['one','two'],credential_client:['one'],token:'owner-session-secret',tools:['search']});
+  used=[];
+  await registry.call('one','custom-shared','search',{});
+  await registry.call('two','custom-shared','search',{});
+  assert.deepEqual(used,['owner-session-secret','']);
+  assert.equal((await registry.list('one'))[0].authenticated,true);
+  assert.equal((await registry.list('two'))[0].authenticated,false);
+ }finally{await rm(dir,{recursive:true,force:true});}
 });

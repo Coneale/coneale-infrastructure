@@ -25,3 +25,10 @@ test('Beeper write access is independently selectable and never implied by read 
   allowed:['beeper:write'],denied:['beeper:read'],
  });
 });
+test('integration read and write scopes remain independently owner-selected',()=>{
+ const requested=['integrations:read','integrations:write'];
+ const html=consentBody('fixture','client',requested);
+ assert.match(html,/name="allow:integrations:read" value="yes"\s*>/);
+ assert.match(html,/name="allow:integrations:write" value="yes"\s*>/);
+ assert.deepEqual(selectedConsentScopes(requested,{consent_version:'1','allow:integrations:read':'yes'}),{allowed:['integrations:read'],denied:['integrations:write']});
+});

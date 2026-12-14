@@ -32,4 +32,22 @@ def test_custom_invocation_bound_to_authenticated_identity(monkeypatch):
     monkeypatch.setattr(m,"_custom_registry_request",fake)
     identity={"client_id":"oauth-fixture","scopes":["context:read"]}
     assert asyncio.run(m.call_custom_integration(identity,"custom-docs","search",{"q":"hello"}))["result"]=="fixture"
-    assert seen==[(identity,"call",{"name":"custom-docs","tool":"search","arguments":{"q":"hello"}})]
+    assert seen==[(identity,"call",{"name":"custom-docs","tool":"search","arguments":{"q":"hello"},"mode":"read"})]
+
+def test_custom_write_requires_scope_and_carries_explicit_mode(monkeypatch):
+    seen=[]
+    monkeypatch.setattr(m,"_custom_registry_request",lambda identity,action,payload: seen.append((identity,action,payload)) or {"ok":True})
+    with pytest.raises(PermissionError):
+        asyncio.run(m.call_custom_integration({"client_id":"client","scopes":["context:read"]},"custom-demo","send",{},mode="write"))
+    identity={"client_id":"client","scopes":["context:read","integrations:write"]}
+    assert asyncio.run(m.call_custom_integration(identity,"custom-demo","send",{"text":"fixture"},mode="write"))=={"ok":True}
+    assert seen==[(identity,"call",{"name":"custom-demo","tool":"send","arguments":{"text":"fixture"},"mode":"write"})]
+
+def test_external_mcp_write_tool_routes_only_custom_integrations_through_registry(monkeypatch):
+    from pai_mcp import server
+    identity={"client_id":"client","scopes":["integrations:write"]}
+    seen=[]
+    monkeypatch.setattr(server,"client_capabilities",lambda:identity)
+    monkeypatch.setattr(server,"call_custom_integration",lambda *args,**kwargs: asyncio.sleep(0,result={"ok":True}) if seen.append((args,kwargs)) is None else None)
+    assert asyncio.run(server.write_integration("custom-demo","send",{"text":"fixture"}))=={"ok":True}
+    assert seen==[((identity,"custom-demo","send",{"text":"fixture"}),{"mode":"write"})]

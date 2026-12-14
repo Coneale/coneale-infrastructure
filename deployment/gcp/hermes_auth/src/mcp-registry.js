@@ -1,4 +1,4 @@
-import { randomBytes,createCipheriv,createDecipheriv,timingSafeEqual } from 'node:crypto';
+import { randomBytes,createCipheriv,createDecipheriv,timingSafeEqual,createHash } from 'node:crypto';
 import { readFile,writeFile,rename,unlink } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { endpoint,withMcp,discover } from './mcp-upstream.js';
@@ -7,11 +7,23 @@ const clientPattern=/^[A-Za-z0-9_.:-]{1,160}$/;
 const idPattern=/^[a-z][a-z0-9-]{1,39}$/;
 const toolPattern=/^[A-Za-z0-9_.:-]{1,128}$/;
 export function selection(form){
-  const name=String(form.name||'').trim(),url=endpoint(String(form.url||'')).href;
+  const url=endpoint(String(form.url||'')).href;
+  let name=String(form.name||'').trim();
+  if(!name){const host=new URL(url).hostname.toLowerCase().replace(/^www\./,'').split('.')[0].replace(/[^a-z0-9-]/g,'-');name=(/^[a-z]/.test(host)?host:'mcp-'+host).slice(0,30).replace(/-+$/,'')+'-'+createHash('sha256').update(url).digest('hex').slice(0,8);}
   const client=String(form.client||'').trim(),token=String(form.token||'');
-  const tools=[...new Set(String(form.tools||'').split(',').map(s=>s.trim()).filter(Boolean))];
-  if(!idPattern.test(name)||!clientPattern.test(client)||token.length>2048||/[\r\n\x00]/.test(token)||!tools.length||tools.length>30||tools.some(t=>!toolPattern.test(t)))throw Error('Invalid connection fields');
-  return {name:'custom-'+name,url,client,token,tools};
+  const values=value=>Array.isArray(value)?value:typeof value==='string'?value.split(','):[];
+  const tools=[...new Set(values(form.tools??form.tool).map(s=>String(s).trim()).filter(Boolean))];
+  let clients;
+  try{clients=Array.isArray(form.clients)?form.clients:Array.isArray(form.client)?form.client:JSON.parse(String(form.clients||'[]'));}catch{clients=String(form.clients||'').split(',').map(value=>value.trim()).filter(Boolean);}
+  if(!clients.length&&client)clients=[client]; // Legacy owner form compatibility.
+  clients=[...new Set(clients.map(value=>String(value).trim()))];
+  let credentialClients;try{credentialClients=Array.isArray(form.credential_clients)?form.credential_clients:Array.isArray(form.credential_client)?form.credential_client:JSON.parse(String(form.credential_clients||form.credential_client||'[]'));}catch{credentialClients=String(form.credential_clients||form.credential_client||'').split(',').map(value=>value.trim()).filter(Boolean);}
+  credentialClients=[...new Set(credentialClients.map(String))];
+  if(credentialClients.some(value=>!clients.includes(value)))throw Error('Provider session use must be granted to a selected client');
+  if(!idPattern.test(name)||!clients.length||clients.length>30||clients.some(value=>!clientPattern.test(value))||token.length>2048||/[\r\n\x00]/.test(token)||!tools.length||tools.length>100||tools.some(t=>!toolPattern.test(t)))throw Error('Invalid connection fields');
+  const writes=[...new Set(values(form.writes??form.write).map(s=>String(s).trim()).filter(Boolean))];
+  if(writes.some(tool=>!tools.includes(tool))||writes.length&&!['yes',true].includes(form.write_ack))throw Error('Write tools require explicit owner review');
+  return {name:'custom-'+name,url,token,inventorySelection:tools,clients,writes,credentialClients};
 }
 export class Registry {
   constructor(path,key,transport=withMcp){if(key.length!==32)throw Error('Invalid registry key');this.path=path;this.key=key;this.transport=transport;this.queue=Promise.resolve();}
@@ -23,8 +35,15 @@ export class Registry {
     d.setAuthTag(raw.subarray(12,28));
     const data=JSON.parse(Buffer.concat([d.update(raw.subarray(28)),d.final()]).toString());
     if(!Array.isArray(data)||data.length>30)throw Error('Invalid registry data');
+    for(const row of data){
+      if(row&&Array.isArray(row.inventory))for(const item of row.inventory)if(item.read_only===undefined)item.read_only=true;
+      if(row&&Array.isArray(row.tools)&&row.client&&!Array.isArray(row.grants)){
+        row.grants=[{client:row.client,read_tools:[...row.tools],write_tools:[],use_owner_credential:!!row.token}];delete row.client;delete row.tools;
+      }
+    }
     return data;
   }
+  async migrateLegacy(){await this.mutate(()=>{});}
   async save(rows){
     const nonce=randomBytes(12),c=createCipheriv('aes-256-gcm',this.key,nonce);
     const payload=Buffer.concat([c.update(JSON.stringify(rows)),c.final()]);
@@ -44,10 +63,13 @@ export class Registry {
   async add(form){
     const row=selection(form);
     const tools=await this.transport(row.url,row.token,discover);
-    const approved=tools.filter(t=>row.tools.includes(t.name)&&t.read_only);
-    if(approved.length!==row.tools.length||new Set(approved.map(t=>t.name)).size!==approved.length)throw Error('Every selected tool must be present and marked read-only');
-    row.inventory=approved.map(({name,description,inputSchema})=>({name,description,inputSchema}));
+    const approved=tools.filter(t=>row.inventorySelection.includes(t.name));
+    if(approved.length!==row.inventorySelection.length||new Set(approved.map(t=>t.name)).size!==approved.length)throw Error('Every selected tool must be present in the discovered inventory');
+    if(approved.some(t=>!t.read_only&&!row.writes.includes(t.name)))throw Error('Non-read-only tools require an explicit write grant');
+    row.inventory=approved.map(({name,description,inputSchema,read_only})=>({name,description,inputSchema,read_only:read_only===true}));
     if(Buffer.byteLength(JSON.stringify(row.inventory))>16000)throw Error('Tool schema inventory too large');
+    row.grants=row.clients.map(client=>({client,read_tools:approved.filter(t=>t.read_only&&!row.writes.includes(t.name)).map(t=>t.name),write_tools:row.writes.filter(name=>approved.some(t=>t.name===name)),use_owner_credential:row.credentialClients.includes(client)}));
+    delete row.clients;delete row.writes;delete row.inventorySelection;delete row.credentialClients;
     await this.mutate(rows=>{
       if(rows.some(r=>r.name===row.name))throw Error('Connection already exists; remove first to replace');
       if(rows.length>=30)throw Error('Registry is full');
@@ -67,18 +89,35 @@ export class Registry {
     const row=(await this.load()).find(r=>r.name===name);
     if(!row)throw Error('Unknown connection');
     const current=await this.transport(row.url,row.token,discover);
-    return row.inventory.every(approved=>current.some(tool=>tool.name===approved.name&&tool.read_only
+    return row.inventory.every(approved=>current.some(tool=>tool.name===approved.name&&tool.read_only===approved.read_only
       &&tool.description===approved.description&&JSON.stringify(tool.inputSchema)===JSON.stringify(approved.inputSchema)));
   }
-  async adminList(){return (await this.load()).map(({name,url,client,tools,enabled})=>({name,url,client,tools,enabled:enabled!==false}));}
-  async list(client){return (await this.load()).filter(r=>r.enabled!==false&&r.client===client).map(({name,inventory})=>({name,configured:true,allowed_tools:inventory.map(t=>t.name),tools:inventory}));}
-  async call(client,name,tool,args){
+  grants(row){return row.grants||((row.client&&Array.isArray(row.tools))?[{client:row.client,read_tools:row.tools,write_tools:[]}]:[]);}
+  async adminList(){return (await this.load()).map(row=>({name:row.name,url:row.url,enabled:row.enabled!==false,tools:(row.inventory||[]).map(t=>({name:t.name,description:t.description,read_only:t.read_only===true})),clients:this.grants(row).map(g=>({client:g.client,read_tools:g.read_tools||[],write_tools:g.write_tools||[],uses_owner_credential:g.use_owner_credential===true}))}));}
+  async list(client){return (await this.load()).filter(r=>r.enabled!==false).flatMap(row=>{
+    const grant=this.grants(row).find(g=>g.client===client);if(!grant)return [];
+    const allowed=[...new Set([...(grant.read_tools||[]),...(grant.write_tools||[])])];
+    return [{name:row.name,configured:true,allowed_tools:allowed,read_tools:grant.read_tools||[],write_tools:grant.write_tools||[],authenticated:grant.use_owner_credential===true,tools:(row.inventory||[]).filter(t=>allowed.includes(t.name))}];
+  });}
+  async setGrant(name,client,readTools,writeTools=[],writeAck=false,useOwnerCredential=false){
+    if(!clientPattern.test(client)||!Array.isArray(readTools)||!Array.isArray(writeTools)||readTools.length+writeTools.length>100)throw Error('Invalid client permission');
+    if(writeTools.length&&writeAck!==true)throw Error('Write tools require explicit owner review');
+    const selected=[...readTools,...writeTools];if(new Set(selected).size!==selected.length||selected.some(tool=>!toolPattern.test(tool)))throw Error('Invalid tool permission');
+    await this.mutate(rows=>{const row=rows.find(r=>r.name===name);if(!row)throw Error('Unknown connection');const inventory=row.inventory||[];
+      if(readTools.some(tool=>!inventory.some(item=>item.name===tool&&item.read_only===true))||writeTools.some(tool=>!inventory.some(item=>item.name===tool)))throw Error('Permission does not match discovered tools');
+      row.grants=this.grants(row).filter(g=>g.client!==client);if(selected.length)row.grants.push({client,read_tools:[...readTools],write_tools:[...writeTools],use_owner_credential:useOwnerCredential===true});delete row.client;delete row.tools;
+    });
+  }
+  async call(client,name,tool,args,mode='read'){
     if(!args||typeof args!=='object'||Array.isArray(args)||Buffer.byteLength(JSON.stringify(args))>8192)throw Error('Invalid arguments');
-    const row=(await this.load()).find(r=>r.enabled!==false&&r.name===name&&r.client===client&&r.tools.includes(tool));
+    if(!['read','write'].includes(mode))throw Error('Invalid operation mode');
+    const row=(await this.load()).find(r=>r.enabled!==false&&r.name===name&&this.grants(r).some(g=>g.client===client&&(mode==='read'?(g.read_tools||[]).includes(tool):(g.write_tools||[]).includes(tool))));
     if(!row)throw Error('Tool not authorized for this client');
-    return this.transport(row.url,row.token,async send=>{
+    const grant=this.grants(row).find(g=>g.client===client);
+    const upstreamToken=grant?.use_owner_credential?row.token:'';
+    return this.transport(row.url,upstreamToken,async send=>{
       const tools=await discover(send),current=tools.find(t=>t.name===tool),approved=row.inventory.find(t=>t.name===tool);
-      if(!current?.read_only||JSON.stringify(current.inputSchema)!==JSON.stringify(approved.inputSchema)||current.description!==approved.description)throw Error('Tool changed; owner must review again');
+      if(!current||JSON.stringify(current.inputSchema)!==JSON.stringify(approved.inputSchema)||current.description!==approved.description||current.read_only!==approved.read_only)throw Error('Tool changed; owner must review again');
       const result=await send('tools/call',{name:tool,arguments:args});
       const clean={integration:name,tool,is_error:!!result.isError,result:result.structuredContent??(result.content||[]).filter(x=>x.type==='text').map(x=>String(x.text))};
       let output=JSON.stringify(clean);
@@ -102,21 +141,15 @@ export function broker(registry,token){
       for await(const b of req){bytes+=b.length;if(bytes>12000){res.writeHead(413).end('{}');return;}chunks.push(b);}
       const body=JSON.parse(Buffer.concat(chunks));
       if(!clientPattern.test(body.client_id||''))throw Error('Invalid client');
-      const result=req.url==='/list'?await registry.list(body.client_id):await registry.call(body.client_id,body.name,body.tool,body.arguments);
+      const result=req.url==='/list'?await registry.list(body.client_id):await registry.call(body.client_id,body.name,body.tool,body.arguments,body.mode||'read');
       const output=JSON.stringify(result);if(Buffer.byteLength(output)>96000)throw Error("Registry inventory exceeds limit");res.end(output);
     }catch{res.writeHead(400).end('{"error":"Integration unavailable or not authorized"}');}
     finally{active--;}
   });
 }
 
-export function resolveDestination(form,clients){
- const target=String(form.destination||'external');
- if(target==='external'){
-   const id=String(form.client||'').trim();
-   if(!clientPattern.test(id))throw Error('Invalid external client');
-   return id;
- }
- const id=target.startsWith('native:')?target.slice(7):'';
- if(!clientPattern.test(id)||!clients.some(c=>c.client_id===id&&c.client_type==='hermes'))throw Error('Native client unavailable');
- return id;
+export function resolveDestination(form){
+ let values=form.clients??(Array.isArray(form.client)?form.client:form.client?[form.client]:[]);if(!Array.isArray(values)){try{values=JSON.parse(String(values));}catch{values=String(values).split(',').map(value=>value.trim()).filter(Boolean);}}
+ if(!values.length||values.length>30||values.some(id=>!clientPattern.test(String(id))))throw Error('Invalid integration client permissions');
+ return [...new Set(values.map(String))];
 }

@@ -415,6 +415,11 @@ test('owner session manager requires authenticated cookie and CSRF', async () =>
  const overview=await call('/pi/auth/connections');
  assert.equal(overview.status,200);
  const overviewHtml=await overview.text();
+ if(process.env.CONEALE_CAPTURE_ADMIN_HTML)await writeFile(process.env.CONEALE_CAPTURE_ADMIN_HTML,overviewHtml,{mode:0o600});
+ assert.match(overviewHtml,/<title>Integrations · Coneale<\/title>/);
+ assert.doesNotMatch(overviewHtml,/Shared MCP|Native MCP ·|name="destination"|Approved read-only tool names/);
+ assert.match(overviewHtml,/<title>Coneale administration<\/title>|Integrations/);
+ assert.doesNotMatch(overviewHtml,/Shared MCP|Native MCP ·|Connect to/);
  assert.match(overviewHtml,/pi-fixture · online/);
  assert.match(overviewHtml,/Pending Telegram approvals<\/dt><dd>2<\/dd>/);
  assert.equal((await call('/pi/auth/sessions/change',{csrf:'forged',operation:'revoke',grant:'x'})).status,403);

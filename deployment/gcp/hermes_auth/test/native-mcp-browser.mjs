@@ -13,7 +13,7 @@ try{
  for(const width of [390,1280]){
   const page=await browser.newPage({viewport:{width,height:800}});
   await page.setContent(html);
-  assert.equal(await page.getByRole('heading',{name:'Native Hermes connectors'}).count(),1);
+  assert.equal(await page.locator('#native-connectors').count(),1);
   await page.getByLabel('MCP server URL').fill('https://another.example/mcp');
   assert.equal(await page.getByLabel('Connection name (optional)').isVisible(),false);
   assert.equal(await page.locator('#native-auth').inputValue(),'oauth');

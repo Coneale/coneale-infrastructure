@@ -51,6 +51,41 @@ main:not(.login-layout) input:focus,main:not(.login-layout) select:focus{border-
  details[open]>:not(summary){animation:coneale-enter var(--motion-state) var(--motion-ease) both}
 }
 @media(prefers-reduced-motion:reduce){main:not(.login-layout) *{animation:none!important;transition:none!important;transform:none!important}}
+/* Shared integration layout: stable provider rows and state feedback. */
+#integrations,.integration-review,.integration-connect,#native-connectors{max-width:none;min-width:0}
+.integration-list{display:grid;gap:10px;margin:22px 0}
+.integration-list>h2{margin-bottom:4px}
+.integration-row{display:grid;grid-template-columns:40px minmax(0,1fr) auto;align-items:center;gap:16px;padding:16px 18px;border-bottom:1px solid var(--border);min-width:0}
+.integration-mark{display:grid;place-items:center;width:36px;height:36px;border:1px solid var(--border);border-radius:11px;color:var(--white);font-size:19px}
+.integration-summary{min-width:0}.integration-summary h2{margin:0 0 3px;font-size:17px}.integration-summary p{margin:0;font-size:13px;overflow-wrap:anywhere}.integration-summary p:last-child{margin-top:5px;color:var(--white)}
+.status-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;background:#999}.status-dot.is-enabled{background:#72d59a}.status-dot.is-disabled{background:#999}
+.integration-row details{grid-column:2/-1;min-width:0}.integration-row summary,.integration-review summary,.advanced-admin summary{cursor:pointer;color:var(--white);padding:8px 0}
+.integration-row form{grid-column:2/-1}.integration-row .actions{display:flex;flex-wrap:wrap}.integration-row button{width:auto}
+.integration-connect,.integration-review{margin:32px 0;padding:24px 0;border-top:1px solid var(--border)}
+.integration-connect form{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:12px;max-width:900px}.integration-connect label{grid-column:1/-1;margin-bottom:-8px}.integration-connect input{grid-column:1}.integration-connect button{width:auto;min-width:140px}
+.integration-tools{list-style:none;margin:20px 0;padding:0;border-top:1px solid var(--border)}
+.integration-tools li{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:16px;align-items:center;padding:16px 0;border-bottom:1px solid var(--border)}
+.integration-tools li>div{min-width:0}.integration-tools p{margin:4px 0}.integration-tools label{display:flex;align-items:center;gap:8px;white-space:nowrap}.integration-tools input[type=checkbox],.integration-review input[type=checkbox]{width:18px;height:18px;min-height:18px;padding:0;accent-color:var(--accent)}
+.integration-review>form>label:not(.integration-tools label){display:flex;align-items:center;gap:10px}
+.integration-review fieldset{border:0;padding:0;margin:20px 0}.integration-review legend{color:var(--white);font-weight:500;margin-bottom:8px}.integration-client-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;border-bottom:1px solid var(--border);padding:8px 0}.integration-client,.write-review{display:flex;align-items:center;gap:9px;margin:10px 0}.integration-client input,.write-review input{width:18px;height:18px;min-height:18px;padding:0;accent-color:var(--accent)}
+.client-permissions{padding:14px 0;border-top:1px solid var(--border)}.client-permissions h3{font-size:15px;color:var(--white);font-weight:500}.integration-tool-grants{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 12px}.integration-tool-grants label{display:flex;gap:8px;align-items:center;font-size:13px}.integration-tool-grants input{width:16px;height:16px;min-height:16px;padding:0;accent-color:var(--accent)}.client-permissions button{max-width:250px}
+.advanced-admin{margin-top:28px;border-top:1px solid var(--border);padding-top:12px}
+@view-transition{navigation:auto}
+@media(prefers-reduced-motion:no-preference){
+ ::view-transition-old(root){animation:coneale-page-out 120ms ease-out both}
+ ::view-transition-new(root){animation:coneale-page-in 220ms cubic-bezier(.22,1,.36,1) both}
+ .integration-row,.integration-tools li{animation:coneale-enter 220ms var(--motion-ease) both}
+ .integration-list{view-transition-name:integration-list}
+ .integration-review{view-transition-name:integration-review}
+ .integration-connect{view-transition-name:integration-connect}
+ details::details-content{height:0;overflow:clip;transition:content-visibility var(--motion-state) allow-discrete,height var(--motion-state) var(--motion-ease)}
+ details[open]::details-content{height:auto}
+}
+@keyframes coneale-page-out{to{opacity:0;transform:translateY(-3px)}}
+@keyframes coneale-page-in{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
+@media(max-width:700px){.integration-row{grid-template-columns:36px minmax(0,1fr);gap:10px}.integration-row>details,.integration-row>form{grid-column:1/-1}.integration-connect form{grid-template-columns:1fr}.integration-connect input,.integration-connect button{grid-column:1;width:100%}.integration-tools li{grid-template-columns:minmax(0,1fr) auto}.integration-tools li>div{grid-column:1/-1}.integration-tools li>label{font-size:13px}.integration-tool-grants,.integration-client-row{grid-template-columns:1fr}}
+:root[data-theme="light"]{color-scheme:light;--canvas:#f5f6f8;--card:#ffffff;--raised:#eef0f3;--floating:#e5e8ec;--white:#151a21;--muted:#58616c;--border:rgba(21,26,33,.17);--accent:#075fd5}
+.theme-toggle{width:auto;min-height:40px;padding:8px 12px;margin:8px 0;border:1px solid var(--border);background:transparent;color:var(--white)}
 /* Coneale authentication: Morphic tokens, restrained motion, no remote assets. */
 .login-layout{--ease-out:cubic-bezier(.22,1,.36,1);max-width:1080px;min-height:100svh;display:grid;align-content:center;gap:0;padding:40px 24px;position:relative}
 .login-layout .identity{max-width:490px}
@@ -98,11 +133,27 @@ main:not(.login-layout) input:focus,main:not(.login-layout) select:focus{border-
 
 `;
 const SCRIPT = `
+const themeButton=document.querySelector('[data-theme-toggle]');
+if(themeButton){
+ const key='coneale-admin-theme';
+ const apply=theme=>{document.documentElement.dataset.theme=theme;themeButton.textContent=theme==='light'?'Switch to dark theme':'Switch to light theme';themeButton.setAttribute('aria-pressed',theme==='light'?'true':'false');};
+ let stored;try{stored=localStorage.getItem(key);}catch{}
+ apply(stored==='light'?'light':'dark');
+ themeButton.addEventListener('click',()=>{const next=document.documentElement.dataset.theme==='light'?'dark':'light';try{localStorage.setItem(key,next);}catch{}apply(next);});
+}
 const adminNav=document.querySelector('nav[aria-label="Administration"]');
 if(adminNav){
  const links=[...adminNav.querySelectorAll('a[href]')];
  function syncNav(){let best=null;for(const link of links){link.removeAttribute('aria-current');const url=new URL(link.href,location.href);if(url.pathname===location.pathname&&url.search===location.search&&url.hash===location.hash)best=link;}if(best)best.setAttribute('aria-current','page');}
  syncNav();window.addEventListener('hashchange',syncNav);
+}
+for(const row of document.querySelectorAll('.integration-tools li')){
+ const include=row.querySelector('input[name="tool"]'),write=row.querySelector('input[name="write"]');
+ write?.addEventListener('change',()=>{if(write.checked&&include)include.checked=true;});
+}
+for(const row of document.querySelectorAll('.integration-client-row')){
+ const client=row.querySelector('input[name="client"]'),credential=row.querySelector('input[name="credential_client"]');
+ credential?.addEventListener('change',()=>{if(credential.checked&&client)client.checked=true;});
 }
 const form=document.querySelector('form[data-login]');
 if(form){
@@ -112,7 +163,7 @@ if(form){
  form.addEventListener('change',event=>{if(event.target.name!=='method')return;const start=panel?.getBoundingClientRect().height;panelMotion?.cancel();fieldMotion?.cancel();emailMotion?.cancel();sync(true);if(!window.matchMedia('(prefers-reduced-motion: reduce)').matches&&panel?.animate){const end=panel.getBoundingClientRect().height,field=cred.closest('.field');if(start!==end)panelMotion=panel.animate([{height:start+'px',overflow:'clip'},{height:end+'px',overflow:'clip'}],{duration:260,easing:'cubic-bezier(.22,1,.36,1)'});if(field?.animate)fieldMotion=field.animate([{opacity:.75,transform:'translateY(3px)'},{opacity:1,transform:'translateY(0)'}],{duration:180,easing:'cubic-bezier(.22,1,.36,1)'});if(!emailField.hidden&&emailField.animate)emailMotion=emailField.animate([{opacity:0,transform:'translateY(-3px)'},{opacity:1,transform:'translateY(0)'}],{duration:200,easing:'ease-out'});}});sync(false);
 }
 for(const f of document.querySelectorAll('form')){
- const b=f.querySelector('button[type=submit]'),original=b?.textContent;
+ const b=f.querySelector('button[type=submit]')||f.querySelector('button:not([type])'),original=b?.textContent;
  let timer;
  f.addEventListener('submit',event=>{f.setAttribute('aria-busy','true');if(event.submitter?.name){event.submitter.setAttribute('aria-busy','true');}if(b){b.disabled=true;b.textContent=b.dataset.pending||'Continuing…';}const status=document.getElementById('status');if(status){status.textContent='Processing your request…';clearTimeout(timer);timer=setTimeout(()=>{status.textContent='The authorization is taking longer than expected. If it does not complete, return to the requesting application and start a new sign-in. Do not submit this request twice.';},20000);}});
  window.addEventListener('pageshow',event=>{if(event.persisted){f.removeAttribute('aria-busy');clearTimeout(timer);if(b){b.disabled=false;b.textContent=original;}const status=document.getElementById('status');if(status)status.textContent='';}});
@@ -121,6 +172,8 @@ for(const f of document.querySelectorAll('form')){
 const LABELS = {
  'beeper:read':['Read connected messages','Read data made available by the Beeper integration.'],
  'beeper:write':['Send and manage messages','Send messages and make the listed chat changes through Beeper.'],
+ 'integrations:write':['Use approved integration write tools','Invoke only the write tools enabled for this client in Coneale Integrations.'],
+ 'integrations:read':['Discover approved integrations','Discover integration names, reviewed tools and their schemas that this client may access.'],
  'box:execute':['Run Box tasks','Request execution in the connected Box.'],
  'box:read':['Read Box status','Inspect the connected Box.'],
  'context:read':['Read shared memory','Retrieve authorized shared context.'],
@@ -160,5 +213,6 @@ export function renderInteraction({title,subtitle,body,csrf='',clientId=''}) {
   // interpolate an arbitrary request-supplied redirect URI into CSP.
   const callback = clientId === 'portfolio-admin' ? PORTFOLIO_REDIRECT : clientId === 'portfolio-agent' ? PORTFOLIO_AGENT_REDIRECT : 'https://chatgpt.com';
   const policy=`default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; form-action 'self' ${callback}; base-uri 'none'; frame-ancestors 'none'`;
-  return {policy,html:`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>${escapeHtml(title)} · Coneale</title><style nonce="${nonce}">${CSS}</style></head><body><main${body.includes('form data-login')?' class="login-layout"':''}><header class="identity"><div class="brand"><span class="mark" aria-hidden="true">C</span>Coneale</div><p class="eyebrow">Private identity</p><h1>${escapeHtml(title)}${subtitle?'<span>'+escapeHtml(subtitle)+'</span>':''}</h1></header>${body.replaceAll('{{CSRF}}',escapeHtml(csrf))}</main><script nonce="${nonce}">${SCRIPT}</script></body></html>`};
+  const owner=body.includes('nav aria-label="Administration"');
+  return {policy,html:`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)} · Coneale</title><style nonce="${nonce}">${CSS}</style></head><body><main${body.includes('form data-login')?' class="login-layout"':''}><header class="identity"><div class="brand"><span class="mark" aria-hidden="true">C</span>Coneale</div><p class="eyebrow">Private identity</p><h1>${escapeHtml(title)}${subtitle?'<span>'+escapeHtml(subtitle)+'</span>':''}</h1>${owner?'<button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false">Switch to light theme</button>':''}</header>${body.replaceAll('{{CSRF}}',escapeHtml(csrf))}</main><script nonce="${nonce}">${SCRIPT}</script></body></html>`};
 }

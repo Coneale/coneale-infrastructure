@@ -366,6 +366,7 @@ if(!testMode){
     const token=(await readFile('/etc/hermes-auth/mcp-registry-broker-token','utf8')).trim();
     if(key.length!==32||! /^[a-f0-9]{64}$/.test(token))throw Error('Registry configuration invalid');
     mcpRegistry=new Registry('/var/lib/hermes-auth/coneale-mcp-registry.enc',key);
+    await mcpRegistry.migrateLegacy();
     registryBroker=broker(mcpRegistry,token);
     registryBroker.requestTimeout=15000;
     await new Promise((resolve,reject)=>registryBroker.once('error',reject).listen(18086,'127.0.0.1',resolve));
@@ -376,7 +377,7 @@ if(!testMode){
 }
 const connectionsPath='/pi/auth/connections';
 const overviewPath=connectionsPath+'#overview';
-const ownerNavigation='<nav aria-label="Administration"><a href="'+overviewPath+'">Overview</a> · <a href="/pi/auth/sessions">Connected sessions</a> · <a href="'+connectionsPath+'">Shared MCP</a> · <a href="/pi/auth/connections#native-connectors">Native MCP</a> · <a href="/pi/auth/connections#skills">Skills</a> · <a href="/pi/auth/approvals">Approvals</a></nav>';
+const ownerNavigation='<nav aria-label="Administration"><a href="'+overviewPath+'">Overview</a> · <a href="/pi/auth/sessions">Connected sessions</a> · <a href="'+connectionsPath+'" aria-current="page">Integrations</a> · <a href="/pi/auth/connections#skills">Skills</a> · <a href="/pi/auth/approvals">Approvals</a></nav>';
 
 async function controllerResources(){
   const [memory,disk]=await Promise.all([readFile('/proc/meminfo','utf8'),statfs('/var/lib/hermes-auth')]);
@@ -456,34 +457,25 @@ async function overviewPage(ctx){
 }
 router.get('/auth/overview',overviewPage);
 router.get('/auth/skills',skillsPage);
-async function nativeConnectorClients(){
-  try{
-    const state=await approvalBridge?.api('/owner-overview');
-    return Array.isArray(state?.native_connector_clients)?state.native_connector_clients:[];
-  }catch{return [];}
-}
-async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativeNotice=''){
+async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativeNotice='',previewUrl=''){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  const [overview,skills,entries,nativeData]=await Promise.all([
-    overviewSections(),sharedSkills(),mcpRegistry?.adminList().catch(()=>null),nativeRequest({operation:'list'}).catch(()=>null)
+  const [overview,skills,entries,nativeData,grants]=await Promise.all([
+    overviewSections(),sharedSkills(),mcpRegistry?.adminList().catch(()=>null),nativeRequest({operation:'list'}).catch(()=>null),
+    listGrants(db,process.env.HERMES_OWNER_USER_ID).catch(()=>[])
   ]);
-  const nativePanel=renderNative(nativeData,nativePreview,nativeNotice);
-  if(!entries)return ownerPage(ctx,{title:'Coneale administration',body:ownerNavigation+nativePanel+overview
-    +'<section class="panel"><h2>MCP connections</h2><p role="alert">The encrypted connection store is unavailable.</p></section>'+skills});
-  const rows=entries.map(r=>'<section class="panel"><h2>'+escapeHtml(r.name)+'</h2><p>'+escapeHtml(r.url)
-    +'</p><p>Client: '+escapeHtml(r.client)+' · '+(r.enabled?'Enabled':'Disabled')
-    +'</p><p>Authorized read-only tools: '+escapeHtml(r.tools.join(', '))
+  const nativePanel=renderNative(nativeData,nativePreview,nativeNotice,{showAdd:!!nativeNotice});
+  const clientLabel=id=>{try{const host=new URL(id).hostname.replace(/^www\./,'');if(/chatgpt\.com$/.test(host))return 'ChatGPT';if(/claude\.ai$/.test(host))return 'Claude';if(/gemini\.google\.com$/.test(host))return 'Gemini';return host;}catch{return 'Connected application';}};
+  if(!entries)return ownerPage(ctx,{title:'Integrations',body:ownerNavigation+'<section id="integrations"><h2>Integrations</h2><p role="alert">The central encrypted integration registry is unavailable. Existing sessions are preserved.</p></section><details class="advanced-admin"><summary>Existing runtime sessions</summary>'+nativePanel+'</details><details class="advanced-admin"><summary>System overview and shared skills</summary>'+overview+skills+'</details>'});
+  const rows=entries.map(r=>'<article class="integration-row"><div class="integration-mark" aria-hidden="true">↗</div><div class="integration-summary"><h2>'+escapeHtml(r.name)+'</h2><p>'+escapeHtml(r.url)+'</p><p><span class="status-dot '+(r.enabled?'is-enabled':'is-disabled')+'"></span>'+(r.enabled?'Enabled':'Disabled')+' · '+r.tools.length+' tools · '+r.clients.length+' clients</p></div><details><summary>Permissions and diagnostics</summary><ul>'+r.tools.map(t=>'<li>'+escapeHtml(t.name)+' · '+(t.read_only?'read-capable':'write requires review')+'</li>').join('')+'</ul>'+r.clients.map(client=>'<section class="client-permissions"><h3>'+escapeHtml(clientLabel(client.client))+'</h3><form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="name" value="'+escapeHtml(r.name)+'"><input type="hidden" name="client" value="'+escapeHtml(client.client)+'"><input type="hidden" name="operation" value="grant"><div class="integration-tool-grants">'+r.tools.map(t=>'<label><input type="checkbox" name="read" value="'+escapeHtml(t.name)+'" '+((client.read_tools||[]).includes(t.name)?'checked':'')+' '+(!t.read_only?'disabled':'')+'> Read · '+escapeHtml(t.name)+'</label><label><input type="checkbox" name="write" value="'+escapeHtml(t.name)+'" '+((client.write_tools||[]).includes(t.name)?'checked':'')+'> Write · '+escapeHtml(t.name)+'</label>').join('')+'</div><label class="write-review"><input type="checkbox" name="write_ack" value="yes"> Confirm reviewed write permissions</label><label class="write-review"><input type="checkbox" name="use_owner_credential" value="yes" '+(client.uses_owner_credential?'checked':'')+'> Allow this client to use the owner-authorized provider session</label><button class="secondary">Save '+escapeHtml(clientLabel(client.client))+' access</button></form></section>').join('')+'</details>'
     +'</p><form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}">'
     +'<input type="hidden" name="name" value="'+escapeHtml(r.name)+'"><div class="actions">'
     +'<button class="secondary" name="operation" value="test">Test connection</button>'
     +'<button class="secondary" name="operation" value="'+(r.enabled?'disable':'enable')+'">'+(r.enabled?'Disable':'Enable')+'</button>'
-    +'<button class="secondary" name="operation" value="remove">Remove</button></div></form></section>').join('');
-  const native=await nativeConnectorClients();
-  const destinations=native.map(c=>'<option value="native:'+escapeHtml(c.client_id)+'">Native Hermes · '+escapeHtml(c.client_id)+'</option>').join('');
-  const destinationField='<div class="field"><label for="destination">Connect to</label><select id="destination" name="destination">'+destinations+'<option value="external">External client (enter ID below)</option></select></div>';
-  const fields=destinationField+'<div class="field"><label for="name">Connection name</label><input id="name" name="name" placeholder="example-service" maxlength="40" pattern="[a-z][a-z0-9-]{1,39}"></div><div class="field"><label for="url">HTTPS MCP endpoint</label><input id="url" name="url" type="url" required placeholder="https://service.example.com/mcp" maxlength="2048"></div><div class="field"><label for="token">Upstream bearer token (optional)</label><input id="token" type="password" name="token" autocomplete="off" maxlength="2048"></div><div class="field"><label for="client">External client ID (only for external clients)</label><input id="client" name="client" maxlength="160" placeholder="Copy from client_capabilities"></div><div class="field"><label for="tools">Approved read-only tool names</label><input id="tools" name="tools" maxlength="4000" placeholder="search, fetch"></div>';
-  const results=preview.length?'<section class="panel"><h2>Discovered tools</h2>'+preview.map(t=>'<p><strong>'+escapeHtml(t.name)+'</strong> — '+(t.read_only?'Read-only hint':'Not eligible')+'<br>'+escapeHtml(t.description)+'</p><details><summary>Input schema</summary><pre>'+escapeHtml(JSON.stringify(t.inputSchema,null,2))+'</pre></details>').join('')+'<p>Review the upstream provider. Re-enter credentials and copy only trusted tool names to save.</p></section>':'';
-  ownerPage(ctx,{title:'Coneale administration',body:ownerNavigation+nativePanel+'<details class="native-advanced"><summary>Shared MCP for external clients</summary><section id="connections"><h2>MCP connections</h2><p>Connect remote MCP services to native Hermes or an external Coneale client. Only reviewed read-only tools are eligible. Read-only metadata is not proof of safety; trust the upstream before enabling.</p>'+(notice?'<p role="status">'+escapeHtml(notice)+'</p>':'')+results+'<section class="panel"><h2>Add connection</h2><form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}">'+fields+'<div class="actions"><button class="secondary" name="operation" value="discover">Discover tools</button><button class="primary" name="operation" value="add">Save reviewed connection</button></div></form><p class="hint">Credentials are not displayed after submission. Shared registry remains read-only. Use Native Hermes connectors for upstream OAuth and managed write tools.</p></section>'+(rows||'<p>No custom connections configured.</p>')+'</section></details><details class="native-advanced"><summary>System overview</summary>'+overview+'</details><details class="native-advanced"><summary>Shared skills</summary>'+skills+'</details>'});
+    +'<button class="secondary" name="operation" value="remove">Remove</button></div></form></article>').join('');
+  const clientRows=[...new Map(grants.filter(row=>row.status==='active').map(row=>{const host=(()=>{try{return new URL(row.client).hostname.replace(/^www\./,'');}catch{return '';}})();const label=/chatgpt\.com$/.test(host)?'ChatGPT':/claude\.ai$/.test(host)?'Claude':/gemini\.google\.com$/.test(host)?'Gemini':host||'Connected application';return [row.client,{id:row.client,label}];})).values()];
+  const results=preview.length?'<section class="integration-review"><h2>Review discovered tools</h2><p>Annotations are advisory. Select capabilities and clients explicitly.</p><form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="url" value="'+escapeHtml(previewUrl)+'"><details class="advanced-auth"><summary>Provider requires a bearer credential?</summary><label for="integration-token-review">Bearer credential</label><input id="integration-token-review" type="password" name="token" autocomplete="off" maxlength="2048"></details><fieldset><legend>Available authorized clients</legend>'+(clientRows.map(c=>'<div class="integration-client-row"><label class="integration-client"><input type="checkbox" name="client" value="'+escapeHtml(c.id)+'"> '+escapeHtml(c.label)+'</label><label class="integration-client"><input type="checkbox" name="credential_client" value="'+escapeHtml(c.id)+'"> Use owner-authorized provider session</label></div>').join('')||'<p>No active client grants are available. Authorize a client in Connected sessions first.</p>')+'</fieldset><p class="hint">Each client receives an independent tool allowlist. Upstream credentials are used only for clients you explicitly authorize.</p><ul class="integration-tools">'+preview.map(t=>'<li><div><strong>'+escapeHtml(t.name)+'</strong><p>'+escapeHtml(t.description||'No description supplied.')+'</p><details><summary>Input schema</summary><pre>'+escapeHtml(JSON.stringify(t.inputSchema,null,2))+'</pre></details></div><label><input type="checkbox" name="tool" value="'+escapeHtml(t.name)+'"> Include</label><label><input type="checkbox" name="write" value="'+escapeHtml(t.name)+'" '+(t.read_only?'disabled':'')+'> Allow write</label></li>').join('')+'</ul><label class="write-review"><input type="checkbox" name="write_ack" value="yes"> I reviewed the selected write tools and their effects.</label><button class="primary" name="operation" value="add">Save integration permissions</button></form></section>':'';
+  const connectForm='<section class="integration-connect"><h2>Connect an integration</h2><p>Enter an MCP server URL. Coneale validates the endpoint and discovers its advertised tools.</p><form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}"><label for="integration-url">MCP server URL</label><input id="integration-url" type="url" name="url" required maxlength="2048" placeholder="https://service.example/mcp"><details class="advanced-auth"><summary>Provider requires a bearer credential?</summary><label for="integration-token">Bearer credential</label><input id="integration-token" type="password" name="token" autocomplete="off" maxlength="2048"></details><button class="primary" name="operation" value="discover">Connect</button></form></section>';
+  ownerPage(ctx,{title:'Integrations',subtitle:'One centrally managed registry with separate client permissions.',body:ownerNavigation+(notice?'<p role="status">'+escapeHtml(notice)+'</p>':'')+'<section id="integrations" class="integration-list"><h2>Connected integrations</h2>'+(rows||'<p>No integrations connected.</p>')+'</section>'+results+connectForm+'<details class="advanced-admin"><summary>Existing runtime sessions</summary>'+nativePanel+'</details><details class="advanced-admin"><summary>System overview and shared skills</summary>'+overview+skills+'</details>'});
 }
 router.get('/auth/connections',ctx=>{
   if(ctx.query.view==='overview')return overviewPage(ctx);
@@ -522,23 +514,33 @@ router.post('/auth/connections',async ctx=>{
     }catch{return connectionsPage(ctx,'',[],null,'Native operation rejected or unavailable. Check authorization and current connector state.');}
   }
   if(!mcpRegistry){ctx.status=503;return;}
-  if(!['discover','add','remove','test','enable','disable'].includes(form.operation)){ctx.status=400;return;}
+  if(!['discover','add','remove','test','enable','disable','grant'].includes(form.operation)){ctx.status=400;return;}
   try{
     if(form.operation==='discover'){
       const preview=await mcpRegistry.preview(String(form.url||''),String(form.token||''));
-      return connectionsPage(ctx,'Tool discovery completed. No connection has been saved.',preview);
+      return connectionsPage(ctx,'Tool discovery completed. No connection has been saved.',preview,null,'',String(form.url||''));
     }
     const name=String(form.name||'');
+    if(form.operation==='grant'){
+      const values=value=>Array.isArray(value)?value:typeof value==='string'&&value?[value]:[];
+      await mcpRegistry.setGrant(name,String(form.client||''),values(form.read),values(form.write),form.write_ack==='yes',form.use_owner_credential==='yes');
+      await audit(db,'owner_mcp_grant',process.env.HERMES_OWNER_USER_ID,null,'success',requestId(ctx));
+      ctx.redirect(connectionsPath);ctx.status=303;return;
+    }
     if(form.operation==='test'){
       const unchanged=await mcpRegistry.test(name);
       return connectionsPage(ctx,unchanged?'The server responded and each authorized tool matches the reviewed schema.':'The server responded, but one or more authorized tools changed. Review the tools before using this connection.');
     }
-    if(form.operation==='add')await mcpRegistry.add({...form,client:resolveDestination(form,await nativeConnectorClients())});
+    if(form.operation==='add')await mcpRegistry.add({...form,clients:resolveDestination(form)});
     else if(form.operation==='remove')await mcpRegistry.remove(name);
     else await mcpRegistry.setEnabled(name,form.operation==='enable');
     await audit(db,'owner_mcp_'+form.operation,process.env.HERMES_OWNER_USER_ID,null,'success',requestId(ctx));
     ctx.redirect(connectionsPath);ctx.status=303;
-  }catch{return connectionsPage(ctx,'Connection unavailable, invalid, already registered or not eligible. No credentials are displayed.');}
+  }catch(error){
+    const oauthRequired=form.operation==='discover'&&String(error?.message||'').includes('Upstream HTTP 401');
+    if(oauthRequired)return connectionsPage(ctx,'This provider requires OAuth authorization. Use the reviewed Oracle runtime OAuth compatibility flow below; its upstream session remains scoped to the native runtime.',[],null,'Provider requires OAuth. Continue with the compatibility authorization flow.');
+    return connectionsPage(ctx,'Connection unavailable, invalid, already registered or not eligible. No credentials are displayed.');
+  }
 });
 
 // External task approvals use the authenticated owner portal or a verified

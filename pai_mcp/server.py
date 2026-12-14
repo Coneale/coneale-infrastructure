@@ -723,15 +723,17 @@ async def read_integration(integration: str, tool: str, arguments: dict[str, Any
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
 async def write_integration(integration: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Invoke an allowlisted Oracle Beeper write action.
+    """Invoke a separately owner-enabled integration write operation.
 
-    Requires the client's independently owner-issued beeper:write scope. The
-    external client cannot add this scope to itself. Keep client confirmation
-    enabled for messaging and chat changes.
+    Custom MCP writes require integrations:write and a matching per-client
+    tool grant in the central registry. Beeper continues to require its own
+    independently owner-issued beeper:write grant.
     """
-    if integration != "beeper":
-        raise PermissionError("Only Oracle Beeper supports write operations")
     identity = await asyncio.to_thread(client_capabilities)
+    if integration.startswith("custom-"):
+        return await call_custom_integration(identity,integration,tool,arguments,mode="write")
+    if integration != "beeper":
+        raise PermissionError("Integration does not expose an authorized write operation")
     return await call_beeper_write(tool, arguments, set(identity["scopes"]))
 
 

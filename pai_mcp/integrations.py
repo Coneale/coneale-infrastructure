@@ -243,8 +243,16 @@ async def call_box_probe(command: str, scopes: set[str]) -> dict[str, Any]:
 
 def _custom_registry_request(identity, action, payload=None):
     """Private fixed-origin broker. Caller identity comes from the authenticated API."""
-    if "context:read" not in set(identity.get("scopes", [])):
-        raise PermissionError("Context read scope required")
+    scopes=set(identity.get("scopes", []))
+    mode=(payload or {}).get("mode","read")
+    if action=="list" or mode=="read":
+        if not scopes.intersection({"integrations:read","context:read"}):
+            raise PermissionError("Integration read scope required")
+    elif mode=="write":
+        if "integrations:write" not in scopes:
+            raise PermissionError("Integration write scope required")
+    else:
+        raise ValueError("Unknown integration operation")
     if action not in {"list", "call"}:
         raise ValueError("Unknown registry action")
     token_path=Path("/etc/personal-ai/mcp-registry-broker-token")
@@ -271,7 +279,7 @@ def _custom_registry_request(identity, action, payload=None):
         raise RuntimeError("Private custom registry broker unavailable") from None
 
 def list_custom_integrations(identity):
-    if "context:read" not in set(identity.get("scopes",[])) or not Path("/etc/personal-ai/mcp-registry-broker-token").is_file():
+    if not set(identity.get("scopes",[])).intersection({"integrations:read","context:read"}) or not Path("/etc/personal-ai/mcp-registry-broker-token").is_file():
         return []
     try:
         result=_custom_registry_request(identity,"list")
@@ -280,5 +288,11 @@ def list_custom_integrations(identity):
     except (RuntimeError,ValueError):
         return []
 
-async def call_custom_integration(identity,name,tool,arguments):
-    return await asyncio.to_thread(_custom_registry_request,identity,"call",{"name":name,"tool":tool,"arguments":arguments})
+async def call_custom_integration(identity,name,tool,arguments,mode="read"):
+    if mode not in {"read","write"}:
+        raise ValueError("Invalid integration operation")
+    if mode=="read" and not set(identity.get("scopes", [])).intersection({"integrations:read","context:read"}):
+        raise PermissionError("This client has not been granted integrations:read")
+    if mode=="write" and "integrations:write" not in set(identity.get("scopes", [])):
+        raise PermissionError("This client has not been granted integrations:write")
+    return await asyncio.to_thread(_custom_registry_request,identity,"call",{"name":name,"tool":tool,"arguments":arguments,"mode":mode})
