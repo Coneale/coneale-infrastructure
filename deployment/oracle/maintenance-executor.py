@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from typing import Any
 
 from control_plane.audit.logger import AuditLogger
@@ -316,14 +317,22 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
     try:
         result = subprocess.run(
             [
-                "runuser", "-u", "opc", "--", "env",
-                "HOME=/home/opc", "PYTHONDONTWRITEBYTECODE=1",
-                "XDG_RUNTIME_DIR=/run/user/1000",
-                "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
-                "/usr/bin/python3", str(installer), "--apply", "--release", release,
+                "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+                "--service-type=exec", "--unit=coneale-native-profile-" + uuid.uuid4().hex,
+                "--uid=opc", "--gid=opc",
+                "--setenv=HOME=/home/opc", "--setenv=PYTHONDONTWRITEBYTECODE=1",
+                "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
+                "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+                "--property=NoNewPrivileges=yes", "--property=RestrictSUIDSGID=yes",
+                "--property=ProtectSystem=full", "--property=ProtectHome=read-only",
+                "--property=ReadWritePaths=/home/opc/.hermes-pi",
+                "--property=PrivateTmp=yes", "--property=UMask=0077",
+                "--property=MemoryMax=128M", "--property=CPUQuota=30%",
+                "--property=RuntimeMaxSec=900", "--property=TimeoutStopSec=15s",
+                "--", "/usr/bin/python3", str(installer), "--apply", "--release", release,
             ],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=MAX_SECONDS, check=False,
+            text=True, timeout=MAX_SECONDS + 20, check=False,
             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

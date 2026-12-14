@@ -197,10 +197,14 @@ def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypa
     result=executor["install_native_profile"](release,root)
     assert result=={"release":release,"gateway":"active"}
     argv=calls[0][0]
-    assert argv[:5]==["runuser","-u","opc","--","env"]
+    assert argv[0:5]==["systemd-run","--quiet","--wait","--pipe","--collect"]
+    assert "--uid=opc" in argv and "--gid=opc" in argv
+    assert "--property=NoNewPrivileges=yes" in argv
+    assert "--property=RestrictSUIDSGID=yes" in argv
+    assert "--property=ReadWritePaths=/home/opc/.hermes-pi" in argv
     assert argv[-3:]==["--apply","--release",release]
-    assert "PYTHONDONTWRITEBYTECODE=1" in argv
-    assert "bash" not in argv
+    assert "--setenv=PYTHONDONTWRITEBYTECODE=1" in argv
+    assert "runuser" not in argv and "bash" not in argv
     readable_installer=Path(argv[argv.index("/usr/bin/python3")+1])
     assert readable_installer.name=="install-native-worker-profile.py"
     assert not readable_installer.exists(), "temporary reviewed installer inputs must be removed"
