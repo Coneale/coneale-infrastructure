@@ -30,7 +30,7 @@ from control_plane.storage import get_store
 LOG = logging.getLogger("coneale-maintenance-executor")
 REPO = "https://github.com/bchbenjamin/coneale-infrastructure.git"
 STAGE_ROOT = pathlib.Path("/var/lib/coneale-maintenance/staging")
-NATIVE_INPUT_ROOT = pathlib.Path("/var/lib/coneale-maintenance/native-profile-inputs")
+NATIVE_INPUT_ROOT = pathlib.Path("/run/coneale-native-profile-inputs")
 ALLOWED_DEPLOY_SCRIPT = "deployment/oracle/update-owner-controls.sh"
 ALLOWED_DEPLOY_SCRIPTS = {
     ACTION: ALLOWED_DEPLOY_SCRIPT,
@@ -341,7 +341,10 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
             stage, category, status = failure.groups()
             suffix = f"; rollback {rollback.group(1)}" if rollback else ""
             raise RuntimeError(f"Native profile installation failed at {stage} ({category}, status {status}){suffix}")
-        raise RuntimeError(f"Native profile installer exited with status {result.returncode}")
+        raise RuntimeError(
+            "Native profile installer exited before emitting a safe failure marker "
+            f"(status {result.returncode})"
+        )
     marker = f"CONEALE_NATIVE_PROFILE status=installed release={release} "
     records = [line for line in result.stdout.splitlines() if line.startswith(marker)]
     if len(records) != 1 or records[0] not in {
