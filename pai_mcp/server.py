@@ -639,7 +639,21 @@ def query_context(query: str, limit: int = 10) -> dict[str, Any]:
 def client_capabilities() -> dict[str, Any]:
     """Inspect your authenticated identity and scopes. Discover available nodes separately."""
     identity = _api("GET", "/v1/auth/me")
-    return {**identity, "execution_placement": PLACEMENT_POLICY, "owner_policy": "Read current owner SOUL via read_owner_soul or read_context_document(document_id=owner-soul) at the start of each relevant task; current user intent and system/authorization rules take precedence.", "addon_discovery": "Call discover_addons(query), or query_context for reviewed skill document IDs when your host has a cached tool inventory; read the relevant skill before work."}
+    return {
+        **identity,
+        "execution_placement": PLACEMENT_POLICY,
+        "owner_policy": (
+            "At the start of relevant work, use read_owner_soul if it is exposed by this client; "
+            "otherwise use read_context_document(document_id='owner-soul'). Current user intent, "
+            "system constraints, granted scopes, and independent approvals take precedence."
+        ),
+        "addon_discovery": (
+            "Use discover_addons(query) only when it is present in this client's tool list. "
+            "Otherwise use query_context for the reviewed skill/catalog reference and "
+            "read_context_document for the selected skill. Server registration alone does not "
+            "mean a cached client tool list includes a tool."
+        ),
+    }
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
