@@ -192,6 +192,11 @@ def submit_task(
                     f"{body.payload['artifact']} with SHA-256 "
                     f"{body.payload['artifact_sha256']}"
                 )
+            elif body.operation == OPERATION and body.payload.get("action") == "deploy_beeper_cli_executor":
+                reason = (
+                    "Deploy only the Beeper CLI executor from exact reviewed Coneale main release "
+                    f"{body.payload['release']} to the existing Oracle Beeper VM"
+                )
             else:
                 reason = f"Client {client['client_id']} requested {body.operation} on {body.target_node}; no more specific reason was supplied."
         if not consequences:
@@ -204,6 +209,12 @@ def submit_task(
                     "Updates only the existing Coneale Tasks application on its separate Oracle VM. "
                     "The installer creates a verified SQLite backup and automatically restores the previous "
                     "application release if startup, OAuth discovery, MCP authentication, revision, or database checks fail."
+                )
+            elif body.operation == OPERATION and body.payload.get("action") == "deploy_beeper_cli_executor":
+                consequences = (
+                    "Replaces only /usr/local/libexec/coneale-beeper-cli-executor on the existing Oracle Beeper VM. "
+                    "It preserves the authenticated Beeper profile and operation database, creates a protected backup, "
+                    "checks the exact source checksum, performs a read-only account-list probe, and restores the prior executor if verification fails."
                 )
             elif body.operation == OPERATION:
                 consequences = "Applies the exact reviewed release to the Oracle control plane; service interruption is possible and health checks determine rollback."

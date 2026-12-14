@@ -53,6 +53,7 @@ def test_bootstrap_git_archive_omits_compatibility_links_and_passes_current_exec
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
         assert not any(member.issym() or member.islnk() for member in tar.getmembers())
         assert tar.getmember("deployment/oracle/update-owner-controls.sh").isfile()
+        assert tar.getmember("deployment/oracle/update-beeper-cli-executor.sh").isfile()
         EXECUTOR.validate_archive(tar)
 
 

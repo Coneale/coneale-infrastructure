@@ -89,8 +89,38 @@ def test_production_maintenance_executor_is_fixed_and_installed_with_rollback_su
     assert "UNIT_PATH = pathlib.Path(\"/etc/systemd/system/coneale-maintenance-executor.service\")" in executor
     assert '"systemctl", "--no-block", "restart", "coneale-maintenance-executor.service"' in executor
     assert "StateDirectory=coneale-maintenance" in unit
+    assert "/home/opc/.ssh/id_ed25519_beeper_admin" in unit
     assert 'executor_substate" == running' in installer
     assert "owner_action_required" not in executor
+
+
+def test_beeper_executor_is_a_fixed_release_bound_maintenance_action():
+    from control_plane.owner_maintenance import BEEPER_EXECUTOR_ACTION, validate_request
+    import runpy
+    payload={"action":BEEPER_EXECUTOR_ACTION,"release":"a"*40}
+    assert validate_request("oracle",payload)==payload
+    for invalid in (
+        {**payload,"command":"id"}, {"action":BEEPER_EXECUTOR_ACTION,"release":"main"},
+        {"action":BEEPER_EXECUTOR_ACTION,"release":"A"*40},
+    ):
+        with __import__("pytest").raises(ValueError): validate_request("oracle",invalid)
+    executor=(ROOT/"deployment/oracle/maintenance-executor.py").read_text()
+    assert '"deployment/oracle/update-beeper-cli-executor.sh"' in executor
+    assert "ALLOWED_DEPLOY_SCRIPTS[payload[\"action\"]]" in executor
+    assert "BEEPER_EXECUTOR_ACTION" in executor
+    assert "'probe':'get_accounts'" in (ROOT/"deployment/oracle/update-beeper-cli-executor.sh").read_text()
+    assert "CONEALE_BEEPER_EXECUTOR_FAILURE" in executor
+    import re
+    script=(ROOT/"deployment/oracle/update-beeper-cli-executor.sh").read_text()
+    remote=re.search(r"remote_program=\$\(cat <<'PY'\n(.*?)\nPY\n\)\n",script,re.S)
+    assert remote, "remote installer must remain a separately syntax-checked fixed program"
+    compile(remote.group(1), "remote-beeper-installer", "exec")
+    assert "StrictHostKeyChecking=yes" in script and "10.0.1.152" in script
+    assert "SHA256:8AFqnqPdY7GU1Px4lTUV9SLRcpLmfFJu0a7L3aOBVag" in script
+    parsed=runpy.run_path(str(ROOT/"deployment/oracle/maintenance-executor.py"))["deployment_failure"]
+    message,details=parsed("token=never-log\nCONEALE_BEEPER_EXECUTOR_FAILURE phase=postinstall_probe status=1 rollback=verified\n")
+    assert message=="Beeper CLI executor deployment failed during postinstall_probe (status 1); rollback verified"
+    assert details["beeper_rollback_status"]=="verified" and "never-log" not in message
 
 
 def test_executor_refresh_waits_until_the_deployment_task_outcome_is_persisted():
@@ -167,6 +197,8 @@ def test_executor_passes_the_actual_hashed_archive_to_installer(tmp_path, monkey
     installer = source / "deployment/oracle/update-owner-controls.sh"
     installer.parent.mkdir(parents=True)
     installer.write_text("#!/bin/bash\nexit 0\n")
+    beeper_installer = source / "deployment/oracle/update-beeper-cli-executor.sh"
+    beeper_installer.write_text("#!/bin/bash\nexit 0\n")
 
     def git(*args):
         return subprocess.check_output(("git", "-C", str(source), *args), text=True).strip()

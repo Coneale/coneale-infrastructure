@@ -139,3 +139,38 @@ def test_coneale_tasks_deployment_is_bound_to_one_reviewed_artifact(tmp_path,mon
         assert claimed["task_id"]==task["task_id"]
         assert claimed["payload"]==action
         assert store.claim_approved_maintenance() is None
+
+
+def test_beeper_cli_executor_deployment_is_exact_telegram_approved_release(tmp_path,monkeypatch):
+    from control_plane.owner_maintenance import BEEPER_EXECUTOR_ACTION, owner_message, validate_request
+    from control_plane.storage import get_store
+    from personal_ai_api.auth import middleware
+    from personal_ai_api.server.app import app
+    monkeypatch.setenv("PAI_DB_PATH",str(tmp_path/"beeper-executor.sqlite3"))
+    monkeypatch.setenv("PAI_BOOTSTRAP_TOKEN","fixture-admin")
+    store=get_store()
+    monkeypatch.setattr(middleware.token_manager,"store",store)
+    deployer=store.issue_token("fixture-beeper-deployer","external-brain","owner",{"deploy:execute"})
+    headers={"Authorization":"Bearer "+deployer}
+    release="d"*40
+    payload={"action":BEEPER_EXECUTOR_ACTION,"release":release}
+    with pytest.raises(ValueError): validate_request("pi5",payload)
+    with pytest.raises(ValueError): validate_request("oracle",{**payload,"command":"arbitrary shell"})
+    request={"target_node":"oracle","operation":"owner_maintenance","payload":payload}
+    with TestClient(app) as client:
+        response=client.post("/v1/tasks",headers=headers,json=request)
+        assert response.status_code==202,response.text
+        task=response.json()
+        assert task["status"]=="approval_required"
+        assert release in task["approval_reason"]
+        assert "Beeper profile" in task["approval_consequences"]
+        assert "No authenticator" in task["approval_message"]
+        assert "Telegram" in task["approval_message"]
+        bridge=store.issue_token("owner-approval-bridge-beeper-fixture","admin","owner",{"tasks:approve"})
+        approval={"Authorization":"Bearer "+bridge}
+        assert client.post(f"/v1/tasks/{task['task_id']}/approve",headers=headers).status_code==403
+        assert client.post(f"/v1/tasks/{task['task_id']}/approve",headers=approval).status_code==200
+        claimed=store.claim_approved_maintenance()
+        assert claimed["task_id"]==task["task_id"] and claimed["payload"]==payload
+        assert store.claim_approved_maintenance() is None
+        assert release in owner_message({"payload":payload})

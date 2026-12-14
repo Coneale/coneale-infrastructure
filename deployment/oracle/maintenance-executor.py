@@ -24,13 +24,17 @@ import time
 from typing import Any
 
 from control_plane.audit.logger import AuditLogger
-from control_plane.owner_maintenance import ACTION, TASKS_ACTION, TARGET, validate_request
+from control_plane.owner_maintenance import ACTION, BEEPER_EXECUTOR_ACTION, TASKS_ACTION, TARGET, validate_request
 from control_plane.storage import get_store
 
 LOG = logging.getLogger("coneale-maintenance-executor")
 REPO = "https://github.com/bchbenjamin/coneale-infrastructure.git"
 STAGE_ROOT = pathlib.Path("/var/lib/coneale-maintenance/staging")
 ALLOWED_DEPLOY_SCRIPT = "deployment/oracle/update-owner-controls.sh"
+ALLOWED_DEPLOY_SCRIPTS = {
+    ACTION: ALLOWED_DEPLOY_SCRIPT,
+    BEEPER_EXECUTOR_ACTION: "deployment/oracle/update-beeper-cli-executor.sh",
+}
 POLL_SECONDS = 5
 MAX_SECONDS = 900
 SCRIPT_PATH = pathlib.Path(__file__)
@@ -46,13 +50,20 @@ SAFE_NATIVE_FAILURE = re.compile(
 SAFE_NATIVE_ROLLBACK = re.compile(
     r"CONEALE_NATIVE_ROLLBACK status=(verified|failed)(?: stage=([a-zA-Z0-9_-]{1,48}))?"
 )
+SAFE_BEEPER_FAILURE = re.compile(
+    r"CONEALE_BEEPER_EXECUTOR_FAILURE phase=([a-z_]{1,40}) status=([0-9]{1,3}) rollback=(verified|failed|not_needed)"
+)
 
 
 def deployment_failure(stderr: str) -> tuple[str, dict[str, str]]:
     """Extract only fixed, allowlisted, secret-free installer diagnostics."""
     native = None
     native_rollback = None
+    beeper_failure = None
     for line in stderr.splitlines():
+        beeper_match = SAFE_BEEPER_FAILURE.fullmatch(line.strip())
+        if beeper_match:
+            beeper_failure = beeper_match.groups()
         rollback_match = SAFE_NATIVE_ROLLBACK.fullmatch(line.strip())
         if rollback_match:
             native_rollback = rollback_match.groups()
@@ -76,6 +87,11 @@ def deployment_failure(stderr: str) -> tuple[str, dict[str, str]]:
                 if rollback_stage:
                     fields["native_rollback_stage"] = rollback_stage
             return message, fields
+    if beeper_failure:
+        phase, status, rollback = beeper_failure
+        return (f"Beeper CLI executor deployment failed during {phase} (status {status}); rollback {rollback}",
+                {"deployment_phase": "beeper_cli_executor_" + phase,
+                 "installer_status": status, "beeper_rollback_status": rollback})
     return "Constrained installer exited with a nonzero status", {}
 
 
@@ -181,8 +197,9 @@ def stage_release(release: str) -> tuple[pathlib.Path, pathlib.Path, str]:
     (checkout / "RELEASE").write_text(release + "\n", encoding="ascii")
     digest = hashlib.sha256(archive.stdout).hexdigest()
     (checkout / "SOURCE_ARCHIVE_SHA256").write_text(digest + "\n", encoding="ascii")
-    if not (checkout / ALLOWED_DEPLOY_SCRIPT).is_file():
-        raise RuntimeError("Approved release is missing the fixed deployment installer")
+    for required in ALLOWED_DEPLOY_SCRIPTS.values():
+        if not (checkout / required).is_file():
+            raise RuntimeError("Approved release is missing a fixed deployment installer")
     return checkout, archive_path, digest
 
 
@@ -277,7 +294,8 @@ def execute(task: dict[str, Any]) -> None:
 
         release = payload["release"]
         stage, archive_path, archive_sha256 = stage_release(release)
-        installer = stage / ALLOWED_DEPLOY_SCRIPT
+        installer_relative = ALLOWED_DEPLOY_SCRIPTS[payload["action"]]
+        installer = stage / installer_relative
         # The installer independently verifies the running approved task,
         # exact payload and SHA before making changes. No SHA prompt or shell
         # command from the requester is accepted.
@@ -303,14 +321,31 @@ def execute(task: dict[str, Any]) -> None:
                 rollback = "verified"
             if diagnostic.get("native_rollback_status") in {"verified", "failed"}:
                 rollback = diagnostic["native_rollback_status"]
+            if diagnostic.get("beeper_rollback_status") in {"verified", "failed"}:
+                rollback = diagnostic["beeper_rollback_status"]
             if diagnostic:
                 raise RuntimeError(message)
             raise RuntimeError(f"Constrained installer exited with status {result.returncode}")
-        phase = "post-deployment-health"
-        health = run_checked(["curl", "--noproxy", "*", "-fsS", "--max-time", "5", "http://127.0.0.1:8000/health"], timeout=8)
-        if not health or "ok" not in health.lower():
-            raise RuntimeError("Personal AI API post-deployment health probe failed")
-        verification = f"Release {release} installed; API health passed; rollback backup created by installer."
+        if payload["action"] == BEEPER_EXECUTOR_ACTION:
+            marker = "CONEALE_BEEPER_EXECUTOR_DEPLOYED "
+            records = [line[len(marker):] for line in result.stdout.splitlines() if line.startswith(marker)]
+            try:
+                deployed = json.loads(records[0]) if len(records) == 1 else {}
+            except (TypeError, ValueError):
+                deployed = {}
+            expected = {"verified": True, "release": release, "sha256": deployed.get("sha256"),
+                        "probe": "get_accounts"}
+            if (deployed != expected or not isinstance(expected["sha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", expected["sha256"])):
+                raise RuntimeError("Beeper executor installer did not return verified deployment evidence")
+            verification = (f"Beeper CLI executor from release {release} installed on the Oracle Beeper VM; "
+                            "file checksum and read-only authenticated account-list probe passed; previous executor backed up.")
+        else:
+            phase = "post-deployment-health"
+            health = run_checked(["curl", "--noproxy", "*", "-fsS", "--max-time", "5", "http://127.0.0.1:8000/health"], timeout=8)
+            if not health or "ok" not in health.lower():
+                raise RuntimeError("Personal AI API post-deployment health probe failed")
+            verification = f"Release {release} installed; API health passed; rollback backup created by installer."
         outcome = {"returncode": 0, "verification": verification}
         if "CONEALE_NATIVE_PROFILE status=owner_install_required" in result.stdout.splitlines():
             outcome["native_profile_status"] = "owner_install_required"
@@ -330,7 +365,7 @@ def execute(task: dict[str, Any]) -> None:
                    "deployment_phase": diagnostic.get("deployment_phase", phase),
                    "rollback": rollback,
                    **{key: value for key, value in diagnostic.items()
-                      if key.startswith(("native_failure_", "native_rollback_"))}}
+                      if key.startswith(("native_failure_", "native_rollback_")) or key == "beeper_rollback_status"}}
         get_store().finish_task(task_id, outcome, error=safe_error)
         audit(task, "maintenance_executor_failed", "failed", {
             "release": str((task.get("payload") or {}).get("release", (task.get("payload") or {}).get("revision", "")))[:40],
@@ -342,6 +377,8 @@ def execute(task: dict[str, Any]) -> None:
                        "native_failure_stage", "native_failure_category", "native_failure_status"}:
                 failure_log[key] = value
             elif key.startswith("native_rollback_"):
+                failure_log[key] = value
+            elif key == "beeper_rollback_status":
                 failure_log[key] = value
         LOG.error(json.dumps(failure_log))
     finally:
