@@ -314,12 +314,13 @@ def prepare_native_profile_inputs(checkout: pathlib.Path) -> tuple[pathlib.Path,
 def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, str]:
     """Run only the reviewed native profile installer as the gateway owner."""
     readable_root, installer = prepare_native_profile_inputs(checkout)
+    unit = "coneale-native-profile-" + uuid.uuid4().hex
     try:
         result = subprocess.run(
             [
-                "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
-                "--service-type=exec", "--unit=coneale-native-profile-" + uuid.uuid4().hex,
-                "--uid=opc", "--gid=opc",
+                "systemd-run", "--quiet", "--user", "--machine=opc@.host",
+                "--wait", "--pipe", "--collect", "--service-type=exec",
+                "--unit=" + unit,
                 "--setenv=HOME=/home/opc", "--setenv=PYTHONDONTWRITEBYTECODE=1",
                 "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
                 "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
@@ -342,16 +343,17 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
     finally:
         shutil.rmtree(readable_root, ignore_errors=True)
     if result.returncode != 0:
-        failure = next((SAFE_NATIVE_FAILURE.fullmatch(line.strip()) for line in result.stderr.splitlines()
+        output = result.stdout + "\n" + result.stderr
+        failure = next((SAFE_NATIVE_FAILURE.fullmatch(line.strip()) for line in output.splitlines()
                         if SAFE_NATIVE_FAILURE.fullmatch(line.strip())), None)
-        rollback = next((SAFE_NATIVE_ROLLBACK.fullmatch(line.strip()) for line in result.stderr.splitlines()
+        rollback = next((SAFE_NATIVE_ROLLBACK.fullmatch(line.strip()) for line in output.splitlines()
                          if SAFE_NATIVE_ROLLBACK.fullmatch(line.strip())), None)
         if failure:
             stage, category, status = failure.groups()
             suffix = f"; rollback {rollback.group(1)}" if rollback else ""
             raise RuntimeError(f"Native profile installation failed at {stage} ({category}, status {status}){suffix}")
         raise RuntimeError(
-            "Native profile installer exited before emitting a safe failure marker "
+            f"Native profile user-manager unit {unit} exited before emitting a safe failure marker "
             f"(status {result.returncode})"
         )
     marker = f"CONEALE_NATIVE_PROFILE status=installed release={release} "

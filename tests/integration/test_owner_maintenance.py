@@ -197,8 +197,9 @@ def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypa
     result=executor["install_native_profile"](release,root)
     assert result=={"release":release,"gateway":"active"}
     argv=calls[0][0]
-    assert argv[0:5]==["systemd-run","--quiet","--wait","--pipe","--collect"]
-    assert "--uid=opc" in argv and "--gid=opc" in argv
+    assert argv[0:5]==["systemd-run","--quiet","--user","--machine=opc@.host","--wait"]
+    assert "--user" in argv and "--machine=opc@.host" in argv
+    assert not any(value.startswith("--uid=") or value.startswith("--gid=") for value in argv)
     assert "--property=NoNewPrivileges=yes" in argv
     assert "--property=RestrictSUIDSGID=yes" in argv
     assert "--property=ReadWritePaths=/home/opc/.hermes-pi" in argv
@@ -211,6 +212,11 @@ def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypa
     monkeypatch.setattr(executor["subprocess"],"run",lambda *a,**k:SimpleNamespace(
         returncode=0,stdout="CONEALE_NATIVE_PROFILE status=installed release="+"d"*40+" gateway=active\n",stderr=""))
     with pytest.raises(RuntimeError,match="completion evidence"):
+        executor["install_native_profile"](release,root)
+    marker="CONEALE_NATIVE_FAILURE stage=runtime-profile-check category=spawn_error status=127"
+    monkeypatch.setattr(executor["subprocess"],"run",lambda *a,**k:SimpleNamespace(
+        returncode=1,stdout=marker+"\n",stderr=""))
+    with pytest.raises(RuntimeError,match="runtime-profile-check"):
         executor["install_native_profile"](release,root)
 
 
