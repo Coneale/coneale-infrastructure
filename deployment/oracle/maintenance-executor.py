@@ -433,13 +433,44 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                 child_exception = exception.group(1).rsplit(".", 1)[-1]
                 if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,47}", child_exception):
                     child_exception = "Other"
-            module = re.search(r"No module named ['\"]([A-Za-z0-9_.-]{1,80})['\"]", child_output)
-            if module:
-                child_module = module.group(1).replace(".", "_").replace("-", "_")
-                child_module = re.sub(r"[^A-Za-z0-9_]", "_", child_module)[:80]
-                systemd_result = "python_module_missing"
-            elif child_exception:
-                systemd_result = "python_" + child_exception.lower()
+        module = re.search(r"No module named ['\"]([A-Za-z0-9_.-]{1,80})['\"]", child_output)
+        if module:
+            child_module = module.group(1).replace(".", "_").replace("-", "_")
+            child_module = re.sub(r"[^A-Za-z0-9_]", "_", child_module)[:80]
+        # systemd-run can return a non-zero child status while Result=success,
+        # and Python's early launcher errors do not contain a traceback or our
+        # in-script marker. Classify only a small set of fixed, non-sensitive
+        # diagnostics before falling back to the generic category. Never save
+        # or return the raw child output.
+        child_diagnostic = None
+        if child_module:
+            child_diagnostic = "python_module_missing"
+            systemd_result = child_diagnostic
+        elif "failed to connect to bus" in child_output.lower():
+            child_diagnostic = "user_manager_unavailable"
+            systemd_result = child_diagnostic
+        elif "failed to start transient service" in child_output.lower() or "failed to create transient" in child_output.lower():
+            child_diagnostic = "transient_start_failed"
+            systemd_result = child_diagnostic
+        elif re.search(r"(?i)can't open file|cannot open file", child_output):
+            child_diagnostic = "child_script_unavailable"
+            systemd_result = child_diagnostic
+        elif re.search(r"(?i)permission denied", child_output):
+            child_diagnostic = "child_permission_denied"
+            systemd_result = child_diagnostic
+        elif re.search(r"(?i)no such file or directory", child_output):
+            child_diagnostic = "child_path_unavailable"
+            systemd_result = child_diagnostic
+        elif child_exception:
+            child_diagnostic = "python_child_exception"
+            systemd_result = child_diagnostic
+        elif result.stdout.strip() or result.stderr.strip():
+            child_diagnostic = "child_output_unclassified"
+            if systemd_result in {"success", "unknown"}:
+                systemd_result = child_diagnostic
+        elif systemd_result == "success" and result.returncode != 0:
+            child_diagnostic = "child_exit_without_diagnostic"
+            systemd_result = child_diagnostic
         if systemd_result == "unknown":
             stderr = child_output.lower()
             for text, category in (
@@ -461,7 +492,7 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         if main_status == "0":
             main_status = str(result.returncode) if 0 < result.returncode <= 255 else "0"
         if systemd_result == "success" and main_status != "0":
-            systemd_result = "child_exit_without_failure_marker"
+            systemd_result = "child_exit_without_diagnostic"
         elif systemd_result == "unknown" and not last_stage:
             systemd_result = "child_exit_before_stage_marker"
         subprocess.run(
@@ -478,10 +509,12 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                          "native_failure_category": systemd_result,
                          "native_failure_status": main_status,
                          "native_failure_systemd_code": main_code,
-                         "native_failure_output_captured": "yes" if (last_stage or failure) else "no",
+                         "native_failure_output_captured": "yes" if child_output.strip() else "no",
+                         "native_failure_marker_captured": "yes" if (last_stage or failure) else "no",
                          **({"native_failure_last_stage": last_stage} if last_stage else {}),
                          **({"native_failure_module": child_module} if child_module else {}),
-                         **({"native_failure_exception": child_exception} if child_exception else {})},
+                         **({"native_failure_exception": child_exception} if child_exception else {}),
+                         **({"native_failure_diagnostic": child_diagnostic} if child_diagnostic else {})},
         )
     marker = f"CONEALE_NATIVE_PROFILE status=installed release={release} "
     records = [line for line in result.stdout.splitlines() if line.startswith(marker)]

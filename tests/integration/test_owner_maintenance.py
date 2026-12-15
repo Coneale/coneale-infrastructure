@@ -252,7 +252,9 @@ def test_native_profile_unit_failure_records_only_allowlisted_systemd_status(mon
         "native_failure_category":"oom-kill",
         "native_failure_status":"9",
         "native_failure_systemd_code":"2",
-        "native_failure_output_captured":"no",
+        "native_failure_output_captured":"yes",
+        "native_failure_marker_captured":"no",
+        "native_failure_diagnostic":"child_output_unclassified",
     }
     assert "token=do-not-save" not in str(error.value)
     assert ["systemctl","--user","--machine=opc@.host","show"]==calls[1][0][:4]
@@ -344,10 +346,40 @@ def test_success_result_with_nonzero_exit_is_not_reported_as_success(monkeypatch
             return SimpleNamespace(returncode=0,stdout="Result=success\nExecMainCode=0\nExecMainStatus=1\n",stderr="")
         return SimpleNamespace(returncode=0,stdout="",stderr="")
     monkeypatch.setattr(executor["subprocess"],"run",fake_run)
-    with pytest.raises(RuntimeError,match="child_exit_without_failure_marker") as error:
+    with pytest.raises(RuntimeError,match="child_exit_without_diagnostic") as error:
         executor["install_native_profile"]("e"*40,root)
-    assert error.value.diagnostics["native_failure_category"]=="child_exit_without_failure_marker"
+    assert error.value.diagnostics["native_failure_category"]=="child_exit_without_diagnostic"
     assert error.value.diagnostics["native_failure_status"]=="1"
+    assert error.value.diagnostics["native_failure_output_captured"]=="no"
+    assert error.value.diagnostics["native_failure_marker_captured"]=="no"
+
+
+@pytest.mark.parametrize(("output","category"),[
+    ("/usr/bin/python3: can't open file '/run/private/script.py': [Errno 2]", "child_script_unavailable"),
+    ("Permission denied: private path", "child_permission_denied"),
+    ("No such file or directory: private path", "child_path_unavailable"),
+    ("ModuleNotFoundError: No module named 'ruamel.yaml'", "python_module_missing"),
+])
+def test_native_child_startup_diagnostic_is_classified_without_persisting_output(monkeypatch,tmp_path,output,category):
+    import runpy
+    from pathlib import Path
+    from types import SimpleNamespace
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["install_native_profile"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
+    def fake_run(argv,**kwargs):
+        if argv[0]=="systemd-run":
+            return SimpleNamespace(returncode=1,stdout="",stderr=output)
+        if "show" in argv:
+            return SimpleNamespace(returncode=0,stdout="Result=success\nExecMainCode=0\nExecMainStatus=1\n",stderr="")
+        return SimpleNamespace(returncode=0,stdout="",stderr="")
+    monkeypatch.setattr(executor["subprocess"],"run",fake_run)
+    with pytest.raises(RuntimeError,match=category) as error:
+        executor["install_native_profile"]("e"*40,root)
+    assert error.value.diagnostics["native_failure_category"]==category
+    assert error.value.diagnostics["native_failure_output_captured"]=="yes"
+    assert error.value.diagnostics["native_failure_marker_captured"]=="no"
+    assert output not in str(error.value)
 
 
 def test_native_profile_records_last_flushed_stage_without_raw_output(monkeypatch, tmp_path):
@@ -370,7 +402,7 @@ def test_native_profile_records_last_flushed_stage_without_raw_output(monkeypatc
     with pytest.raises(RuntimeError,match="stage profile-planning") as error:
         executor["install_native_profile"]("e"*40,root)
     assert error.value.diagnostics["native_failure_last_stage"]=="profile-planning"
-    assert error.value.diagnostics["native_failure_category"]=="child_exit_without_failure_marker"
+    assert error.value.diagnostics["native_failure_category"]=="child_output_unclassified"
     assert "private-profile-data" not in str(error.value)
     assert "never-store" not in str(error.value)
 
