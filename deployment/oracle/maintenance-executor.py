@@ -341,6 +341,7 @@ def native_launcher_diagnostic(output: str) -> str:
     value = output.lower()
     for marker, code in (
         ("transport endpoint is not connected", "transport_endpoint_not_connected"),
+        ("remote peer disconnected", "remote_peer_disconnected"),
         ("failed to connect to bus", "dbus_unavailable"),
         ("connection timed out", "connection_timeout"),
         ("invalid argument", "invalid_argument"),
@@ -429,16 +430,25 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                 ["systemctl", "--user", "--machine=opc@.host", "show", unit + ".service",
                  "--property=LoadState", "--property=ExecMainStartTimestamp",
                  "--property=ExecMainPID", "--no-pager"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, timeout=8, check=False,
                 env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
             )
             state_fields = dict(line.split("=", 1) for line in state.stdout.splitlines() if "=" in line)
-            never_started = (
-                state.returncode == 0
-                and state_fields.get("LoadState") in {"loaded", "not-found"}
-                and state_fields.get("ExecMainStartTimestamp", "") in {"", "n/a"}
-                and state_fields.get("ExecMainPID", "0") in {"", "0"}
+            state_text = (state.stdout + "\n" + state.stderr).lower()
+            unit_started = (
+                state_fields.get("ExecMainStartTimestamp", "") not in {"", "n/a"}
+                or state_fields.get("ExecMainPID", "0") not in {"", "0"}
+            )
+            never_started = not unit_started and (
+                (state.returncode == 0 and state_fields.get("LoadState") in {"loaded", "not-found"})
+                # The same disconnected user-manager transport can also make
+                # the read-only unit query unavailable. systemd-run's explicit
+                # "failed to start" response plus an empty child marker proves
+                # this launch did not reach the installer entry point.
+                or (state.returncode != 0 and any(marker in state_text for marker in (
+                    "transport endpoint is not connected", "remote peer disconnected",
+                )))
             )
             if not never_started:
                 break
