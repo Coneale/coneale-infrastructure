@@ -336,6 +336,27 @@ def prepare_native_profile_inputs(checkout: pathlib.Path) -> tuple[pathlib.Path,
         raise
 
 
+def native_launcher_diagnostic(output: str) -> str:
+    """Map known systemd/Python launcher failures to fixed safe reason codes."""
+    value = output.lower()
+    for marker, code in (
+        ("failed to connect to bus", "dbus_unavailable"),
+        ("connection timed out", "connection_timeout"),
+        ("invalid argument", "invalid_argument"),
+        ("permission denied", "permission_denied"),
+        ("access denied", "access_denied"),
+        ("no such file or directory", "path_unavailable"),
+        ("resource temporarily unavailable", "resource_unavailable"),
+        ("failed with result 'oom-kill'", "unit_oom_kill"),
+        ("failed with result 'timeout'", "unit_timeout"),
+        ("failed with result 'exit-code'", "unit_exit_code"),
+        ("failed with result 'signal'", "unit_signal"),
+    ):
+        if marker in value:
+            return code
+    return "unclassified"
+
+
 def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, str]:
     """Run only the reviewed native profile installer as the gateway owner."""
     readable_root, installer, status_file = prepare_native_profile_inputs(checkout)
@@ -407,7 +428,8 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         # data, so persist only the allowlisted result/code/status fields.
         unit_state = subprocess.run(
             ["systemctl", "--user", "--machine=opc@.host", "show", unit + ".service",
-             "--property=Result", "--property=ExecMainCode", "--property=ExecMainStatus", "--no-pager"],
+             "--property=Result", "--property=ExecMainCode", "--property=ExecMainStatus",
+             "--property=StatusErrno", "--property=ActiveState", "--property=SubState", "--no-pager"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, timeout=8, check=False,
             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
@@ -418,9 +440,10 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                           if "=" in line)
         allowed_results = {"success", "resources", "protocol", "timeout", "exit-code", "signal",
                            "core-dump", "watchdog", "start-limit-hit", "oom-kill"}
-        systemd_result = fields.get("Result", "unknown")
-        if systemd_result not in allowed_results:
-            systemd_result = "unknown"
+        unit_result = fields.get("Result", "unknown")
+        if unit_result not in allowed_results:
+            unit_result = "unknown"
+        systemd_result = unit_result
         child_output = result.stdout + "\n" + result.stderr
         child_exception = None
         child_module = None
@@ -501,20 +524,38 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
             timeout=8, check=False,
             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
         )
+        diagnostics = {
+            "native_failure_stage": "user_manager_unit",
+            "native_failure_category": systemd_result,
+            "native_failure_status": main_status,
+            "native_failure_systemd_code": main_code,
+            "native_failure_output_captured": "yes" if child_output.strip() else "no",
+            "native_failure_marker_captured": "yes" if (last_stage or failure) else "no",
+            **({"native_failure_last_stage": last_stage} if last_stage else {}),
+            **({"native_failure_module": child_module} if child_module else {}),
+            **({"native_failure_exception": child_exception} if child_exception else {}),
+            **({"native_failure_diagnostic": child_diagnostic} if child_diagnostic else {}),
+        }
+        if child_diagnostic == "transient_start_failed":
+            diagnostics.update({
+                "native_failure_operation": "systemd-run-user-unit",
+                "native_failure_unit": unit,
+                "native_failure_unit_result": unit_result,
+                "native_failure_active_state": fields.get("ActiveState", "unknown")
+                if fields.get("ActiveState") in {"active", "inactive", "failed", "activating", "deactivating"}
+                else "unknown",
+                "native_failure_substate": fields.get("SubState", "unknown")
+                if fields.get("SubState") in {"dead", "failed", "running", "start", "stop", "exited", "auto-restart"}
+                else "unknown",
+                "native_failure_status_errno": fields.get("StatusErrno", "0")
+                if fields.get("StatusErrno", "0").isdigit() else "0",
+                "native_failure_launcher_reason": native_launcher_diagnostic(child_output),
+            })
         raise NativeInstallerFailure(
             f"Native profile user-manager unit {unit} exited before emitting a safe failure marker "
             f"(systemd {systemd_result}, stage {last_stage or 'unknown'}, main status {main_status})",
             rollback="unverified",
-            diagnostics={"native_failure_stage": "user_manager_unit",
-                         "native_failure_category": systemd_result,
-                         "native_failure_status": main_status,
-                         "native_failure_systemd_code": main_code,
-                         "native_failure_output_captured": "yes" if child_output.strip() else "no",
-                         "native_failure_marker_captured": "yes" if (last_stage or failure) else "no",
-                         **({"native_failure_last_stage": last_stage} if last_stage else {}),
-                         **({"native_failure_module": child_module} if child_module else {}),
-                         **({"native_failure_exception": child_exception} if child_exception else {}),
-                         **({"native_failure_diagnostic": child_diagnostic} if child_diagnostic else {})},
+            diagnostics=diagnostics,
         )
     marker = f"CONEALE_NATIVE_PROFILE status=installed release={release} "
     records = [line for line in result.stdout.splitlines() if line.startswith(marker)]

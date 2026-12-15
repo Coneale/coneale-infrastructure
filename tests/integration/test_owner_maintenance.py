@@ -355,6 +355,7 @@ def test_success_result_with_nonzero_exit_is_not_reported_as_success(monkeypatch
 
 
 @pytest.mark.parametrize(("output","category"),[
+    ("Failed to start transient service unit: Unit foo.service failed with result 'exit-code'. token=never-store", "transient_start_failed"),
     ("/usr/bin/python3: can't open file '/run/private/script.py': [Errno 2]", "child_script_unavailable"),
     ("Permission denied: private path", "child_permission_denied"),
     ("No such file or directory: private path", "child_path_unavailable"),
@@ -380,6 +381,10 @@ def test_native_child_startup_diagnostic_is_classified_without_persisting_output
     assert error.value.diagnostics["native_failure_output_captured"]=="yes"
     assert error.value.diagnostics["native_failure_marker_captured"]=="no"
     assert output not in str(error.value)
+    if category=="transient_start_failed":
+        assert error.value.diagnostics["native_failure_operation"]=="systemd-run-user-unit"
+        assert error.value.diagnostics["native_failure_launcher_reason"]=="unit_exit_code"
+        assert error.value.diagnostics["native_failure_unit"].startswith("coneale-native-profile-")
 
 
 def test_native_profile_records_last_flushed_stage_without_raw_output(monkeypatch, tmp_path):
