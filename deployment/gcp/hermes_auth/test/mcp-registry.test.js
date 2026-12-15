@@ -25,6 +25,8 @@ test('registry stores one provider with per-client read/write grants; revocation
  assert.equal((await r.preview(form.url,form.token)).length,2);
  await assert.rejects(()=>r.add({...form,tools:'delete'}));
  await r.add(form);
+ assert.equal((await r.adminList())[0].enabled,false,'new integrations require an explicit enable decision');
+ await r.setEnabled('custom-docs',true);
  assert.equal((await readFile(path)).includes(Buffer.from(form.token)),false);
  assert.equal((await r.adminList())[0].token,undefined);
  assert.equal((await r.list('other')).length,0);
@@ -48,6 +50,7 @@ test('registry stores one provider with per-client read/write grants; revocation
  await assert.rejects(()=>r.call('second-client','custom-docs','search',{},'write'));
  const writeForm={...form,name:'messaging',tools:'search,delete',writes:'delete',write_ack:'yes',client:'writer-client'};
  await r.add(writeForm);
+ await r.setEnabled('custom-messaging',true);
  assert.equal(await r.test('custom-messaging'),true,'runtime health accepts a reviewed write-capable tool inventory');
  assert.equal((await r.list('writer-client'))[0].write_tools[0],'delete');
  await assert.rejects(()=>r.call('writer-client','custom-messaging','delete',{},'read'));
@@ -56,6 +59,7 @@ test('registry stores one provider with per-client read/write grants; revocation
  assert.equal((await r.list('another-client'))[0].write_tools[0],'delete');
  assert.deepEqual((await r.call('writer-client','custom-messaging','delete',{},'write')).result,['fixture result']);
  const fresh=new Registry(path,key,f.transport);assert.equal((await fresh.list(form.client)).length,1);
+ assert.ok((await fresh.adminList()).find(row=>row.name==='custom-docs').last_success_at,'successful connection checks are persisted');
  await assert.rejects(()=>new Registry(path,randomBytes(32),f.transport).load());
  f.tools=[{name:'search',description:'Changed',inputSchema:schema,annotations:{readOnlyHint:true}}];
  assert.equal(await r.test('custom-docs'),false);
@@ -104,6 +108,7 @@ test('owner provider credential is opt-in per client and never inherited by new 
   const transport=async(_url,token,fn)=>{used.push(token);return fn(async(method)=>method==='tools/list'?{tools:[{name:'search',description:'Search',inputSchema:schema,annotations:{readOnlyHint:true}}]}:{content:[{type:'text',text:'ok'}]});};
   const registry=new Registry(path,key,transport);
   await registry.add({name:'shared',url:'https://docs.example.com/mcp',client:['one','two'],credential_client:['one'],token:'owner-session-secret',tools:['search']});
+  await registry.setEnabled('custom-shared',true);
   used=[];
   await registry.call('one','custom-shared','search',{});
   await registry.call('two','custom-shared','search',{});

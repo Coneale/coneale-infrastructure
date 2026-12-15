@@ -67,6 +67,10 @@ export class Registry {
     if(approved.length!==row.inventorySelection.length||new Set(approved.map(t=>t.name)).size!==approved.length)throw Error('Every selected tool must be present in the discovered inventory');
     if(approved.some(t=>!t.read_only&&!row.writes.includes(t.name)))throw Error('Non-read-only tools require an explicit write grant');
     row.inventory=approved.map(({name,description,inputSchema,read_only})=>({name,description,inputSchema,read_only:read_only===true}));
+    // Registration and authorization are separate owner decisions. A reviewed
+    // tool grant does not silently activate the connection.
+    row.enabled=false;
+    row.created_at=new Date().toISOString();
     if(Buffer.byteLength(JSON.stringify(row.inventory))>16000)throw Error('Tool schema inventory too large');
     row.grants=row.clients.map(client=>({client,read_tools:approved.filter(t=>t.read_only&&!row.writes.includes(t.name)).map(t=>t.name),write_tools:row.writes.filter(name=>approved.some(t=>t.name===name)),use_owner_credential:row.credentialClients.includes(client)}));
     delete row.clients;delete row.writes;delete row.inventorySelection;delete row.credentialClients;
@@ -88,12 +92,19 @@ export class Registry {
   async test(name){
     const row=(await this.load()).find(r=>r.name===name);
     if(!row)throw Error('Unknown connection');
-    const current=await this.transport(row.url,row.token,discover);
-    return row.inventory.every(approved=>current.some(tool=>tool.name===approved.name&&tool.read_only===approved.read_only
-      &&tool.description===approved.description&&JSON.stringify(tool.inputSchema)===JSON.stringify(approved.inputSchema)));
+    try{
+      const current=await this.transport(row.url,row.token,discover);
+      const unchanged=row.inventory.every(approved=>current.some(tool=>tool.name===approved.name&&tool.read_only===approved.read_only
+        &&tool.description===approved.description&&JSON.stringify(tool.inputSchema)===JSON.stringify(approved.inputSchema)));
+      await this.mutate(rows=>{const target=rows.find(item=>item.name===name);if(target){target.last_checked_at=new Date().toISOString();if(unchanged){target.last_success_at=target.last_checked_at;target.last_error=null;}else target.last_error='tool_inventory_changed';}});
+      return unchanged;
+    }catch(error){
+      await this.mutate(rows=>{const target=rows.find(item=>item.name===name);if(target){target.last_checked_at=new Date().toISOString();target.last_error=error?.message==='Upstream HTTP 401'?'authentication_required':'connection_failed';}});
+      throw error;
+    }
   }
   grants(row){return row.grants||((row.client&&Array.isArray(row.tools))?[{client:row.client,read_tools:row.tools,write_tools:[]}]:[]);}
-  async adminList(){return (await this.load()).map(row=>({name:row.name,url:row.url,enabled:row.enabled!==false,tools:(row.inventory||[]).map(t=>({name:t.name,description:t.description,read_only:t.read_only===true})),clients:this.grants(row).map(g=>({client:g.client,read_tools:g.read_tools||[],write_tools:g.write_tools||[],uses_owner_credential:g.use_owner_credential===true}))}));}
+  async adminList(){return (await this.load()).map(row=>({name:row.name,url:row.url,enabled:row.enabled!==false,credential_configured:typeof row.token==='string'&&row.token.length>0,created_at:row.created_at||null,last_checked_at:row.last_checked_at||null,last_success_at:row.last_success_at||null,last_error:row.last_error||null,tools:(row.inventory||[]).map(t=>({name:t.name,description:t.description,read_only:t.read_only===true})),clients:this.grants(row).map(g=>({client:g.client,read_tools:g.read_tools||[],write_tools:g.write_tools||[],uses_owner_credential:g.use_owner_credential===true}))}));}
   async list(client){return (await this.load()).filter(r=>r.enabled!==false).flatMap(row=>{
     const grant=this.grants(row).find(g=>g.client===client);if(!grant)return [];
     const allowed=[...new Set([...(grant.read_tools||[]),...(grant.write_tools||[])])];
@@ -115,7 +126,7 @@ export class Registry {
     if(!row)throw Error('Tool not authorized for this client');
     const grant=this.grants(row).find(g=>g.client===client);
     const upstreamToken=grant?.use_owner_credential?row.token:'';
-    return this.transport(row.url,upstreamToken,async send=>{
+    try{return await this.transport(row.url,upstreamToken,async send=>{
       const tools=await discover(send),current=tools.find(t=>t.name===tool),approved=row.inventory.find(t=>t.name===tool);
       if(!current||JSON.stringify(current.inputSchema)!==JSON.stringify(approved.inputSchema)||current.description!==approved.description||current.read_only!==approved.read_only)throw Error('Tool changed; owner must review again');
       const result=await send('tools/call',{name:tool,arguments:args});
@@ -124,7 +135,8 @@ export class Registry {
       if(row.token&&output.includes(row.token))throw Error('Credential-like output withheld');
       if(Buffer.byteLength(output)>64000)throw Error('Result exceeds limit');
       return clean;
-    });
+    }).then(async result=>{await this.mutate(rows=>{const target=rows.find(item=>item.name===name);if(target){target.last_checked_at=new Date().toISOString();target.last_success_at=target.last_checked_at;target.last_error=null;}});return result;});
+    }catch(error){await this.mutate(rows=>{const target=rows.find(item=>item.name===name);if(target){target.last_checked_at=new Date().toISOString();target.last_error=error?.message==='Upstream HTTP 401'?'authentication_required':'connection_failed';}});throw error;}
   }
 }
 export function broker(registry,token){

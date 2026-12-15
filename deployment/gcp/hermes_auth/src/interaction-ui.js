@@ -56,7 +56,8 @@ main:not(.login-layout) input:focus,main:not(.login-layout) select:focus{border-
 .integration-list{display:grid;gap:10px;margin:22px 0}
 .integration-list>h2{margin-bottom:4px}
 .integration-row{display:grid;grid-template-columns:40px minmax(0,1fr) auto;align-items:center;gap:16px;padding:16px 18px;border-bottom:1px solid var(--border);min-width:0}
-.integration-mark{display:grid;place-items:center;width:36px;height:36px;border:1px solid var(--border);border-radius:11px;color:var(--white);font-size:19px}
+.integration-mark{display:grid;place-items:center;width:40px;height:40px;border:1px solid var(--border);border-radius:12px;background:var(--raised);color:var(--white);font-size:12px;font-weight:650;letter-spacing:.04em}
+.integration-summary .integration-health{font-size:13px;color:var(--muted)}
 .integration-summary{min-width:0}.integration-summary h2{margin:0 0 3px;font-size:17px}.integration-summary p{margin:0;font-size:13px;overflow-wrap:anywhere}.integration-summary p:last-child{margin-top:5px;color:var(--white)}
 .status-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;background:#999}.status-dot.is-enabled{background:#72d59a}.status-dot.is-disabled{background:#999}
 .integration-row details{grid-column:2/-1;min-width:0}.integration-row summary,.integration-review summary,.advanced-admin summary{cursor:pointer;color:var(--white);padding:8px 0}
@@ -68,6 +69,9 @@ main:not(.login-layout) input:focus,main:not(.login-layout) select:focus{border-
 .integration-tools li>div{min-width:0}.integration-tools p{margin:4px 0}.integration-tools label{display:flex;align-items:center;gap:8px;white-space:nowrap}.integration-tools input[type=checkbox],.integration-review input[type=checkbox]{width:18px;height:18px;min-height:18px;padding:0;accent-color:var(--accent)}
 .integration-review>form>label:not(.integration-tools label){display:flex;align-items:center;gap:10px}
 .integration-review fieldset{border:0;padding:0;margin:20px 0}.integration-review legend{color:var(--white);font-weight:500;margin-bottom:8px}.integration-client-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;border-bottom:1px solid var(--border);padding:8px 0}.integration-client,.write-review{display:flex;align-items:center;gap:9px;margin:10px 0}.integration-client input,.write-review input{width:18px;height:18px;min-height:18px;padding:0;accent-color:var(--accent)}
+.permission-presets{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}.permission-presets button[aria-pressed="true"]{border-color:var(--accent);color:var(--white);background:var(--raised)}
+.integration-auth-fallback,.integration-oauth-compat{margin:24px 0;padding:20px 0;border-top:1px solid var(--border)}
+.integration-auth-fallback form{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:end;max-width:900px}.integration-auth-fallback label{grid-column:1/-1}.integration-auth-fallback input{min-width:0}
 .client-permissions{padding:14px 0;border-top:1px solid var(--border)}.client-permissions h3{font-size:15px;color:var(--white);font-weight:500}.integration-tool-grants{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 12px}.integration-tool-grants label{display:flex;gap:8px;align-items:center;font-size:13px}.integration-tool-grants input{width:16px;height:16px;min-height:16px;padding:0;accent-color:var(--accent)}.client-permissions button{max-width:250px}
 .advanced-admin{margin-top:28px;border-top:1px solid var(--border);padding-top:12px}
 @view-transition{navigation:auto}
@@ -84,6 +88,7 @@ main:not(.login-layout) input:focus,main:not(.login-layout) select:focus{border-
 @keyframes coneale-page-out{to{opacity:0;transform:translateY(-3px)}}
 @keyframes coneale-page-in{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
 @media(max-width:700px){.integration-row{grid-template-columns:36px minmax(0,1fr);gap:10px}.integration-row>details,.integration-row>form{grid-column:1/-1}.integration-connect form{grid-template-columns:1fr}.integration-connect input,.integration-connect button{grid-column:1;width:100%}.integration-tools li{grid-template-columns:minmax(0,1fr) auto}.integration-tools li>div{grid-column:1/-1}.integration-tools li>label{font-size:13px}.integration-tool-grants,.integration-client-row{grid-template-columns:1fr}}
+@media(max-width:700px){.integration-auth-fallback form{grid-template-columns:1fr}.integration-auth-fallback button{width:100%}}
 :root[data-theme="light"]{color-scheme:light;--canvas:#f5f6f8;--card:#ffffff;--raised:#eef0f3;--floating:#e5e8ec;--white:#151a21;--muted:#58616c;--border:rgba(21,26,33,.17);--accent:#075fd5}
 .theme-toggle{width:auto;min-height:40px;padding:8px 12px;margin:8px 0;border:1px solid var(--border);background:transparent;color:var(--white)}
 /* Coneale authentication: Morphic tokens, restrained motion, no remote assets. */
@@ -150,6 +155,19 @@ if(adminNav){
 for(const row of document.querySelectorAll('.integration-tools li')){
  const include=row.querySelector('input[name="tool"]'),write=row.querySelector('input[name="write"]');
  write?.addEventListener('change',()=>{if(write.checked&&include)include.checked=true;});
+}
+for(const panel of document.querySelectorAll('.integration-review')){
+ const rows=[...panel.querySelectorAll('.integration-tools li')];
+ for(const button of panel.querySelectorAll('[data-permission-preset]'))button.addEventListener('click',()=>{
+  const preset=button.dataset.permissionPreset;
+  for(const row of rows){
+   const include=row.querySelector('input[name="tool"]'),write=row.querySelector('input[name="write"]');
+   const readOnly=include?.dataset.readOnly==='true';
+   if(include)include.checked=preset==='read'?readOnly:preset==='read-write';
+   if(write)write.checked=preset==='read-write'&&!readOnly;
+  }
+  for(const choice of panel.querySelectorAll('[data-permission-preset]'))choice.setAttribute('aria-pressed',choice===button?'true':'false');
+ });
 }
 for(const row of document.querySelectorAll('.integration-client-row')){
  const client=row.querySelector('input[name="client"]'),credential=row.querySelector('input[name="credential_client"]');
