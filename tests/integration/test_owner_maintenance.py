@@ -203,7 +203,7 @@ def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypa
     assert not any(value.startswith("--uid=") or value.startswith("--gid=") for value in argv)
     assert "--property=NoNewPrivileges=yes" in argv
     assert "--property=RestrictSUIDSGID=yes" in argv
-    assert "--property=ReadWritePaths=/home/opc/.hermes-pi" in argv
+    assert any(value.startswith("--property=ReadWritePaths=/home/opc/.hermes-pi ") for value in argv)
     assert "--property=MemoryMax=192M" in argv
     assert argv[-3:]==["--apply","--release",release]
     assert "--setenv=PYTHONDONTWRITEBYTECODE=1" in argv
@@ -252,10 +252,36 @@ def test_native_profile_unit_failure_records_only_allowlisted_systemd_status(mon
         "native_failure_category":"oom-kill",
         "native_failure_status":"9",
         "native_failure_systemd_code":"2",
+        "native_failure_output_captured":"no",
     }
     assert "token=do-not-save" not in str(error.value)
     assert ["systemctl","--user","--machine=opc@.host","show"]==calls[1][0][:4]
     assert "reset-failed" in calls[2][0]
+
+
+def test_native_profile_uses_private_status_channel_when_systemd_pipe_is_empty(monkeypatch, tmp_path):
+    import runpy
+    from pathlib import Path
+    from types import SimpleNamespace
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["install_native_profile"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
+    def fake_run(argv,**kwargs):
+        if argv[0]=="systemd-run":
+            status=next(value.split("=",2)[2] for value in argv if value.startswith("--setenv=CONEALE_NATIVE_STATUS_FILE="))
+            Path(status).write_text(
+                "CONEALE_NATIVE_STAGE stage=profile-verification\n"
+                "CONEALE_NATIVE_FAILURE stage=profile-verification category=profile_check_auto_resume_enabled status=1\n"
+                "CONEALE_NATIVE_ROLLBACK status=verified\n",encoding="ascii")
+            return SimpleNamespace(returncode=1,stdout="",stderr="sensitive output omitted")
+        raise AssertionError("failure markers must avoid an unnecessary systemd inspection")
+    monkeypatch.setattr(executor["subprocess"],"run",fake_run)
+    with pytest.raises(RuntimeError,match="profile-verification.*profile_check_auto_resume_enabled") as error:
+        executor["install_native_profile"]("f"*40,root)
+    assert error.value.rollback_status=="verified"
+    assert error.value.diagnostics["native_failure_stage"]=="profile-verification"
+    assert error.value.diagnostics["native_rollback_status"]=="verified"
+    assert "sensitive output" not in str(error.value)
 
 
 def test_native_profile_user_manager_start_error_is_categorized_without_raw_stderr(monkeypatch, tmp_path):
@@ -318,9 +344,9 @@ def test_success_result_with_nonzero_exit_is_not_reported_as_success(monkeypatch
             return SimpleNamespace(returncode=0,stdout="Result=success\nExecMainCode=0\nExecMainStatus=1\n",stderr="")
         return SimpleNamespace(returncode=0,stdout="",stderr="")
     monkeypatch.setattr(executor["subprocess"],"run",fake_run)
-    with pytest.raises(RuntimeError,match="child_exit_unclassified") as error:
+    with pytest.raises(RuntimeError,match="child_exit_without_failure_marker") as error:
         executor["install_native_profile"]("e"*40,root)
-    assert error.value.diagnostics["native_failure_category"]=="child_exit_unclassified"
+    assert error.value.diagnostics["native_failure_category"]=="child_exit_without_failure_marker"
     assert error.value.diagnostics["native_failure_status"]=="1"
 
 
@@ -344,7 +370,7 @@ def test_native_profile_records_last_flushed_stage_without_raw_output(monkeypatc
     with pytest.raises(RuntimeError,match="stage profile-planning") as error:
         executor["install_native_profile"]("e"*40,root)
     assert error.value.diagnostics["native_failure_last_stage"]=="profile-planning"
-    assert error.value.diagnostics["native_failure_category"]=="child_exit_unclassified"
+    assert error.value.diagnostics["native_failure_category"]=="child_exit_without_failure_marker"
     assert "private-profile-data" not in str(error.value)
     assert "never-store" not in str(error.value)
 
@@ -352,11 +378,12 @@ def test_native_profile_records_last_flushed_stage_without_raw_output(monkeypatc
 def test_native_profile_staged_inputs_are_readable_but_not_writable_by_gateway_user(tmp_path, monkeypatch):
     import runpy
     import stat
+    import os
     from pathlib import Path
     root=Path(__file__).resolve().parents[2]
     executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
     monkeypatch.setitem(executor["prepare_native_profile_inputs"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
-    accessible,installer=executor["prepare_native_profile_inputs"](root)
+    accessible,installer,status_file=executor["prepare_native_profile_inputs"](root)
     try:
         assert stat.S_IMODE(accessible.stat().st_mode)==0o711
         for relative in executor["NATIVE_PROFILE_INPUTS"]:
@@ -368,6 +395,8 @@ def test_native_profile_staged_inputs_are_readable_but_not_writable_by_gateway_u
                 assert stat.S_IMODE(parent.stat().st_mode)==0o755
                 parent=parent.parent
         assert stat.S_IMODE(installer.stat().st_mode)==0o644
+        assert stat.S_IMODE(status_file.stat().st_mode)==(0o200 if os.geteuid()==0 else 0o600)
+        assert status_file.stat().st_uid==os.geteuid()
         assert installer.name=="install-native-worker-profile.py"
     finally:
         import shutil

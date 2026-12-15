@@ -1,9 +1,33 @@
 #!/usr/bin/env python3
 """Install the native routing profile as the existing gateway user, not root."""
 import argparse, importlib.util, os, pathlib, re, shutil, stat, subprocess, sys, tempfile, time
-print("CONEALE_NATIVE_STAGE stage=python-entry", flush=True)
-import yaml
 P=pathlib.Path
+_SAFE_STATUS_LINE=re.compile(r"CONEALE_NATIVE_(?:STAGE stage=[a-zA-Z0-9_-]{1,48}|FAILURE stage=[a-zA-Z0-9_-]{1,48} category=[a-zA-Z0-9_-]{1,64} status=[0-9]{1,3}|ROLLBACK status=(?:verified|failed)(?: stage=[a-zA-Z0-9_-]{1,48})?)$")
+_STATUS_FILE=os.environ.get("CONEALE_NATIVE_STATUS_FILE","")
+_CURRENT_STAGE="python-entry"
+_FAILURE_REPORTED=False
+def _emit_marker(line, stream=None):
+    """Write a fixed-format, secret-free marker to the parent handoff."""
+    print(line,file=stream or sys.stdout,flush=True)
+    if not _STATUS_FILE or not _SAFE_STATUS_LINE.fullmatch(line):return
+    try:
+        path=P(_STATUS_FILE)
+        info=path.lstat()
+        if not stat.S_ISREG(info.st_mode) or path.is_symlink():return
+        fd=os.open(path,os.O_WRONLY|os.O_APPEND|getattr(os,"O_NOFOLLOW",0))
+        try:
+            current=os.fstat(fd)
+            if not stat.S_ISREG(current.st_mode) or current.st_size>4096:return
+            os.write(fd,(line+"\n").encode("ascii"))
+        finally:os.close(fd)
+    except OSError:
+        pass
+def _stage(name):
+    global _CURRENT_STAGE
+    _CURRENT_STAGE=name
+    _emit_marker("CONEALE_NATIVE_STAGE stage="+name)
+_stage("python-entry")
+import yaml
 ROOT=P(__file__).resolve().parents[2]
 PROFILE=P.home()/".hermes-pi"
 NATIVE=P.home()/".hermes/hermes-agent"
@@ -71,15 +95,13 @@ def atomic(p,data):
         if os.path.exists(tmp):os.unlink(tmp)
 _SAFE_CHECK=re.compile(r"CONEALE_PROFILE_CHECK_FAILURE check=([a-z0-9_]{1,48})")
 _SAFE_MODULE=re.compile(r"No module named ['\"]([A-Za-z0-9_.-]{1,80})['\"]")
-_FAILURE_REPORTED=False
-
 def _failure(stage,category,status):
     global _FAILURE_REPORTED
     # The root installer captures this fixed-format record. Never include argv,
     # profile contents, stdout, stderr, or environment values in deployment logs.
     safe_stage=re.sub(r"[^a-zA-Z0-9_-]","_",stage)[:48]
     safe_category=re.sub(r"[^a-zA-Z0-9_-]","_",category)[:64]
-    print(f"CONEALE_NATIVE_FAILURE stage={safe_stage} category={safe_category} status={int(status)}",file=sys.stderr,flush=True)
+    _emit_marker(f"CONEALE_NATIVE_FAILURE stage={safe_stage} category={safe_category} status={int(status)}",sys.stderr)
     _FAILURE_REPORTED=True
 
 def run(args,*,stage="native-command",retries=1,retry_delay=1,**kw):
@@ -149,16 +171,16 @@ def wait_gateway_active(*,stage="gateway-active-check",attempts=10,delay=1):
     raise RuntimeError("Native gateway did not become active")
 
 def main():
-    print("CONEALE_NATIVE_STAGE stage=argument-parse",flush=True)
+    _stage("argument-parse")
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument("--apply",action="store_true");parser.add_argument("--release",default="");args=parser.parse_args()
     if args.release and not re.fullmatch(r"[0-9a-f]{40}",args.release):raise SystemExit("Invalid reviewed release")
-    print("CONEALE_NATIVE_STAGE stage=identity-check",flush=True)
+    _stage("identity-check")
     if os.getuid()==0 or run(["hostname","-s"],stage="identity-check").strip()!="hermes-network-vnic":raise SystemExit("Run as the native Oracle gateway user")
-    print("CONEALE_NATIVE_STAGE stage=profile-planning",flush=True)
+    _stage("profile-planning")
     files,settings=plan(PROFILE)
     print("Configured Telegram toolsets:",", ".join(settings["platform_toolsets"]["telegram"]))
     if not args.apply:return
-    print("CONEALE_NATIVE_STAGE stage=gateway-state",flush=True)
+    _stage("gateway-state")
     state=subprocess.run(["systemctl","--user","is-active",SERVICE],capture_output=True,text=True)
     if state.returncode not in (0,3):
         _failure("gateway-state","systemctl_state_unknown",state.returncode)
@@ -167,7 +189,7 @@ def main():
     # The maintenance executor's systemd sandbox grants write access only to
     # the existing native profile subtree, while keeping the rest of /home
     # read-only. Store rollback snapshots inside that same private subtree.
-    print("CONEALE_NATIVE_STAGE stage=backup-creation",flush=True)
+    _stage("backup-creation")
     base=PROFILE/".coneale-profile-backups";base.mkdir(mode=0o700,parents=True,exist_ok=True)
     backup=P(tempfile.mkdtemp(prefix="rollback-",dir=base));before={}
     for p in files:
@@ -177,15 +199,15 @@ def main():
     print("Private rollback backup:",backup,flush=True)
     restarted=False
     try:
-        print("CONEALE_NATIVE_STAGE stage=profile-write",flush=True)
+        _stage("profile-write")
         for p,content in files.items():atomic(p,content.encode())
-        print("CONEALE_NATIVE_STAGE stage=profile-verification",flush=True)
+        _stage("profile-verification")
         verify()
         if was_active:
             restarted=True
-            print("CONEALE_NATIVE_STAGE stage=gateway-restart",flush=True)
+            _stage("gateway-restart")
             run(["systemctl","--user","restart",SERVICE],timeout=45,stage="gateway-restart")
-            print("CONEALE_NATIVE_STAGE stage=gateway-health",flush=True)
+            _stage("gateway-health")
             wait_gateway_active()
             print("Native continuation profile applied; gateway restarted and active.",flush=True)
         else:
@@ -206,9 +228,9 @@ def main():
                 run(["systemctl","--user","restart",SERVICE],timeout=45,stage="rollback-gateway-restart")
                 rollback_stage="verify_prior_gateway"
                 wait_gateway_active(stage="rollback-gateway-health",attempts=10,delay=1)
-            print("CONEALE_NATIVE_ROLLBACK status=verified",file=sys.stderr,flush=True)
+            _emit_marker("CONEALE_NATIVE_ROLLBACK status=verified",sys.stderr)
         except BaseException:
-            print(f"CONEALE_NATIVE_ROLLBACK status=failed stage={rollback_stage}",file=sys.stderr,flush=True)
+            _emit_marker(f"CONEALE_NATIVE_ROLLBACK status=failed stage={rollback_stage}",sys.stderr)
             raise
         raise
 if __name__=="__main__":
@@ -216,5 +238,8 @@ if __name__=="__main__":
         main()
     except BaseException as exc:
         if not _FAILURE_REPORTED:
-            _failure("native-installer", "exception_"+type(exc).__name__.lower(), 1)
+            status=exc.code if isinstance(exc,SystemExit) and isinstance(exc.code,int) else (0 if isinstance(exc,SystemExit) else 1)
+            if status:
+                category=re.sub(r"[^a-zA-Z0-9_-]","_",type(exc).__name__.lower())[:64]
+                _failure(_CURRENT_STAGE,category,status)
         raise

@@ -14,6 +14,7 @@ import logging
 import os
 import pathlib
 import posixpath
+import pwd
 import re
 import shutil
 import stat
@@ -286,7 +287,7 @@ NATIVE_PROFILE_INPUTS = (
 )
 
 
-def prepare_native_profile_inputs(checkout: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+def prepare_native_profile_inputs(checkout: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     """Make only reviewed, non-secret installer inputs readable by opc.
 
     Release extraction remains under the root-only staging directory. The
@@ -316,7 +317,20 @@ def prepare_native_profile_inputs(checkout: pathlib.Path) -> tuple[pathlib.Path,
             shutil.copyfile(source, destination, follow_symlinks=False)
             destination.chmod(0o644)
         installer = root / NATIVE_PROFILE_INPUTS[0]
-        return root, installer
+        # Root owns the parent and the diagnostic inode. opc may append fixed
+        # markers but cannot read, replace, truncate, or unlink the file.
+        status_file = root / ".status"
+        status_fd = os.open(status_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o200)
+        os.close(status_fd)
+        if os.geteuid() == 0:
+            gateway_user = pwd.getpwnam("opc")
+            os.chown(status_file, gateway_user.pw_uid, gateway_user.pw_gid)
+            status_file.chmod(0o200)
+        else:
+            # Unit tests run unprivileged; production executes this helper as
+            # root and uses the write-only gateway-owned inode above.
+            status_file.chmod(0o600)
+        return root, installer, status_file
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)
         raise
@@ -324,7 +338,7 @@ def prepare_native_profile_inputs(checkout: pathlib.Path) -> tuple[pathlib.Path,
 
 def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, str]:
     """Run only the reviewed native profile installer as the gateway owner."""
-    readable_root, installer = prepare_native_profile_inputs(checkout)
+    readable_root, installer, status_file = prepare_native_profile_inputs(checkout)
     unit = "coneale-native-profile-" + uuid.uuid4().hex
     try:
         result = subprocess.run(
@@ -336,9 +350,10 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                 "--setenv=PYTHONUNBUFFERED=1",
                 "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
                 "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+                "--setenv=CONEALE_NATIVE_STATUS_FILE=" + str(status_file),
                 "--property=NoNewPrivileges=yes", "--property=RestrictSUIDSGID=yes",
                 "--property=ProtectSystem=full", "--property=ProtectHome=read-only",
-                "--property=ReadWritePaths=/home/opc/.hermes-pi",
+                "--property=ReadWritePaths=/home/opc/.hermes-pi " + str(status_file),
                 "--property=PrivateTmp=yes", "--property=UMask=0077",
                 # The profile check plus Hermes MCP discovery peaks at ~161 MiB
                 # on this host. Keep bounded headroom so the verified child
@@ -351,6 +366,12 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
             text=True, timeout=MAX_SECONDS + 20, check=False,
             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
         )
+        # Capture the fixed-format diagnostic channel before removing staged
+        # inputs. The child's stdout may be redirected by systemd's user unit.
+        try:
+            status_output = status_file.read_text(encoding="ascii")
+        except (OSError, UnicodeError):
+            status_output = ""
     except (OSError, subprocess.TimeoutExpired) as exc:
         # Persist only a stable category, never the full exception/path.
         category = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "spawn_or_access_error"
@@ -362,8 +383,8 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         ) from None
     finally:
         shutil.rmtree(readable_root, ignore_errors=True)
+    output = status_output + "\n" + result.stdout + "\n" + result.stderr
     if result.returncode != 0:
-        output = result.stdout + "\n" + result.stderr
         stages = [match.group(1) for line in output.splitlines()
                   if (match := SAFE_NATIVE_STAGE.fullmatch(line.strip()))]
         last_stage = stages[-1] if stages else None
@@ -440,7 +461,7 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         if main_status == "0":
             main_status = str(result.returncode) if 0 < result.returncode <= 255 else "0"
         if systemd_result == "success" and main_status != "0":
-            systemd_result = "child_exit_unclassified"
+            systemd_result = "child_exit_without_failure_marker"
         elif systemd_result == "unknown" and not last_stage:
             systemd_result = "child_exit_before_stage_marker"
         subprocess.run(
@@ -457,6 +478,7 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                          "native_failure_category": systemd_result,
                          "native_failure_status": main_status,
                          "native_failure_systemd_code": main_code,
+                         "native_failure_output_captured": "yes" if (last_stage or failure) else "no",
                          **({"native_failure_last_stage": last_stage} if last_stage else {}),
                          **({"native_failure_module": child_module} if child_module else {}),
                          **({"native_failure_exception": child_exception} if child_exception else {})},
