@@ -338,6 +338,37 @@ def test_native_profile_retries_only_when_transient_unit_never_started(monkeypat
     assert len(units)==2 and units[0]!=units[1]
 
 
+def test_native_profile_retries_connection_reset_only_when_unit_never_started(monkeypatch, tmp_path):
+    import runpy
+    from pathlib import Path
+    from types import SimpleNamespace
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["install_native_profile"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
+    monkeypatch.setattr(executor["time"],"sleep",lambda _:None)
+    calls=[]
+    def fake_run(argv,**kwargs):
+        calls.append(argv)
+        if argv[0]=="systemd-run" and sum(x[0]=="systemd-run" for x in calls)==1:
+            return SimpleNamespace(returncode=1,stdout="",stderr=
+                "Failed to start transient service unit: Connection reset by peer")
+        if argv[0]=="systemctl" and "show" in argv:
+            return SimpleNamespace(returncode=0,stdout=
+                "LoadState=not-found\nExecMainStartTimestamp=n/a\nExecMainPID=0\n",stderr="")
+        if argv[0]=="systemd-run":
+            return SimpleNamespace(returncode=0,stdout=
+                "CONEALE_NATIVE_PROFILE status=installed release="+"a"*40+" gateway=active\n",stderr="")
+        if "reset-failed" in argv:
+            return SimpleNamespace(returncode=0,stdout="",stderr="")
+        raise AssertionError(argv)
+    monkeypatch.setattr(executor["subprocess"],"run",fake_run)
+    assert executor["install_native_profile"]("a"*40,root)=={"release":"a"*40,"gateway":"active"}
+    units=[next(v.split("=",1)[1] for v in argv if v.startswith("--unit="))
+           for argv in calls if argv[0]=="systemd-run"]
+    assert len(units)==2 and units[0]!=units[1]
+    assert executor["native_launcher_diagnostic"]("Connection reset by peer")=="connection_reset_by_peer"
+
+
 def test_native_profile_does_not_retry_ambiguous_transport_after_unit_started(monkeypatch, tmp_path):
     import runpy
     from pathlib import Path
@@ -466,7 +497,7 @@ def test_native_child_startup_diagnostic_is_classified_without_persisting_output
     assert error.value.diagnostics["native_failure_marker_captured"]=="no"
     assert output not in str(error.value)
     if category=="transient_start_failed":
-        assert error.value.diagnostics["native_failure_operation"]=="systemd-run-user-unit"
+        assert error.value.diagnostics["native_failure_operation"]=="systemd-run-uid-system-unit"
         assert error.value.diagnostics["native_failure_launcher_reason"]=="unit_exit_code"
         assert error.value.diagnostics["native_failure_launcher_message"].startswith("Failed to start transient service unit:")
         assert "token=<redacted>" in error.value.diagnostics["native_failure_launcher_message"]

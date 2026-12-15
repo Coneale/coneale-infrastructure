@@ -341,6 +341,7 @@ def native_launcher_diagnostic(output: str) -> str:
     value = output.lower()
     for marker, code in (
         ("transport endpoint is not connected", "transport_endpoint_not_connected"),
+        ("connection reset by peer", "connection_reset_by_peer"),
         ("remote peer disconnected", "remote_peer_disconnected"),
         ("failed to connect to bus", "dbus_unavailable"),
         ("connection timed out", "connection_timeout"),
@@ -422,7 +423,9 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                 status_output = ""
             transient_transport_error = (
                 result.returncode != 0
-                and "transport endpoint is not connected" in (result.stdout + "\n" + result.stderr).lower()
+                and any(marker in (result.stdout + "\n" + result.stderr).lower() for marker in (
+                    "transport endpoint is not connected", "connection reset by peer",
+                ))
             )
             if not transient_transport_error or attempt == 3 or status_output.strip():
                 break
@@ -448,6 +451,7 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                 # this launch did not reach the installer entry point.
                 or (state.returncode != 0 and any(marker in state_text for marker in (
                     "transport endpoint is not connected", "remote peer disconnected",
+                    "connection reset by peer",
                 )))
             )
             if not never_started:
@@ -601,7 +605,7 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         }
         if child_diagnostic == "transient_start_failed":
             diagnostics.update({
-                "native_failure_operation": "systemd-run-user-unit",
+                "native_failure_operation": "systemd-run-uid-system-unit",
                 "native_failure_unit": unit,
                 "native_failure_unit_result": unit_result,
                 "native_failure_active_state": fields.get("ActiveState", "unknown")
