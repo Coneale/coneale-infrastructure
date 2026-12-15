@@ -307,6 +307,61 @@ def test_native_profile_user_manager_start_error_is_categorized_without_raw_stde
     assert "private-token-value" not in str(error.value)
 
 
+def test_native_profile_retries_only_when_transient_unit_never_started(monkeypatch, tmp_path):
+    import runpy
+    from pathlib import Path
+    from types import SimpleNamespace
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["install_native_profile"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
+    monkeypatch.setattr(executor["time"],"sleep",lambda _:None)
+    calls=[]
+    def fake_run(argv,**kwargs):
+        calls.append(argv)
+        if argv[0]=="systemd-run" and sum(x[0]=="systemd-run" for x in calls)==1:
+            return SimpleNamespace(returncode=1,stdout="",stderr=
+                "Failed to start transient service unit: Transport endpoint is not connected")
+        if argv[0]=="systemctl" and "show" in argv:
+            return SimpleNamespace(returncode=0,stdout=
+                "LoadState=loaded\nExecMainStartTimestamp=n/a\nExecMainPID=0\n",stderr="")
+        if argv[0]=="systemd-run":
+            return SimpleNamespace(returncode=0,stdout=
+                "CONEALE_NATIVE_PROFILE status=installed release="+"a"*40+" gateway=active\n",stderr="")
+        if "reset-failed" in argv:
+            return SimpleNamespace(returncode=0,stdout="",stderr="")
+        raise AssertionError(argv)
+    monkeypatch.setattr(executor["subprocess"],"run",fake_run)
+    assert executor["install_native_profile"]("a"*40,root)=={"release":"a"*40,"gateway":"active"}
+    units=[next(v.split("=",1)[1] for v in argv if v.startswith("--unit="))
+           for argv in calls if argv[0]=="systemd-run"]
+    assert len(units)==2 and units[0]!=units[1]
+
+
+def test_native_profile_does_not_retry_ambiguous_transport_after_unit_started(monkeypatch, tmp_path):
+    import runpy
+    from pathlib import Path
+    from types import SimpleNamespace
+    root=Path(__file__).resolve().parents[2]
+    executor=runpy.run_path(str(root/"deployment/oracle/maintenance-executor.py"))
+    monkeypatch.setitem(executor["install_native_profile"].__globals__,"NATIVE_INPUT_ROOT",tmp_path/"handoff")
+    monkeypatch.setattr(executor["time"],"sleep",lambda _:None)
+    calls=[]
+    def fake_run(argv,**kwargs):
+        calls.append(argv)
+        if argv[0]=="systemd-run":
+            return SimpleNamespace(returncode=1,stdout="",stderr=
+                "Failed to start transient service unit: Transport endpoint is not connected")
+        if "show" in argv and "LoadState" in " ".join(argv):
+            return SimpleNamespace(returncode=0,stdout=
+                "LoadState=loaded\nExecMainStartTimestamp=Mon 2026-12-15 03:00:00 UTC\nExecMainPID=123\n",stderr="")
+        if "show" in argv:
+            return SimpleNamespace(returncode=0,stdout="Result=success\nExecMainCode=0\nExecMainStatus=1\n",stderr="")
+        return SimpleNamespace(returncode=0,stdout="",stderr="")
+    monkeypatch.setattr(executor["subprocess"],"run",fake_run)
+    with pytest.raises(RuntimeError): executor["install_native_profile"]("b"*40,root)
+    assert sum(argv[0]=="systemd-run" for argv in calls)==1
+
+
 def test_native_profile_child_import_error_is_sanitized(monkeypatch, tmp_path):
     import runpy
     from pathlib import Path

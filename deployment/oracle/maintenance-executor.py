@@ -340,6 +340,7 @@ def native_launcher_diagnostic(output: str) -> str:
     """Map known systemd/Python launcher failures to fixed safe reason codes."""
     value = output.lower()
     for marker, code in (
+        ("transport endpoint is not connected", "transport_endpoint_not_connected"),
         ("failed to connect to bus", "dbus_unavailable"),
         ("connection timed out", "connection_timeout"),
         ("invalid argument", "invalid_argument"),
@@ -378,8 +379,17 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
     readable_root, installer, status_file = prepare_native_profile_inputs(checkout)
     unit = "coneale-native-profile-" + uuid.uuid4().hex
     try:
-        result = subprocess.run(
-            [
+        result = None
+        status_output = ""
+        for attempt in range(1, 4):
+            # Give each attempt an independent unit name. A disconnected
+            # systemd control socket can make StartTransientUnit's response
+            # ambiguous, so retry only when the unit has not started and the
+            # private status channel is still empty. This prevents duplicate
+            # profile writes if the manager accepted the first request.
+            unit = "coneale-native-profile-" + uuid.uuid4().hex
+            result = subprocess.run(
+                [
                 "systemd-run", "--user", "--machine=opc@.host",
                 "--wait", "--pipe", "--service-type=exec",
                 "--unit=" + unit,
@@ -397,18 +407,45 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                 # processes don't get killed inside a 128 MiB cgroup.
                 "--property=MemoryMax=192M", "--property=CPUQuota=30%",
                 "--property=RuntimeMaxSec=900", "--property=TimeoutStopSec=15s",
-                "--", "/usr/bin/python3", str(installer), "--apply", "--release", release,
-            ],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=MAX_SECONDS + 20, check=False,
-            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
-        )
-        # Capture the fixed-format diagnostic channel before removing staged
-        # inputs. The child's stdout may be redirected by systemd's user unit.
-        try:
-            status_output = status_file.read_text(encoding="ascii")
-        except (OSError, UnicodeError):
-            status_output = ""
+                    "--", "/usr/bin/python3", str(installer), "--apply", "--release", release,
+                ],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=MAX_SECONDS + 20, check=False,
+                env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
+            )
+            # Capture the fixed-format diagnostic channel before removing
+            # staged inputs. The child's stdout may be redirected by systemd.
+            try:
+                status_output = status_file.read_text(encoding="ascii")
+            except (OSError, UnicodeError):
+                status_output = ""
+            transient_transport_error = (
+                result.returncode != 0
+                and "transport endpoint is not connected" in (result.stdout + "\n" + result.stderr).lower()
+            )
+            if not transient_transport_error or attempt == 3 or status_output.strip():
+                break
+            state = subprocess.run(
+                ["systemctl", "--user", "--machine=opc@.host", "show", unit + ".service",
+                 "--property=LoadState", "--property=ExecMainStartTimestamp",
+                 "--property=ExecMainPID", "--no-pager"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=8, check=False,
+                env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
+            )
+            state_fields = dict(line.split("=", 1) for line in state.stdout.splitlines() if "=" in line)
+            never_started = (
+                state.returncode == 0
+                and state_fields.get("LoadState") in {"loaded", "not-found"}
+                and state_fields.get("ExecMainStartTimestamp", "") in {"", "n/a"}
+                and state_fields.get("ExecMainPID", "0") in {"", "0"}
+            )
+            if not never_started:
+                break
+            LOG.warning(json.dumps({"event": "native_profile_launcher_retry", "attempt": attempt,
+                                    "category": "transport_endpoint_not_connected"}))
+            time.sleep(0.5 * attempt)
+        assert result is not None
     except (OSError, subprocess.TimeoutExpired) as exc:
         # Persist only a stable category, never the full exception/path.
         category = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "spawn_or_access_error"
