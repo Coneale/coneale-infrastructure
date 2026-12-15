@@ -357,6 +357,22 @@ def native_launcher_diagnostic(output: str) -> str:
     return "unclassified"
 
 
+def native_launcher_message(output: str, unit: str) -> str:
+    """Keep one bounded systemd launcher message after removing sensitive values."""
+    candidates = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not re.match(r"(?i)^(?:failed to (?:start|create|connect)|systemd-run:)", line):
+            continue
+        line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).replace(unit, "<native-unit>")
+        line = re.sub(r"(?i)\b(token|secret|password|authorization)(?:[=: ]+)\S+", r"\1=<redacted>", line)
+        line = re.sub(r"(?<![A-Za-z0-9])/(?:[^\s:'\"]+/?)+", "<path>", line)
+        line = re.sub(r"[^A-Za-z0-9_.,:;()<>=' -]", "?", line)
+        if line:
+            candidates.append(line[:200])
+    return candidates[-1] if candidates else "unavailable"
+
+
 def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, str]:
     """Run only the reviewed native profile installer as the gateway owner."""
     readable_root, installer, status_file = prepare_native_profile_inputs(checkout)
@@ -550,6 +566,7 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                 "native_failure_status_errno": fields.get("StatusErrno", "0")
                 if fields.get("StatusErrno", "0").isdigit() else "0",
                 "native_failure_launcher_reason": native_launcher_diagnostic(child_output),
+                "native_failure_launcher_message": native_launcher_message(child_output, unit),
             })
         raise NativeInstallerFailure(
             f"Native profile user-manager unit {unit} exited before emitting a safe failure marker "
