@@ -391,9 +391,9 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
             unit = "coneale-native-profile-" + uuid.uuid4().hex
             result = subprocess.run(
                 [
-                "systemd-run", "--user", "--machine=opc@.host",
+                "systemd-run",
                 "--wait", "--pipe", "--service-type=exec",
-                "--unit=" + unit,
+                "--unit=" + unit, "--uid=opc",
                 "--setenv=HOME=/home/opc", "--setenv=PYTHONDONTWRITEBYTECODE=1",
                 "--setenv=PYTHONUNBUFFERED=1",
                 "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
@@ -427,7 +427,7 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
             if not transient_transport_error or attempt == 3 or status_output.strip():
                 break
             state = subprocess.run(
-                ["systemctl", "--user", "--machine=opc@.host", "show", unit + ".service",
+                ["systemctl", "show", unit + ".service",
                  "--property=LoadState", "--property=ExecMainStartTimestamp",
                  "--property=ExecMainPID", "--no-pager"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -490,7 +490,7 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         # structured result. Raw stderr can contain local paths or profile
         # data, so persist only the allowlisted result/code/status fields.
         unit_state = subprocess.run(
-            ["systemctl", "--user", "--machine=opc@.host", "show", unit + ".service",
+            ["systemctl", "show", unit + ".service",
              "--property=Result", "--property=ExecMainCode", "--property=ExecMainStatus",
              "--property=StatusErrno", "--property=ActiveState", "--property=SubState", "--no-pager"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -582,7 +582,7 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
         elif systemd_result == "unknown" and not last_stage:
             systemd_result = "child_exit_before_stage_marker"
         subprocess.run(
-            ["systemctl", "--user", "--machine=opc@.host", "reset-failed", unit + ".service"],
+            ["systemctl", "reset-failed", unit + ".service"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=8, check=False,
             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
@@ -633,7 +633,7 @@ def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, st
                          "native_failure_category": "missing_marker", "native_failure_status": "1"},
         )
     subprocess.run(
-        ["systemctl", "--user", "--machine=opc@.host", "reset-failed", unit + ".service"],
+        ["systemctl", "reset-failed", unit + ".service"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         timeout=8, check=False,
         env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},

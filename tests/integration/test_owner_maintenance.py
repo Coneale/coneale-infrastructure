@@ -197,10 +197,10 @@ def test_native_profile_installation_is_an_exact_release_bound_approval(monkeypa
     result=executor["install_native_profile"](release,root)
     assert result=={"release":release,"gateway":"active"}
     argv=calls[0][0]
-    assert argv[0:5]==["systemd-run","--user","--machine=opc@.host","--wait","--pipe"]
+    assert argv[0:4]==["systemd-run","--wait","--pipe","--service-type=exec"]
     assert "--collect" not in argv
-    assert "--user" in argv and "--machine=opc@.host" in argv
-    assert not any(value.startswith("--uid=") or value.startswith("--gid=") for value in argv)
+    assert "--uid=opc" in argv
+    assert "--user" not in argv and not any(value.startswith("--machine=") for value in argv)
     assert "--property=NoNewPrivileges=yes" in argv
     assert "--property=RestrictSUIDSGID=yes" in argv
     assert any(value.startswith("--property=ReadWritePaths=/home/opc/.hermes-pi ") for value in argv)
@@ -257,7 +257,7 @@ def test_native_profile_unit_failure_records_only_allowlisted_systemd_status(mon
         "native_failure_diagnostic":"child_output_unclassified",
     }
     assert "token=do-not-save" not in str(error.value)
-    assert ["systemctl","--user","--machine=opc@.host","show"]==calls[1][0][:4]
+    assert ["systemctl","show"]==calls[1][0][:2]
     assert "reset-failed" in calls[2][0]
 
 
