@@ -8,12 +8,18 @@ const ALLOWED_REDIRECT_ORIGINS=new Set([UPSTREAM,'https://relay-gcp.bchbenjamin.
 const GET=new Set([
   '/pi/auth/sessions','/pi/auth/connections','/pi/auth/connections/oauth/callback',
   '/pi/auth/overview','/pi/auth/nodes','/pi/auth/cloud','/pi/auth/tasks',
-  '/pi/auth/browser','/pi/auth/gateway','/pi/auth/settings','/pi/auth/skills','/pi/auth/approvals',
+  '/pi/auth/workflows','/pi/auth/browser','/pi/auth/gateway','/pi/auth/settings',
+  '/pi/auth/skills','/pi/auth/approvals',
 ]);
 const POST=new Set([
   '/pi/auth/sessions/login','/pi/auth/sessions/change','/pi/auth/sessions/logout',
-  '/pi/auth/connections','/pi/auth/cloud','/pi/auth/tasks','/pi/auth/browser',
+  '/pi/auth/connections','/pi/auth/cloud','/pi/auth/tasks','/pi/auth/workflows','/pi/auth/browser',
 ]);
+const SAFE_PATH_QUERIES={
+  '/pi/auth/tasks': new Set(['task_id','status']),
+  '/pi/auth/nodes': new Set(['target_node','required_capabilities','required_tools','require_browser','require_desktop']),
+  '/pi/auth/connections': new Set(['view','prefill']),
+};
 const COOKIES=new Set(['__Host-hermes-grant-admin','__Host-hermes-grant-admin.sig','__Host-hermes-owner-csrf','__Host-hermes-owner-csrf.sig']);
 function error(status){return new Response('Request unavailable',{status,headers:{'cache-control':'no-store','content-type':'text/plain;charset=utf-8'}});}
 export async function handle(request,upstreamFetch=fetch){
@@ -30,8 +36,14 @@ export async function handle(request,upstreamFetch=fetch){
   }
   if(url.search){
     const tracking=new Set(['utm_source','utm_medium','utm_campaign','utm_term','utm_content','utm_id']);
-    if(request.method!=='GET'||(url.pathname!=='/'&&!GET.has(url.pathname))||![...url.searchParams.keys()].every(key=>tracking.has(key)))return error(404);
-    return new Response(null,{status:303,headers:{location:url.pathname,'cache-control':'no-store','referrer-policy':'no-referrer'}});
+    const allowedParams=SAFE_PATH_QUERIES[url.pathname];
+    const keys=[...url.searchParams.keys()];
+    const allTracking=keys.every(key=>tracking.has(key));
+    const allAllowed=Boolean(allowedParams&&keys.every(key=>allowedParams.has(key)));
+    if(request.method!=='GET'||(!allTracking&&!allAllowed))return error(404);
+    if(allTracking&&(url.pathname==='/'||GET.has(url.pathname))){
+      return new Response(null,{status:303,headers:{location:url.pathname,'cache-control':'no-store','referrer-policy':'no-referrer'}});
+    }
   }
   if(url.pathname==='/'&&request.method==='GET')return new Response(null,{status:303,headers:{location:'/pi/auth/connections','cache-control':'no-store'}});
   const isGet=request.method==='GET'&&GET.has(url.pathname);
@@ -52,7 +64,8 @@ export async function handle(request,upstreamFetch=fetch){
     operation=fields.getAll('operation').length===1?fields.get('operation'):null;
     headers.set('origin',ORIGIN);headers.set('content-type',request.headers.get('content-type'));
   }
-  const upstreamUrl=UPSTREAM+url.pathname+(url.pathname==='/pi/auth/connections/oauth/callback'?url.search:'');
+  const forwardSearch=(url.pathname==='/pi/auth/connections/oauth/callback'||Boolean(SAFE_PATH_QUERIES[url.pathname]))?url.search:'';
+  const upstreamUrl=UPSTREAM+url.pathname+forwardSearch;
   const response=await upstreamFetch(upstreamUrl,{method:request.method,headers,body,redirect:'manual'});
   const out=new Headers();
   for(const key of ['content-type','content-security-policy','x-content-type-options','x-frame-options','referrer-policy'])if(response.headers.has(key))out.set(key,response.headers.get(key));

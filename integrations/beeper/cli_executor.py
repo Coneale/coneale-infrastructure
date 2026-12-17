@@ -21,6 +21,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from typing import Any
 
@@ -32,6 +35,8 @@ MAX_FILE = 6 * 1024 * 1024
 # explicit upper bound for all reads while leaving writes on their existing
 # wait/idempotency window.
 READ_TIMEOUT_SECONDS = 75
+HEALTH_PROBE_TIMEOUT_SECONDS = 8
+MAX_SEARCH_CHAT_PAGES = 3
 READ_TOOLS = frozenset({
     "get_accounts", "show_account", "list_chats", "get_chat", "search_chats",
     "list_messages", "search_messages", "get_message", "message_context",
@@ -339,6 +344,308 @@ def _parse_json_result(stdout: bytes) -> dict[str, Any]:
     return payload.get("data") if isinstance(payload.get("data"), dict) else {"data": payload.get("data")}
 
 
+_REST_READ_TOOLS = frozenset({
+    "get_accounts", "show_account", "list_chats", "get_chat",
+    "search_chats", "list_messages", "search_messages",
+    "get_message", "message_context",
+})
+
+
+def _desktop_target_config() -> tuple[str, str] | None:
+    """Return (base_url, bearer_token) for the configured Beeper target when present."""
+    path = Path.home() / ".beeper" / "targets" / f"{TARGET}.json"
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    auth = cfg.get("auth")
+    tok = auth.get("accessToken") if isinstance(auth, dict) else None
+    base = cfg.get("baseURL") or f"http://127.0.0.1:{cfg.get('port', 23374)}"
+    if not isinstance(tok, str) or not tok.strip() or not isinstance(base, str):
+        return None
+    parsed = urllib.parse.urlsplit(base)
+    if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        return None
+    return base.rstrip("/"), tok.strip()
+
+
+def _desktop_http_get(base_url: str, token: str, path: str, *, timeout: float = 20.0) -> Any:
+    req = urllib.request.Request(
+        base_url + path,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_RESULT + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            raise RequestError("unauthorized", "Beeper target returned HTTP 401 unauthorized") from None
+        if exc.code == 403:
+            raise RequestError("forbidden", "Beeper target returned HTTP 403 forbidden") from None
+        if exc.code == 429:
+            raise RequestError("rate_limited", "Beeper target rate limited the request") from None
+        if exc.code == 404:
+            raise RequestError("not_found", "Requested Beeper item was not found") from None
+        raise RequestError("beeper_operation_failed", f"Beeper target returned HTTP {exc.code}") from None
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, TimeoutError) or "timed out" in str(exc).lower():
+            raise RequestError("timeout", "Beeper Desktop API timed out") from None
+        raise RequestError("unavailable", "Beeper Desktop API is unreachable") from None
+    except TimeoutError:
+        raise RequestError("timeout", "Beeper Desktop API timed out") from None
+    if len(raw) > MAX_RESULT:
+        raise RequestError("result_too_large", "Beeper returned too much data; narrow the request")
+    if not raw.strip():
+        return {}
+    try:
+        return json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise RequestError("invalid_cli_response", "Beeper Desktop API returned invalid JSON") from None
+
+
+def _desktop_health_probe(base_url: str, token: str) -> dict[str, Any]:
+    t0 = time.monotonic()
+    http_ok = False
+    try:
+        req = urllib.request.Request(base_url + "/health")
+        with urllib.request.urlopen(req, timeout=HEALTH_PROBE_TIMEOUT_SECONDS) as resp:
+            http_ok = resp.status == 200
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            raise RequestError("unauthorized", "Beeper health endpoint returned HTTP 401") from None
+        raise RequestError("unavailable", f"Beeper health endpoint returned HTTP {exc.code}") from None
+    except urllib.error.URLError as exc:
+        if "timed out" in str(exc).lower():
+            raise RequestError("timeout", "Beeper health endpoint timed out") from None
+        raise RequestError("unavailable", "Beeper server is unreachable") from None
+    except TimeoutError:
+        raise RequestError("timeout", "Beeper health endpoint timed out") from None
+
+    accounts = _desktop_http_get(base_url, token, "/v1/accounts", timeout=HEALTH_PROBE_TIMEOUT_SECONDS)
+    if not isinstance(accounts, list):
+        raise RequestError("invalid_cli_response", "Unexpected Beeper /v1/accounts response")
+    latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    return {
+        "status": "connected_operational" if http_ok else "connected_degraded",
+        "http_health": http_ok,
+        "account_count": len(accounts),
+        "api_latency_ms": latency_ms,
+        "transport": "desktop-api",
+    }
+
+
+def _resolve_account_ids(base_url: str, token: str, selector: str) -> list[str]:
+    accounts = _desktop_http_get(base_url, token, "/v1/accounts", timeout=15.0)
+    if not isinstance(accounts, list):
+        return [selector]
+    low = selector.lower()
+    matched = [
+        str(a.get("accountID"))
+        for a in accounts
+        if isinstance(a, dict) and a.get("accountID") and (
+            str(a.get("accountID")).lower() == low
+            or str(a.get("accountID")).lower().startswith(low + ".")
+            or str(a.get("network", "")).lower() == low
+        )
+    ]
+    return matched or [selector]
+
+
+def _chat_matches_query(chat: dict[str, Any], words: list[str]) -> bool:
+    parts = [
+        str(chat.get("title") or ""),
+        str(chat.get("id") or ""),
+        str(chat.get("localChatID") or ""),
+        str(chat.get("description") or ""),
+    ]
+    participants = chat.get("participants")
+    pitems = participants.get("items", []) if isinstance(participants, dict) else (participants if isinstance(participants, list) else [])
+    for p in pitems:
+        if isinstance(p, dict):
+            parts.extend(str(p.get(k) or "") for k in ("fullName", "username", "phoneNumber", "email", "id"))
+    haystack = " ".join(parts).lower()
+    return all(w in haystack for w in words)
+
+
+def _message_page_envelope(tool: str, page: dict[str, Any], requested_limit: int) -> dict[str, Any]:
+    items = page.get("items") if isinstance(page, dict) else None
+    if not isinstance(items, list):
+        items = []
+    oldest = page.get("oldestCursor") if isinstance(page, dict) else None
+    newest = page.get("newestCursor") if isinstance(page, dict) else None
+    if not isinstance(newest, str) and items and isinstance(items[0], dict):
+        newest = items[0].get("sortKey")
+    if not isinstance(oldest, str) and items and isinstance(items[-1], dict):
+        oldest = items[-1].get("sortKey")
+    out: dict[str, Any] = {
+        "tool": tool,
+        "result": {
+            "data": items,
+            "hasMore": bool(page.get("hasMore")) if isinstance(page, dict) else False,
+            "oldestCursor": oldest,
+            "newestCursor": newest,
+        },
+    }
+    if tool == "list_messages":
+        if isinstance(newest, str):
+            out["newest_cursor"] = newest
+        if isinstance(oldest, str):
+            out["oldest_cursor"] = oldest
+        out["returned_count"] = len(items)
+        out["requested_limit"] = requested_limit
+    return out
+
+
+def _execute_desktop_api(tool: str, args: dict[str, Any], base_url: str, token: str) -> dict[str, Any]:
+    """Execute read tools over loopback Desktop API (~0.1-1.6s, avoiding 155MB CLI startup)."""
+    if tool == "get_accounts":
+        data = _desktop_http_get(base_url, token, "/v1/accounts", timeout=15.0)
+        return {"tool": tool, "result": {"data": data}}
+
+    if tool == "show_account":
+        account = _string(args.get("account"), "account", maximum=256)
+        data = _desktop_http_get(base_url, token, "/v1/accounts", timeout=15.0)
+        matches = [a for a in (data if isinstance(data, list) else []) if isinstance(a, dict) and (a.get("accountID") == account or a.get("id") == account)]
+        if not matches:
+            raise RequestError("not_found", "Requested Beeper account was not found")
+        return {"tool": tool, "result": matches[0]}
+
+    if tool == "list_chats":
+        limit = _limit(args.get("limit"))
+        params: list[tuple[str, str]] = []
+        bool_filters = {
+            k: args[k]
+            for k in ("archived", "pinned", "muted", "unread", "low_priority")
+            if args.get(k) is not None
+        }
+        fetch_limit = 100 if bool_filters else limit
+        params.append(("limit", str(fetch_limit)))
+        if args.get("account") is not None:
+            for aid in _resolve_account_ids(base_url, token, _string(args["account"], "account", maximum=256)):
+                params.append(("accountIDs", aid))
+        page = _desktop_http_get(base_url, token, "/v1/chats?" + urllib.parse.urlencode(params), timeout=25.0)
+        items = page.get("items", []) if isinstance(page, dict) else []
+        if bool_filters:
+            filtered = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if "archived" in bool_filters and bool(item.get("isArchived")) is not bool(bool_filters["archived"]):
+                    continue
+                if "pinned" in bool_filters and bool(item.get("isPinned")) is not bool(bool_filters["pinned"]):
+                    continue
+                if "muted" in bool_filters and bool(item.get("isMuted")) is not bool(bool_filters["muted"]):
+                    continue
+                if "low_priority" in bool_filters and bool(item.get("isLowPriority")) is not bool(bool_filters["low_priority"]):
+                    continue
+                if "unread" in bool_filters and (int(item.get("unreadCount") or 0) > 0) is not bool(bool_filters["unread"]):
+                    continue
+                filtered.append(item)
+                if len(filtered) >= limit:
+                    break
+            items = filtered
+        return {
+            "tool": tool,
+            "result": {
+                "data": items[:limit],
+                "hasMore": bool(page.get("hasMore")) if isinstance(page, dict) else False,
+                "oldestCursor": page.get("oldestCursor") if isinstance(page, dict) else None,
+                "newestCursor": page.get("newestCursor") if isinstance(page, dict) else None,
+            },
+        }
+
+    if tool == "get_chat":
+        cid = _string(args.get("chat_id"), "chat_id")
+        chat = _desktop_http_get(base_url, token, f"/v1/chats/{urllib.parse.quote(cid, safe='')}", timeout=15.0)
+        return {"tool": tool, "result": chat}
+
+    if tool == "search_chats":
+        # Avoid /v1/chats/search (stalls >20s in beeper-server 4.3.386); scan recent
+        # paginated /v1/chats?limit=100 slices safely with a strict time/page budget.
+        query = _string(args.get("query"), "query", maximum=300)
+        limit = _limit(args.get("limit"))
+        words = [w for w in query.lower().split() if w]
+        matches: list[dict[str, Any]] = []
+        cursor: str | None = None
+        deadline = time.monotonic() + 20.0
+        for _ in range(MAX_SEARCH_CHAT_PAGES):
+            qparams: list[tuple[str, str]] = [("limit", "100")]
+            if cursor:
+                qparams.extend([("direction", "before"), ("cursor", cursor)])
+            page = _desktop_http_get(base_url, token, "/v1/chats?" + urllib.parse.urlencode(qparams), timeout=15.0)
+            items = page.get("items", []) if isinstance(page, dict) else []
+            for item in items:
+                if isinstance(item, dict) and _chat_matches_query(item, words):
+                    matches.append(item)
+                    if len(matches) >= limit:
+                        return {"tool": tool, "result": {"data": matches}}
+            cursor = page.get("oldestCursor") if isinstance(page, dict) else None
+            if not (isinstance(page, dict) and page.get("hasMore") and isinstance(cursor, str)) or time.monotonic() > deadline:
+                break
+        return {"tool": tool, "result": {"data": matches}}
+
+    if tool == "list_messages":
+        cid = _string(args.get("chat_id"), "chat_id")
+        limit = _limit(args.get("limit"))
+        params = [("limit", str(limit))]
+        if args.get("before_cursor") is not None:
+            params.extend([("direction", "before"), ("cursor", _string(args["before_cursor"], "before_cursor"))])
+        elif args.get("after_cursor") is not None:
+            params.extend([("direction", "after"), ("cursor", _string(args["after_cursor"], "after_cursor"))])
+        page = _desktop_http_get(
+            base_url,
+            token,
+            f"/v1/chats/{urllib.parse.quote(cid, safe='')}/messages?" + urllib.parse.urlencode(params),
+            timeout=25.0,
+        )
+        return _message_page_envelope(tool, page if isinstance(page, dict) else {}, limit)
+
+    if tool == "search_messages":
+        limit = _limit(args.get("limit"))
+        params = [("limit", str(limit))]
+        if args.get("query") is not None:
+            params.append(("query", _string(args["query"], "query", maximum=300)))
+        if args.get("chat_id") is not None:
+            params.append(("chatIDs", _string(args["chat_id"], "chat_id", maximum=512)))
+        if args.get("account") is not None:
+            for aid in _resolve_account_ids(base_url, token, _string(args["account"], "account", maximum=256)):
+                params.append(("accountIDs", aid))
+        if args.get("after") is not None:
+            params.append(("dateAfter", _string(args["after"], "after", maximum=40)))
+        if args.get("before") is not None:
+            params.append(("dateBefore", _string(args["before"], "before", maximum=40)))
+        page = _desktop_http_get(base_url, token, "/v1/messages/search?" + urllib.parse.urlencode(params), timeout=25.0)
+        return {"tool": tool, "result": {"data": page.get("items", []) if isinstance(page, dict) else [], **{k: page[k] for k in ("hasMore", "oldestCursor", "newestCursor", "chats") if isinstance(page, dict) and k in page}}}
+
+    if tool in {"get_message", "message_context"}:
+        cid = _string(args.get("chat_id"), "chat_id")
+        mid = _string(args.get("message_id"), "message_id")
+        before_n = _limit(args.get("before"), 10) if tool == "message_context" else 0
+        after_n = _limit(args.get("after"), 10) if tool == "message_context" else 0
+        page = _desktop_http_get(
+            base_url,
+            token,
+            f"/v1/chats/{urllib.parse.quote(cid, safe='')}/messages?limit=100",
+            timeout=25.0,
+        )
+        items = page.get("items", []) if isinstance(page, dict) else []
+        idx = next((i for i, m in enumerate(items) if isinstance(m, dict) and str(m.get("id")) == mid), None)
+        if idx is None:
+            raise RequestError("not_found", "Requested message was not found in recent chat history")
+        if tool == "get_message":
+            return {"tool": tool, "result": items[idx]}
+        lo = max(0, idx - after_n)
+        hi = min(len(items), idx + before_n + 1)
+        return {"tool": tool, "result": {"message": items[idx], "context": items[lo:hi]}}
+
+    raise RequestError("forbidden", "Unsupported Beeper Desktop REST tool")
+
+
 def _run(argv: list[str], timeout: int = 60, *, binary: bool = False) -> bytes:
     try:
         result = subprocess.run([_cli_path(), *argv], stdin=subprocess.DEVNULL,
@@ -360,10 +667,23 @@ def _run(argv: list[str], timeout: int = 60, *, binary: bool = False) -> bytes:
     return json.dumps(_parse_json_result(result.stdout), ensure_ascii=False, separators=(",", ":")).encode()
 
 
+_ORIGINAL_RUN = _run
+
+
 def execute(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(args, dict):
         raise RequestError("invalid_argument", "arguments must be an object")
+    if tool == "health_probe":
+        _only(args, set())
+        target = _desktop_target_config()
+        if target is None:
+            raise RequestError("unavailable", "Beeper target configuration unavailable for health probe")
+        return _desktop_health_probe(*target)
     argv = command(tool, args)
+    if tool in _REST_READ_TOOLS and _run is _ORIGINAL_RUN:
+        target = _desktop_target_config()
+        if target is not None:
+            return _execute_desktop_api(tool, args, *target)
     read_timeout = READ_TIMEOUT_SECONDS + 5 if tool in READ_TOOLS else 60
     if tool == "download_attachment":
         raw = _run(argv, timeout=read_timeout, binary=True)

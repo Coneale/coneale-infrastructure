@@ -101,7 +101,7 @@ def get_cloud_cli_status(
     ]
     worker_clis: dict[str, list[dict[str, Any]]] = {}
     best_by_cli: dict[str, dict[str, Any]] = {entry["cli"]: entry for entry in control_plane_clis}
-    rank = {"operational": 5, "insufficient_permissions": 4, "unauthenticated": 3, "off_path": 2, "unavailable": 1, "missing": 0}
+    rank = {"operational": 6, "insufficient_permissions": 5, "unauthenticated": 4, "off_path": 3, "runtime_incompatible": 2, "unavailable": 1, "missing": 0}
     for node in get_store().list_nodes():
         if node.get("status") != "online":
             continue

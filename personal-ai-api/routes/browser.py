@@ -20,7 +20,7 @@ ALLOWED_BROWSER_PERMISSIONS = frozenset({"page:inspect", "tab:screenshot", "tab:
 
 
 class BrowserSessionCreateBody(BaseModel):
-    node_id: str = Field(default="pi5", min_length=1, max_length=80)
+    node_id: str = Field(default="auto", min_length=1, max_length=80)
     browser: str = Field(default="chrome", pattern=r"^(chrome|edge|chromium)$")
     profile_label: str = Field(default="owner", min_length=1, max_length=80)
     permissions: list[str] = Field(default_factory=lambda: ["page:inspect", "tab:screenshot"], max_length=8)
@@ -69,10 +69,22 @@ def register_browser_session(
     invalid = set(body.permissions) - ALLOWED_BROWSER_PERMISSIONS
     if invalid:
         raise HTTPException(400, f"Unsupported browser permissions: {sorted(invalid)}")
+    target_node = body.node_id
+    if target_node == "auto":
+        from control_plane.execution_placement import explain_worker_placement
+        decision = explain_worker_placement(
+            get_store().list_nodes(),
+            target_node="auto",
+            require_browser=True,
+            preferred_node="pi5",
+        )
+        if not decision["selected_node"]:
+            raise HTTPException(409, decision["explanation"])
+        target_node = decision["selected_node"]
     session_id = "bsess_" + secrets.token_hex(12)
     session = get_store().register_browser_session(
         session_id=session_id,
-        node_id=body.node_id,
+        node_id=target_node,
         browser=body.browser,
         profile_label=body.profile_label,
         permissions=sorted(set(body.permissions)),
@@ -82,7 +94,7 @@ def register_browser_session(
     AuditLogger().log(
         client["client_id"],
         client["user"],
-        body.node_id,
+        target_node,
         "browser:session_connect",
         session_id,
         "approved",

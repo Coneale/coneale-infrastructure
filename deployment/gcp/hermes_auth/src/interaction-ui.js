@@ -41,6 +41,7 @@ main:has(nav[aria-label="Administration"]){max-width:1280px}
 .console-table th{font-weight:600;color:var(--white);background:var(--raised);white-space:nowrap}
 .console-table tr:last-child td{border-bottom:0}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px}
+.inline-grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));align-items:end}
 .empty-state{padding:24px;border:1px dashed var(--border);border-radius:12px;color:var(--muted);text-align:center}
 #native-connectors{max-width:820px;margin:24px 0 32px;min-width:0}
 .native-add{padding:24px 0;border-top:1px solid var(--border);margin-top:24px}

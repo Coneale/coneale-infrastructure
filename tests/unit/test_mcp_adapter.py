@@ -54,6 +54,7 @@ def test_official_mcp_server_registers_expected_tools():
     assert names == {
         "list_nodes",
         "get_node_status",
+        "preview_worker_placement",
         "submit_task",
         "browser_start",
         "browser_fetch",

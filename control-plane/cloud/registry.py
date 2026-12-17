@@ -28,6 +28,7 @@ AUTH_STATES = (
 CLI_STATES = (
     "missing",
     "off_path",
+    "runtime_incompatible",
     "unauthenticated",
     "insufficient_permissions",
     "operational",
@@ -157,6 +158,44 @@ CLI_SPECS: dict[str, CLISpec] = {
 }
 
 
+def _discover_extra_bin_dirs() -> list[str]:
+    """Return user-local tool & modern Node.js runtime directories in precedence order."""
+    home = Path.home()
+    dirs: list[str] = []
+    node_opt: list[tuple[tuple[int, ...], str]] = []
+    opt_root = home / ".local" / "opt"
+    if opt_root.is_dir():
+        for entry in opt_root.glob("node-v*/bin"):
+            if entry.is_dir():
+                ver_raw = entry.parent.name.removeprefix("node-v").split("-", 1)[0]
+                parts = tuple(int(p) for p in ver_raw.split(".") if p.isdigit())
+                node_opt.append((parts, str(entry)))
+        for entry in sorted(opt_root.glob("turso-*"), reverse=True):
+            if entry.is_dir():
+                dirs.append(str(entry))
+    node_opt.sort(reverse=True)
+    result = [d for _, d in node_opt]
+    for base in (home / ".local" / "bin", home / ".npm-global" / "bin", home / ".turso" / "bin"):
+        if base.is_dir():
+            result.append(str(base))
+    result.extend(dirs)
+    return result
+
+
+def _is_runtime_incompatible(output: str) -> bool:
+    low = (output or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "requires at least node",
+            "requires node.js",
+            "requires node ",
+            "unsupported node",
+            "incompatible node",
+        )
+    )
+
+
 def _find_cli_binary(spec: CLISpec) -> tuple[str | None, bool]:
     """Return (executable_path, on_path)."""
     on_path = shutil.which(spec.name)
@@ -166,6 +205,12 @@ def _find_cli_binary(spec: CLISpec) -> tuple[str | None, bool]:
         candidate = Path(raw_dir).expanduser() / spec.name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate), False
+    if spec.name == "turso":
+        opt_root = Path("~/.local/opt").expanduser()
+        if opt_root.is_dir():
+            for match in sorted(opt_root.glob("turso-*/turso"), reverse=True):
+                if match.is_file() and os.access(match, os.X_OK):
+                    return str(match), False
     if spec.npx_cache_match:
         npx_root = Path("~/.npm/_npx").expanduser()
         if npx_root.is_dir():
@@ -177,6 +222,10 @@ def _find_cli_binary(spec: CLISpec) -> tuple[str | None, bool]:
 
 def _run_cli_probe(argv: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
     merged_env = dict(os.environ)
+    extra_bins = _discover_extra_bin_dirs()
+    if extra_bins:
+        existing_path = merged_env.get("PATH", "")
+        merged_env["PATH"] = ":".join([*extra_bins, existing_path]) if existing_path else ":".join(extra_bins)
     if env:
         merged_env.update(env)
     merged_env.setdefault("DO_NOT_TRACK", "1")
@@ -240,6 +289,18 @@ def check_cli_capability(name: str, *, run_auth_check: bool = True, scope_overri
     install_scope = scope_override or _installation_scope(binary)
     rc, ver_out = _run_cli_probe([binary, *spec.version_args])
     version_line = ver_out.splitlines()[0][:120] if ver_out else None
+    if rc != 0 and _is_runtime_incompatible(ver_out):
+        return {
+            "cli": name,
+            "provider": spec.provider,
+            "status": "runtime_incompatible",
+            "installation_scope": install_scope,
+            "on_path": on_path,
+            "path": binary,
+            "version": None,
+            "architecture": arch,
+            "detail": ver_out.splitlines()[0][:160] if ver_out else f"{name} runtime is incompatible",
+        }
     if not on_path:
         return {
             "cli": name,
@@ -293,6 +354,8 @@ def _probe_cli_auth(spec: CLISpec, binary: str) -> tuple[str, str]:
             extra_env["XDG_CONFIG_HOME"] = str(Path("~/.config").expanduser())
     rc, out = _run_cli_probe([binary, *spec.auth_args], env=extra_env)
     lower = out.lower()
+    if rc != 0 and _is_runtime_incompatible(out):
+        return "runtime_incompatible", out.splitlines()[0][:160]
     if rc == 0:
         if spec.name == "gcloud":
             try:

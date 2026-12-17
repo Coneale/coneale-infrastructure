@@ -1,6 +1,6 @@
 {
-  "as_of": "2026-12-09",
-  "description": "Reviewed inventory, not a live health report. Availability depends on the deployed version, node and caller scopes. Oracle is control-plane-only; all development and execution use eligible workers.",
+  "as_of": "2026-12-17",
+  "description": "Central Coneale skill and capability catalogue maintained on Oracle. Discovery works centrally regardless of which workers are online; execution uses eligible enrolled workers matched to declared capabilities.",
   "capabilities": [
     {
       "id": "personal_ai",
@@ -14,7 +14,21 @@
         "OAuth",
         "Tailscale relay"
       ],
-      "doc": "docs/deployment/external-brain-mcp.md"
+      "doc": "docs/deployment/external-brain-mcp.md",
+      "version": "0.2.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "Personal AI API",
+        "SQLite",
+        "OAuth",
+        "Tailscale relay"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "oracle",
+      "alternative_workers": [],
+      "source_reference": "docs/deployment/external-brain-mcp.md"
     },
     {
       "id": "shared_memory",
@@ -25,7 +39,18 @@
       "dependencies": [
         "SQLite FTS index"
       ],
-      "doc": "docs/deployment/external-brain-mcp.md"
+      "doc": "docs/deployment/external-brain-mcp.md",
+      "version": "0.2.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "SQLite FTS index"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "oracle",
+      "alternative_workers": [],
+      "source_reference": "docs/deployment/external-brain-mcp.md"
     },
     {
       "id": "simular_box",
@@ -37,20 +62,47 @@
       "dependencies": [
         "Optional external Box MCP (not required for Coneale)"
       ],
-      "doc": "docs/deployment/external-brain-mcp.md"
+      "doc": "docs/deployment/external-brain-mcp.md",
+      "version": "0.2.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "Optional external Box MCP (not required for Coneale)"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "docs/deployment/external-brain-mcp.md"
     },
     {
       "id": "beeper",
       "kind": "native-mcp",
-      "access": "Existing authenticated Oracle CLI verified directly; scoped CLI executor source staged, production MCP deployment pending",
+      "access": "Oracle-to-Beeper REST/CLI adapter with concurrency guard, bounded retries, and functional health telemetry.",
       "scope": "beeper:read",
-      "state": "oracle-cli-authenticated-adapter-staged",
+      "state": "live-oracle-rest-and-cli",
       "dependencies": [
         "Beeper CLI 0.6.4",
         "Beeper Server 4.3.386",
         "restricted controller-to-Beeper SSH executor"
       ],
-      "doc": "integrations/beeper/README.md"
+      "doc": "integrations/beeper/README.md",
+      "version": "1.1.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "Beeper Server 4.3.386",
+        "Beeper CLI 0.6.4",
+        "Oracle SSH adapter"
+      ],
+      "supported_platforms": [
+        "control-plane"
+      ],
+      "preferred_worker": "oracle",
+      "alternative_workers": [],
+      "source_reference": "integrations/beeper/README.md"
     },
     {
       "id": "computer-use-linux",
@@ -66,7 +118,27 @@
         "AT-SPI",
         "Labwc shared seat"
       ],
-      "doc": "docs/deployment/desktop-control.md"
+      "doc": "docs/deployment/desktop-control.md",
+      "version": "0.5.2",
+      "required_capabilities": [
+        "graphical",
+        "wayland"
+      ],
+      "runtime_dependencies": [
+        "wayland-mcp",
+        "grim",
+        "wtype",
+        "AT-SPI"
+      ],
+      "supported_platforms": [
+        "linux/arm64",
+        "linux/x86_64"
+      ],
+      "preferred_worker": "pi5",
+      "alternative_workers": [
+        "instabox"
+      ],
+      "source_reference": "docs/deployment/desktop-control.md"
     },
     {
       "id": "browser",
@@ -79,7 +151,26 @@
         "Python",
         "user systemd"
       ],
-      "doc": "docs/deployment/browser-control.md"
+      "doc": "docs/deployment/browser-control.md",
+      "version": "0.2.0",
+      "required_capabilities": [
+        "browser"
+      ],
+      "runtime_dependencies": [
+        "Chrome/Chromium",
+        "Python"
+      ],
+      "supported_platforms": [
+        "linux/arm64",
+        "linux/x86_64",
+        "windows"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "docs/deployment/browser-control.md"
     },
     {
       "id": "knowledge",
@@ -92,19 +183,51 @@
         "SQLite",
         "user systemd"
       ],
-      "doc": "integrations/knowledge/README.md"
+      "doc": "integrations/knowledge/README.md",
+      "version": "0.2.0",
+      "required_capabilities": [
+        "terminal"
+      ],
+      "runtime_dependencies": [
+        "Nogon 0.22.0",
+        "SQLite",
+        "user systemd"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "integrations/knowledge/README.md"
     },
     {
       "id": "unslop-anything",
       "kind": "skill",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
+      "access": "read_shared_skill; central Oracle skill catalog",
       "scope": "context:read",
-      "state": "native-enabled-external-reader-installed",
+      "state": "central-portable",
       "dependencies": [
         "Unslop 3.3.1",
         "Node >=18 for optional detector"
       ],
-      "doc": "docs/deployment/shared-capabilities.md"
+      "doc": "docs/deployment/shared-capabilities.md",
+      "version": "3.3.1",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "Node >=18 (optional detector)"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/unslop-anything/SKILL.md"
     },
     {
       "id": "ai-gateway",
@@ -117,175 +240,398 @@
         "Turso",
         "inference providers"
       ],
-      "doc": "docs/deployment/current-state.md"
+      "doc": "docs/deployment/current-state.md",
+      "version": "0.2.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "LiteLLM",
+        "Turso",
+        "inference providers"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "oracle",
+      "alternative_workers": [],
+      "source_reference": "docs/deployment/current-state.md"
     },
     {
       "id": "addy-ci-cd",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/addyosmani/agent-skills@e997ac5b9a74",
         "guidance-only"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/addyosmani/agent-skills@e997ac5b9a74",
+        "guidance-only"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/addy-ci-cd/SKILL.md"
     },
     {
       "id": "addy-documentation",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/addyosmani/agent-skills@e997ac5b9a74",
         "guidance-only"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/addyosmani/agent-skills@e997ac5b9a74",
+        "guidance-only"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/addy-documentation/SKILL.md"
     },
     {
       "id": "addy-security",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/addyosmani/agent-skills@e997ac5b9a74",
         "guidance-only"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/addyosmani/agent-skills@e997ac5b9a74",
+        "guidance-only"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/addy-security/SKILL.md"
     },
     {
       "id": "anthropic-webapp-testing",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/anthropics/skills@e4bb5d960d87",
         "not-installed"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/anthropics/skills@e4bb5d960d87",
+        "not-installed"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/anthropic-webapp-testing/SKILL.md"
     },
     {
       "id": "archify",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/tt-a1i/archify@f52dc31789b8",
         "not-installed"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/tt-a1i/archify@f52dc31789b8",
+        "not-installed"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/archify/SKILL.md"
     },
     {
       "id": "graphify",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/Graphify-Labs/graphify@5d962d2da8a9",
         "not-installed"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/Graphify-Labs/graphify@5d962d2da8a9",
+        "not-installed"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/graphify/SKILL.md"
     },
     {
       "id": "matt-architecture",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/mattpocock/skills@adadb05629fd",
         "guidance-only"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/mattpocock/skills@adadb05629fd",
+        "guidance-only"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/matt-architecture/SKILL.md"
     },
     {
       "id": "matt-debug",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/mattpocock/skills@adadb05629fd",
         "guidance-only"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/mattpocock/skills@adadb05629fd",
+        "guidance-only"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/matt-debug/SKILL.md"
     },
     {
       "id": "ponytail",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/DietrichGebert/ponytail@ebd8654c2c62",
         "guidance-only"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/DietrichGebert/ponytail@ebd8654c2c62",
+        "guidance-only"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/ponytail/SKILL.md"
     },
     {
       "id": "superpowers-planning",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/obra/superpowers@22f0b463e7a5",
         "guidance-only"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/obra/superpowers@22f0b463e7a5",
+        "guidance-only"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/superpowers-planning/SKILL.md"
     },
     {
       "id": "superpowers-tdd",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/obra/superpowers@22f0b463e7a5",
         "guidance-only"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/obra/superpowers@22f0b463e7a5",
+        "guidance-only"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/superpowers-tdd/SKILL.md"
     },
     {
       "id": "superpowers-verification",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/obra/superpowers@22f0b463e7a5",
         "guidance-only"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/obra/superpowers@22f0b463e7a5",
+        "guidance-only"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/superpowers-verification/SKILL.md"
     },
     {
       "id": "taste-skill",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/Leonxlnx/taste-skill@952435f63ace",
         "not-installed"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/Leonxlnx/taste-skill@952435f63ace",
+        "not-installed"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/taste-skill/SKILL.md"
     },
     {
       "id": "ui-ux-pro-max",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native skill enabled; external shared skill reader registered on server; client schema refresh pending",
-      "state": "native-enabled-external-reader-installed",
+      "access": "read_shared_skill; central Oracle skill catalog",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill@8dcc92c1970f",
         "not-installed"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill@8dcc92c1970f",
+        "not-installed"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/ui-ux-pro-max/SKILL.md"
     },
     {
       "id": "awesome-claude-skills",
@@ -296,7 +642,21 @@
       "dependencies": [
         "https://github.com/ComposioHQ/awesome-claude-skills@be2a406907dbc61b73e6827ded415c96139d13a2"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "0.2.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/ComposioHQ/awesome-claude-skills@be2a406907dbc61b73e6827ded415c96139d13a2"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "docs/deployment/skill-stack.md"
     },
     {
       "id": "oauth-session-controls",
@@ -310,7 +670,21 @@
         "Neon PostgreSQL",
         "existing Telegram gateway"
       ],
-      "doc": "docs/deployment/centralized-oauth.md"
+      "doc": "docs/deployment/centralized-oauth.md",
+      "version": "0.2.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "Hermes OAuth",
+        "oidc-provider 9.15.1",
+        "Neon PostgreSQL",
+        "existing Telegram gateway"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "oracle",
+      "alternative_workers": [],
+      "source_reference": "docs/deployment/centralized-oauth.md"
     },
     {
       "id": "filesystem",
@@ -322,7 +696,24 @@
         "Python stdlib",
         "existing terminal and files scopes"
       ],
-      "doc": "docs/deployment/box-parity.md"
+      "doc": "docs/deployment/box-parity.md",
+      "version": "0.2.0",
+      "required_capabilities": [
+        "terminal"
+      ],
+      "runtime_dependencies": [
+        "Python stdlib",
+        "existing terminal and files scopes"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "docs/deployment/box-parity.md"
     },
     {
       "id": "playwright",
@@ -336,7 +727,24 @@
         "existing Chrome",
         "official Playwright extension"
       ],
-      "doc": "docs/deployment/box-parity.md"
+      "doc": "docs/deployment/box-parity.md",
+      "version": "0.2.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "@playwright/mcp 0.0.86",
+        "Hermes Node 26.12.1",
+        "existing Chrome",
+        "official Playwright extension"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "docs/deployment/box-parity.md"
     },
     {
       "id": "desktop-viewer",
@@ -350,43 +758,102 @@
         "existing WayVNC",
         "SSH"
       ],
-      "doc": "docs/deployment/box-parity.md"
+      "doc": "docs/deployment/box-parity.md",
+      "version": "0.2.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "noVNC 1.7.0",
+        "websockify 0.13.0",
+        "existing WayVNC",
+        "SSH"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "oracle",
+      "alternative_workers": [],
+      "source_reference": "docs/deployment/box-parity.md"
     },
     {
       "id": "impeccable",
       "kind": "skill",
       "scope": "context:read",
-      "access": "Native skill discovery verified on pi5; external shared-skill update staged",
-      "state": "native-enabled-external-staged",
+      "access": "read_shared_skill; central Oracle skill catalog (worker-independent discovery)",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/pbakaus/impeccable@d0a9235405a0",
         "not-installed"
       ],
-      "doc": "docs/deployment/design-stack.md"
+      "doc": "docs/deployment/design-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/pbakaus/impeccable@d0a9235405a0",
+        "not-installed"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/impeccable/SKILL.md"
     },
     {
       "id": "emil-design-eng",
       "kind": "skill",
       "scope": "context:read",
-      "access": "Native skill discovery verified on pi5; external shared-skill update staged",
-      "state": "native-enabled-external-staged",
+      "access": "read_shared_skill; central Oracle skill catalog (worker-independent discovery)",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/emilkowalski/skills@cdc447ac47ad",
         "not-installed"
       ],
-      "doc": "docs/deployment/design-stack.md"
+      "doc": "docs/deployment/design-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/emilkowalski/skills@cdc447ac47ad",
+        "not-installed"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/emil-design-eng/SKILL.md"
     },
     {
       "id": "ui-design-catalog",
       "kind": "skill",
       "scope": "context:read",
-      "access": "Native skill discovery verified on pi5; external shared-skill update staged; hermes-design-search live, colors/dashboard returned 3 matches; additional local eight-library component reference index",
-      "state": "native-enabled-external-staged",
+      "access": "read_shared_skill; central Oracle skill catalog (worker-independent discovery)",
+      "state": "central-portable",
       "dependencies": [
         "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill@a45cc5703bdf",
         "local stdlib search; upstream generator not installed"
       ],
-      "doc": "docs/deployment/design-stack.md"
+      "doc": "docs/deployment/design-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill@a45cc5703bdf",
+        "local stdlib search; upstream generator not installed"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/ui-design-catalog/SKILL.md"
     },
     {
       "id": "owner-soul",
@@ -398,32 +865,83 @@
         "Oracle /home/opc/.hermes-pi/SOUL.md",
         "root-owned bounded-file synchronizer and systemd path unit"
       ],
-      "doc": "docs/deployment/owner-soul.md"
+      "doc": "docs/deployment/owner-soul.md",
+      "version": "0.2.0",
+      "required_capabilities": [
+        "terminal"
+      ],
+      "runtime_dependencies": [
+        "Oracle /home/opc/.hermes-pi/SOUL.md",
+        "root-owned bounded-file synchronizer and systemd path unit"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "oracle",
+      "alternative_workers": [],
+      "source_reference": "docs/deployment/owner-soul.md"
     },
     {
       "id": "video-production",
       "kind": "skill",
       "scope": "context:read",
-      "access": "read_shared_skill; approved worker submit_task/get_task",
-      "state": "staged-reference-skill",
+      "access": "Central skill discovery; portable execution via eligible worker submit_task.",
+      "state": "central-portable",
       "dependencies": [
         "13 pinned repositories",
         "ffmpeg/ffprobe (worker probe required)"
       ],
-      "doc": "docs/deployment/video-production.md"
+      "doc": "docs/deployment/video-production.md",
+      "version": "1.0.0",
+      "required_capabilities": [
+        "terminal"
+      ],
+      "runtime_dependencies": [
+        "ffmpeg",
+        "ffprobe"
+      ],
+      "supported_platforms": [
+        "linux/arm64",
+        "linux/x86_64"
+      ],
+      "preferred_worker": "pi5",
+      "alternative_workers": [
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/video-production/SKILL.md"
     },
     {
       "id": "study-notes",
       "kind": "skill",
       "scope": "context:read",
-      "access": "native portable study skill; dedicated study_* MCP tools; Pi5 worker",
-      "state": "worker-implementation",
+      "access": "Central skill discovery; dedicated study_* MCP tools automatically place on an eligible study worker (prefers pi5, falls back to other study-capable workers).",
+      "state": "central-portable",
       "dependencies": [
         "PyMuPDF 1.26.7 on Pi5",
         "optional Tesseract",
         "active configured reasoning model"
       ],
-      "doc": "docs/deployment/study-notes.md"
+      "doc": "docs/deployment/study-notes.md",
+      "version": "1.1.0",
+      "required_capabilities": [
+        "study",
+        "terminal"
+      ],
+      "runtime_dependencies": [
+        "PyMuPDF 1.26.7",
+        "optional Tesseract",
+        "coneale-study venv"
+      ],
+      "supported_platforms": [
+        "linux/arm64",
+        "linux/x86_64"
+      ],
+      "preferred_worker": "pi5",
+      "alternative_workers": [
+        "instabox",
+        "gcp-worker"
+      ],
+      "source_reference": "pai_mcp/shared_skills/study-notes/SKILL.md"
     },
     {
       "id": "claude-design",
@@ -434,7 +952,21 @@
       "dependencies": [
         "NousResearch/hermes-agent@caafe5389ae5"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "NousResearch/hermes-agent@caafe5389ae5"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/claude-design/SKILL.md"
     },
     {
       "id": "popular-web-designs",
@@ -445,7 +977,21 @@
       "dependencies": [
         "NousResearch/hermes-agent@caafe5389ae5"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "NousResearch/hermes-agent@caafe5389ae5"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/popular-web-designs/SKILL.md"
     },
     {
       "id": "systematic-debugging",
@@ -456,7 +1002,21 @@
       "dependencies": [
         "NousResearch/hermes-agent@caafe5389ae5"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "NousResearch/hermes-agent@caafe5389ae5"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/systematic-debugging/SKILL.md"
     },
     {
       "id": "dogfood",
@@ -467,7 +1027,21 @@
       "dependencies": [
         "NousResearch/hermes-agent@caafe5389ae5"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "NousResearch/hermes-agent@caafe5389ae5"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/dogfood/SKILL.md"
     },
     {
       "id": "humanizer",
@@ -478,7 +1052,21 @@
       "dependencies": [
         "NousResearch/hermes-agent@caafe5389ae5"
       ],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "NousResearch/hermes-agent@caafe5389ae5"
+      ],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/humanizer/SKILL.md"
     },
     {
       "id": "coneale-project-audit",
@@ -487,19 +1075,42 @@
       "access": "read_shared_skill; matching owner-approved native adapter",
       "state": "reviewed-shared-reference",
       "dependencies": [],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/coneale-project-audit/SKILL.md"
     },
     {
       "id": "beeper-cli",
       "kind": "skill",
       "scope": "context:read",
-      "access": "read_shared_skill; exact owner-authorized Beeper CLI tool routes",
-      "state": "reviewed-cli-adapter-guidance-staged",
+      "access": "Central Oracle Beeper integration via read_integration/write_integration; no worker dependency.",
+      "state": "oracle-central",
       "dependencies": [
         "Official Beeper CLI v0.6.4",
         "Oracle scoped CLI adapter"
       ],
-      "doc": "integrations/beeper/README.md"
+      "doc": "integrations/beeper/README.md",
+      "version": "1.1.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [
+        "Oracle-to-Beeper forced SSH + Desktop API"
+      ],
+      "supported_platforms": [
+        "control-plane"
+      ],
+      "preferred_worker": "oracle",
+      "alternative_workers": [],
+      "source_reference": "pai_mcp/shared_skills/beeper-cli/SKILL.md"
     },
     {
       "id": "coneale-branch-finish",
@@ -508,7 +1119,19 @@
       "access": "read_shared_skill; matching owner-approved native adapter",
       "state": "reviewed-shared-reference",
       "dependencies": [],
-      "doc": "docs/deployment/skill-stack.md"
+      "doc": "docs/deployment/skill-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/coneale-branch-finish/SKILL.md"
     },
     {
       "id": "coneale-motion-design",
@@ -517,7 +1140,19 @@
       "access": "Reviewed local motion guidance and 14 upstream references",
       "state": "staged",
       "dependencies": [],
-      "doc": "pai_mcp/shared_skills/coneale-motion-design/reference/repositories.md"
+      "doc": "pai_mcp/shared_skills/coneale-motion-design/reference/repositories.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/coneale-motion-design/SKILL.md"
     }
   ]
 }

@@ -19,10 +19,11 @@ from fastapi.responses import JSONResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.routing import Route
 from pai_mcp.instructions import BRAIN_INSTRUCTIONS
 from control_plane.execution_placement import is_control_plane_node_id, PLACEMENT_ERROR, PLACEMENT_POLICY, NO_WORKERS, select_worker
 from control_plane.config import api_base_url, max_task_timeout_seconds
-from pai_mcp.integrations import available_integrations, call_readonly, call_beeper_write
+from pai_mcp.integrations import available_integrations, call_readonly, call_beeper_write, beeper_health_status
 from pai_mcp.integrations import call_box_probe, list_custom_integrations, call_custom_integration
 from pai_mcp.hermes_sessions import list_native_conversations as _list_native_conversations
 from pai_mcp.hermes_sessions import read_native_conversation as _read_native_conversation
@@ -195,9 +196,9 @@ def _validate_task_payload(operation: str, payload: dict[str, Any]) -> None:
 
 @server.tool()
 def submit_task(
-    node_id: str,
-    operation: Literal["exec", "shell", "service_status", "service_restart", "admin_exec", "package_manage", "owner_maintenance"],
-    payload: dict[str, Any],
+    node_id: str = "auto",
+    operation: Literal["exec", "shell", "service_status", "service_restart", "admin_exec", "package_manage", "owner_maintenance"] = "exec",
+    payload: dict[str, Any] = ...,
     reason: str | None = None,
     expected_consequences: str | None = None,
     timeout_seconds: int | None = None,
@@ -205,8 +206,11 @@ def submit_task(
     idempotent: bool = False,
     max_attempts: int = 1,
     allow_offline_queue: bool = False,
+    required_capabilities: list[str] | None = None,
+    required_tools: list[str] | None = None,
+    preferred_node: str | None = None,
 ) -> dict[str, Any]:
-    """Submit an authenticated task to a registered node (for example pi5).
+    """Submit an authenticated task to an enrolled worker ('auto' selects an eligible online worker; explicit IDs stay pinned).
 
     exec: {"argv": ["hostname"], "timeout": 10}; no shell parsing of arrays.
     shell: {"command": "pwd; ls", "timeout": 30}; for pipelines and shell syntax.
@@ -230,7 +234,7 @@ def submit_task(
     if operation == "owner_maintenance":
         from control_plane.owner_maintenance import validate_request
         validate_request(node_id, payload)
-    elif is_control_plane_node_id(node_id):
+    elif node_id != "auto" and is_control_plane_node_id(node_id):
         raise PermissionError(PLACEMENT_ERROR)
     body: dict[str, Any] = {
         "target_node": node_id,
@@ -249,7 +253,37 @@ def submit_task(
         body["max_attempts"] = max_attempts
     if allow_offline_queue:
         body["allow_offline_queue"] = True
+    if required_capabilities:
+        body["required_capabilities"] = list(required_capabilities)
+    if required_tools:
+        body["required_tools"] = list(required_tools)
+    if preferred_node:
+        body["preferred_node"] = preferred_node
     return _api("POST", "/v1/tasks", body)
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def preview_worker_placement(
+    target_node: str = "auto",
+    required_capabilities: list[str] | None = None,
+    required_tools: list[str] | None = None,
+    preferred_node: str | None = None,
+    require_browser: bool = False,
+    require_desktop: bool = False,
+) -> dict[str, Any]:
+    """Preview worker placement eligibility and missing requirements without running a task."""
+    params: list[str] = [f"target_node={quote(target_node, safe='')}"]
+    if required_capabilities:
+        params.append("required_capabilities=" + quote(",".join(required_capabilities), safe=""))
+    if required_tools:
+        params.append("required_tools=" + quote(",".join(required_tools), safe=""))
+    if preferred_node:
+        params.append("preferred_node=" + quote(preferred_node, safe=""))
+    if require_browser:
+        params.append("require_browser=true")
+    if require_desktop:
+        params.append("require_desktop=true")
+    return _api("GET", "/v1/nodes/placement-preview?" + "&".join(params))
 
 
 def _browser_task(node_id: str, argv: list[str]) -> dict[str, Any]:
@@ -425,13 +459,40 @@ def desktop_result(task_id: str) -> list[TextContent | ImageContent]:
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def list_shared_capabilities() -> dict[str, Any]:
     """Discover reviewed native integrations, shared skills and deployment limits.
-    This inventory is not a live health check. All existing scopes still apply.
+    This inventory is centrally authoritative and remains discoverable even when execution workers are offline.
     """
     identity = client_capabilities()
     scopes = set(identity["scopes"])
     catalog = json.loads(Path(__file__).with_name("capability_catalog.json").read_text())
-    catalog["capabilities"] = [row for row in catalog["capabilities"]
-        if row["scope"] is None or row["scope"] in scopes or "nodes:admin" in scopes]
+    filtered = [
+        row for row in catalog["capabilities"]
+        if row["scope"] is None or row["scope"] in scopes or "nodes:admin" in scopes
+    ]
+    online_workers: list[dict[str, Any]] = []
+    if "nodes:read" in scopes:
+        try:
+            online_workers = [
+                n for n in (_api("GET", "/v1/nodes").get("nodes") or [])
+                if n.get("status") == "online" and not is_control_plane_node_id(n.get("node_id", ""))
+            ]
+        except Exception:
+            online_workers = []
+    if online_workers:
+        enriched = []
+        for row in filtered:
+            req_caps = {str(c).lower() for c in (row.get("required_capabilities") or [])}
+            eligible = [
+                n["node_id"]
+                for n in online_workers
+                if not req_caps or req_caps <= {str(c).lower() for c in (n.get("capabilities") or [])}
+            ]
+            enriched.append({
+                **row,
+                "eligible_online_workers": eligible,
+                "worker_available": bool(eligible) if req_caps else True,
+            })
+        filtered = enriched
+    catalog["capabilities"] = filtered
     return catalog
 
 
@@ -749,6 +810,7 @@ def query_context(query: str, limit: int = 10) -> dict[str, Any]:
 _TOOL_SCOPE_REQUIREMENTS: dict[str, tuple[str, ...]] = {
     "list_nodes": ("nodes:read",),
     "get_node_status": ("nodes:read",),
+    "preview_worker_placement": ("nodes:read",),
     "submit_task": ("terminal:execute",),
     "browser_start": ("terminal:execute",),
     "browser_fetch": ("terminal:execute",),
@@ -932,9 +994,9 @@ def read_workflow_checkpoint(workflow_id: str) -> dict[str, Any]:
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def list_integrations() -> dict[str, Any]:
-    """Discover explicitly owner-enabled, scoped upstream MCP integrations and approved tool schemas."""
+    """Discover explicitly owner-enabled, scoped upstream MCP integrations, functional health, and approved tool schemas."""
     identity = client_capabilities()
-    result=available_integrations(set(identity["scopes"]))
+    result = available_integrations(set(identity["scopes"]), include_live_health=True)
     result["integrations"].extend(list_custom_integrations(identity))
     return result
 
@@ -1056,7 +1118,20 @@ def main() -> None:
         finally:
             api_token_var.reset(reset)
     elif transport == "streamable-http":
+        async def _beeper_health_route(request):
+            try:
+                identity = await asyncio.to_thread(client_capabilities)
+            except Exception:
+                return JSONResponse({"error": "Authentication required"}, status_code=401)
+            scopes = set(identity.get("scopes") or [])
+            if not scopes.intersection({"nodes:read", "beeper:read", "beeper:write"}):
+                return JSONResponse({"error": "Insufficient scope for integration health"}, status_code=403)
+            run_probe = request.query_params.get("probe") in {"1", "true", "yes"}
+            status = await asyncio.to_thread(beeper_health_status, run_probe=run_probe)
+            return JSONResponse(status)
+
         app = server.streamable_http_app()
+        app.router.routes.insert(0, Route("/beeper/health", _beeper_health_route, methods=["GET"]))
         app.add_middleware(PersonalAIBearerMiddleware)
         uvicorn.run(
             app,

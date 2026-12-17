@@ -256,14 +256,28 @@ def test_central_cloud_credentials_and_github_rest_sync_when_pi_is_offline(tmp_p
             assert providers["cloudflare"]["auth_state"] == "connected"
             assert providers["github"]["auth_state"] == "connected"
             assert providers["neon"]["auth_state"] == "connected"
-            assert (
-                client.post(
-                    "/v1/context/workflows/wf-oracle-only",
-                    headers=h,
-                    json={"revision": 0, "objective": "Central Oracle step", "status": "running"},
-                ).status_code
-                == 200
-            )
+            assert client.post("/v1/context/workflows/wf-oracle-only", headers=h, json={"revision": 0, "objective": "Central Oracle step", "status": "running"}).status_code == 200
             assert client.get("/v1/context/workflows/wf-oracle-only", headers=h).status_code == 200
     finally:
         middleware.token_manager.store = prev
+
+
+def test_runtime_incompatible_node_classification_and_extra_bin_discovery(monkeypatch, tmp_path):
+    import control_plane.cloud.registry as reg
+
+    fake_home = tmp_path / "home"
+    node_bin = fake_home / ".local" / "opt" / "node-v22.16.0-linux-arm64" / "bin"
+    node_bin.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    discovered = reg._discover_extra_bin_dirs()
+    assert str(node_bin) in discovered and discovered[0] == str(node_bin)
+
+    monkeypatch.setattr(reg, "_find_cli_binary", lambda spec: ("/usr/local/bin/wrangler", True))
+    monkeypatch.setattr(
+        reg,
+        "_run_cli_probe",
+        lambda argv, env=None: (1, "Wrangler requires at least Node.js v22.12.0. You are using v20.19.2."),
+    )
+    res = reg.check_cli_capability("wrangler")
+    assert res["status"] == "runtime_incompatible"
+    assert "v22.12.0" in res["detail"]

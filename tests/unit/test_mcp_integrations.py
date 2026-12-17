@@ -83,3 +83,46 @@ def test_cli_read_rejects_shell_or_unknown_tool_before_ssh(monkeypatch):
         integrations._call_beeper_cli("shell", {"command": "id"})
     with pytest.raises(ValueError):
         integrations._call_beeper_cli("search_chats", {"query": "x", "command": "id"})
+
+
+def test_beeper_read_retries_transient_timeout_while_write_never_retries(monkeypatch, tmp_path):
+    monkeypatch.setattr(integrations, "_BEEPER_KEY", tmp_path / "key")
+    monkeypatch.setattr(integrations, "_BEEPER_KNOWN_HOSTS", tmp_path / "known_hosts")
+    integrations._BEEPER_KEY.write_text("fixture")
+    integrations._BEEPER_KNOWN_HOSTS.write_text("fixture")
+    monkeypatch.setattr(integrations.time, "sleep", lambda *_: None)
+
+    read_calls = 0
+
+    def fake_read_ssh(argv, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls == 1:
+            raise integrations.subprocess.TimeoutExpired(argv, 90)
+        return SimpleNamespace(returncode=0, stdout=b'{"ok":true,"result":{"data":[]}}')
+
+    monkeypatch.setattr(integrations.subprocess, "run", fake_read_ssh)
+    res = asyncio.run(call_readonly("beeper", "list_chats", {"limit": 5}, {"beeper:read"}))
+    assert res["result"] == {"data": []}
+    assert read_calls == 2
+
+    write_calls = 0
+
+    def fake_write_ssh(argv, **kwargs):
+        nonlocal write_calls
+        write_calls += 1
+        raise integrations.subprocess.TimeoutExpired(argv, 70)
+
+    monkeypatch.setattr(integrations.subprocess, "run", fake_write_ssh)
+    with pytest.raises(RuntimeError, match="timed out"):
+        asyncio.run(
+            call_beeper_write(
+                "send_message",
+                {"chat_id": "c1", "text": "hello", "request_id": str(uuid.uuid4())},
+                {"beeper:write"},
+            )
+        )
+    assert write_calls == 1
+    health = integrations.beeper_health_status(run_probe=False)
+    assert health["state"] == "timed_out"
+    assert health["recent_error_rate"] is not None

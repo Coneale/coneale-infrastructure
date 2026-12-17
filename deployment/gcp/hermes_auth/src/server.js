@@ -330,14 +330,16 @@ function durationOptions() {
 }
 router.get('/auth/sessions', async ctx => {
   if (!adminActive(ctx)) return adminPage(ctx);
-  const rows=await listGrants(db,process.env.HERMES_OWNER_USER_ID);
+  const [rows,auditData]=await Promise.all([listGrants(db,process.env.HERMES_OWNER_USER_ID),paiApi('/v1/audit?limit=25')]);
   const cards=rows.map(row=>{
     const id=escapeHtml(row.id);
     const fields='<p>'+escapeHtml(row.client)+'</p><p>Created: '+escapeHtml(row.created)+'<br>Maximum expiry: '+escapeHtml(row.hard_expires)+'</p><p>Status: '+escapeHtml(row.status)+'<br>Expires: '+escapeHtml(row.expires)+'<br>Last access token issued: '+escapeHtml(row.last_issued||'Not recorded')+'</p><p>Scopes: '+escapeHtml(row.scopes||'')+'</p>';
     const controls=row.status==='active' ? '<form method="post" action="/pi/auth/sessions/change"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="grant" value="'+id+'"><label>Valid from now (capped at original grant expiry)</label><select name="duration">'+durationOptions()+'</select><div class="actions"><input type="hidden" name="operation" value="extend"><button class="primary" type="submit">Set validity</button></div></form><form method="post" action="/pi/auth/sessions/change" class="actions"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="grant" value="'+id+'"><input type="hidden" name="operation" value="revoke"><button class="secondary" type="submit">Revoke access</button></form>' : '';
     return '<section class="panel"><h2>Client authorization</h2>'+fields+controls+'</section>';
   }).join('');
-  ownerPage(ctx,{title:'Connected sessions',subtitle:'Owner controls.',body:ownerNavigation+'<p>Each entry is an OAuth grant, not a conversation. Changes do not cancel tasks already running.</p>'+(cards||'<p>No grants found.</p>')+'<div class="panel"><form method="post" action="/pi/auth/sessions/logout"><input type="hidden" name="csrf" value="{{CSRF}}"><button>Sign out of session manager</button></form></div>'});
+  const auditRows=(auditData?.events||[]).map(e=>'<tr><td>'+escapeHtml(e.timestamp||'')+'</td><td>'+escapeHtml(e.client_id||'')+'</td><td>'+escapeHtml(e.target_node||'')+'</td><td>'+escapeHtml(e.operation||'')+'</td><td>'+statusPill(e.outcome||e.approval_status)+'</td></tr>').join('');
+  const auditPanel='<section class="panel"><h2>Recent control-plane audit events</h2>'+(auditRows?'<div class="console-table-wrap"><table class="console-table"><thead><tr><th>Timestamp</th><th>Client</th><th>Target</th><th>Operation</th><th>Outcome</th></tr></thead><tbody>'+auditRows+'</tbody></table></div>':'<p class="empty-state">No audit records returned.</p>')+'</section>';
+  ownerPage(ctx,{title:'Connected sessions',subtitle:'Security & access · Authorized OAuth clients, session grants, scopes, and recent audit events.',body:ownerNavigation+'<p>Each entry is an OAuth grant, not a conversation. Changes do not cancel tasks already running.</p>'+(cards||'<p>No grants found.</p>')+auditPanel+'<div class="panel"><form method="post" action="/pi/auth/sessions/logout"><input type="hidden" name="csrf" value="{{CSRF}}"><button>Sign out of session manager</button></form></div>'});
 });
 router.post('/auth/sessions/login', async ctx => {
   if (!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)) {ctx.status=403;return;}
@@ -391,12 +393,14 @@ const overviewPath='/pi/auth/overview';
 const ownerNavigation='<nav aria-label="Administration">'
   +'<a href="/pi/auth/overview">Overview</a>'
   +'<a href="/pi/auth/nodes">Nodes</a>'
-  +'<a href="/pi/auth/cloud">Cloud</a>'
   +'<a href="/pi/auth/tasks">Tasks</a>'
+  +'<a href="/pi/auth/cloud">Cloud</a>'
   +'<a href="/pi/auth/connections">Integrations</a>'
-  +'<a href="/pi/auth/browser">Browser sessions</a>'
+  +'<a href="/pi/auth/skills">Skills</a>'
+  +'<a href="/pi/auth/workflows">Workflows</a>'
   +'<a href="/pi/auth/gateway">AI gateway</a>'
   +'<a href="/pi/auth/sessions">Security &amp; access</a>'
+  +'<a href="/pi/auth/browser">Browser sessions</a>'
   +'<a href="/pi/auth/approvals">Approvals</a>'
   +'<a href="/pi/auth/settings">Settings</a>'
   +'</nav>';
@@ -413,11 +417,22 @@ async function paiApi(path,method='GET',body=null){
   }catch{return null;}
 }
 
+async function mcpApi(path){
+  const apiToken = consoleApiToken || approvalBridge?.token;
+  if(!apiToken)return null;
+  try{
+    const base=(testMode&&process.env.PAI_TEST_MCP_BASE)||'http://127.0.0.1:8765';
+    const res=await fetch(base+path,{headers:{Authorization:'Bearer '+apiToken,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(8000)});
+    if(!res.ok)return null;
+    return await res.json();
+  }catch{return null;}
+}
+
 function statusPill(state){
   const s=String(state||'unknown').toLowerCase();
-  const cls=['online','connected','succeeded','completed','active','healthy','operational'].includes(s)?'is-ok'
-    :(['running','queued','cancelling','waiting_for_worker','insufficient_permissions','authorization_required','degraded'].includes(s)?'is-warn'
-    :(['failed','timed_out','interrupted','expired','revoked','offline','error'].includes(s)?'is-err':'is-muted'));
+  const cls=['online','connected','connected_operational','succeeded','completed','active','healthy','operational','eligible'].includes(s)?'is-ok'
+    :(['running','queued','cancelling','waiting_for_worker','insufficient_permissions','authorization_required','connected_degraded','degraded','upstream_sync_delayed','runtime_incompatible'].includes(s)?'is-warn'
+    :(['failed','timed_out','interrupted','expired','revoked','offline','error','unreachable','rate_limited'].includes(s)?'is-err':'is-muted'));
   return '<span class="pill '+cls+'">'+escapeHtml(String(state||'unknown'))+'</span>';
 }
 
@@ -450,15 +465,30 @@ async function sharedSkills(){
   }catch{
     return '<section class="panel" id="skills"><h2>Shared skills</h2><p role="alert">The deployed shared catalog could not be loaded.</p></section>';
   }
-  const cards=rows.map(skill=>'<section class="panel"><h2>'+escapeHtml(skill.id)+'</h2><p>'
-    +escapeHtml(skill.access||'Availability is not recorded')+'</p><p>Scope: '
-    +escapeHtml(skill.scope||'Unspecified')+'</p></section>').join('');
-  return '<section class="panel" id="skills"><h2>Shared skills</h2><p>Use the MCP skill reader to verify retrieval for each client.</p>'
-    +'<details><summary>Browse '+rows.length+' reviewed skills</summary>'+cards+'</details></section>';
+  const nodesData=await paiApi('/v1/nodes');
+  const onlineWorkers=(nodesData?.nodes||[]).filter(n=>n.status==='online'&&n.tier!=='control_plane');
+  const cards=rows.map(skill=>{
+    const reqCaps=(skill.required_capabilities||[]).map(c=>String(c).toLowerCase());
+    const eligible=onlineWorkers.filter(n=>{
+      const caps=new Set((n.capabilities||[]).map(c=>String(c).toLowerCase()));
+      return reqCaps.every(r=>caps.has(r));
+    }).map(n=>n.node_id);
+    const deps=(skill.runtime_dependencies||skill.dependencies||[]).join(', ')||'None';
+    const plats=(skill.supported_platforms||['any']).join(', ');
+    const badge=reqCaps.length?(eligible.length?statusPill('eligible'):statusPill('worker_offline')):statusPill('central');
+    return '<article class="console-card"><h2>'+escapeHtml(skill.id)+' '+badge+'</h2>'
+      +'<p>'+escapeHtml(skill.access||'Central Oracle skill catalog')+'</p>'
+      +'<dl><dt>Version / Scope</dt><dd>'+escapeHtml((skill.version||'1.0.0')+' · '+(skill.scope||'context:read'))+'</dd>'
+      +'<dt>Required capabilities</dt><dd>'+escapeHtml(reqCaps.join(', ')||'None (portable)')+'</dd>'
+      +'<dt>Dependencies / Platforms</dt><dd>'+escapeHtml(deps+' · '+plats)+'</dd>'
+      +'<dt>Preferred / Eligible online</dt><dd>'+escapeHtml((skill.preferred_worker||'auto')+' · '+(eligible.length?eligible.join(', '):'none online'))+'</dd></dl></article>';
+  }).join('');
+  return '<section class="panel" id="skills"><h2>Central skill &amp; capability catalogue ('+rows.length+' skills)</h2><p>Authoritative catalog lives on Oracle and stays discoverable even when Pi or other execution workers are offline.</p>'
+    +'<div class="console-grid">'+cards+'</div></section>';
 }
 async function skillsPage(ctx){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  ownerPage(ctx,{title:'Shared skills',body:ownerNavigation+await sharedSkills()});
+  ownerPage(ctx,{title:'Skills & capabilities',subtitle:'Portable skill catalog, worker eligibility, and runtime dependencies.',body:ownerNavigation+await sharedSkills()});
 }
 
 async function overviewSections(){
@@ -467,49 +497,65 @@ async function overviewSections(){
     listGrants(db,process.env.HERMES_OWNER_USER_ID),mcpRegistry?.adminList(),
     loopbackProbe('http://127.0.0.1:8000/health',200),
     loopbackProbe('http://127.0.0.1:8765/mcp',401),
-    loopbackProbe('http://127.0.0.1:23375/health',200),
+    mcpApi('/beeper/health'),
     paiApi('/v1/cloud/summary'),
-    paiApi('/v1/tasks?limit=10')
+    paiApi('/v1/tasks?limit=10'),
+    paiApi('/v1/diagnostics'),
+    paiApi('/v1/deployments?limit=5')
   ]);
   const result=i=>responses[i].status==='fulfilled'?responses[i].value:null;
   const pair=(label,value)=>'<dt>'+escapeHtml(label)+'</dt><dd>'+escapeHtml(String(value))+'</dd>';
   const panel=(title,content)=>'<section class="panel"><h2>'+title+'</h2>'+content+'</section>';
   const facts=pairs=>'<dl>'+pairs.map(([label,value])=>pair(label,value)).join('')+'</dl>';
-  const live=result(1),cloud=result(7),tasksData=result(8);
+  const live=result(1),beeper=result(6),cloud=result(7),tasksData=result(8),diag=result(9),deps=result(10);
   const workersOnline=(live?.workers||[]).filter(w=>w.status==='online').length;
   const activeTasks=(tasksData?.tasks||[]).filter(t=>['running','queued','cancelling','waiting_for_worker'].includes(t.status)).length;
+  const beeperLabel=beeper?(beeper.state+(beeper.latency_ms!=null?' ('+beeper.latency_ms+' ms)':'')):'Probe unavailable';
   const metrics='<div class="metric-grid">'
     +'<article class="metric-card"><p class="metric-label">Control plane</p><p class="metric-value">'+(result(4)&&result(5)?'Healthy':'Degraded')+'</p><p class="metric-sub">API &amp; MCP loopback probes</p></article>'
     +'<article class="metric-card"><p class="metric-label">Connected workers</p><p class="metric-value">'+(live?workersOnline+' / '+live.workers.length:'Unknown')+'</p><p class="metric-sub">Active execution nodes</p></article>'
     +'<article class="metric-card"><p class="metric-label">Active tasks</p><p class="metric-value">'+(tasksData?activeTasks:'Unknown')+'</p><p class="metric-sub">Pending approvals: '+(live?.pending??'Unknown')+'</p></article>'
-    +'<article class="metric-card"><p class="metric-label">Cloud resources</p><p class="metric-value">'+(cloud?cloud.resources_total:'Unknown')+'</p><p class="metric-sub">Connected providers: '+(cloud?cloud.providers_connected+'/'+cloud.providers_total:'Unknown')+'</p></article>'
+    +'<article class="metric-card"><p class="metric-label">Cloud &amp; Beeper</p><p class="metric-value">'+(cloud?cloud.resources_total:'Unknown')+'</p><p class="metric-sub">Providers: '+(cloud?cloud.providers_connected+'/'+cloud.providers_total:'Unknown')+' · Beeper: '+escapeHtml(beeper?.state||'unknown')+'</p></article>'
     +'</div>';
   const rows=live?.workers?.map(w=>'<li>'+escapeHtml(w.node_id)+' · '+escapeHtml(w.status)+' '+statusPill(w.status)
     +' · Last heartbeat '+escapeHtml(w.last_seen||'unavailable')+'</li>').join('');
-  const operations=live?.operations?.map(o=>'<li>'+[o.updated_at,o.task_id,o.target_node,o.operation,o.status]
-    .map(v=>escapeHtml(String(v))).join(' · ')+'</li>').join('');
+  const warnings=(diag?.findings||[]).slice(0,8).map(f=>'<li>'+statusPill(f.category)+' '+escapeHtml(f.component+': '+f.detail)+'</li>').join('');
+  const deploys=(deps?.deployments||[]).map(d=>'<li><span class="mono">'+escapeHtml(String(d.release||d.revision||d.task_id))+'</span> · '+statusPill(d.status)+' · '+escapeHtml(d.completed_at||d.created_at||'')+'</li>').join('');
   return metrics+'<div id="overview">'
-    +panel('Controller',facts([['OAuth revision','owner-controls-v9'],
+    +panel('Controller &amp; Beeper health',facts([['OAuth &amp; console revision','owner-controls-v9'],
       ['Control-plane API',result(4)?'Health endpoint responding':'Health probe unavailable'],
-      ['MCP',result(5)?'Authentication challenge responding':'Authentication probe unavailable'],
-      ['Telegram',sameBotRelay?.isReady()?'Approval polling responding':'Approval polling unavailable'],
-      ['Beeper',result(6)?'Tunnel endpoint responding. Account authorization requires a separate check.':'Tunnel health probe unavailable'],
+      ['MCP endpoint',result(5)?'Authentication challenge responding':'Authentication probe unavailable'],
+      ['Telegram relay',sameBotRelay?.isReady()?'Approval polling responding':'Approval polling unavailable'],
+      ['Beeper integration',beeperLabel],
       ...(result(0)||[['Resource readings','Unavailable']])]))
-    +panel('Access and approvals',facts([
+    +panel('Access &amp; deployments',facts([
       ['Active OAuth grants',result(2)?.filter(row=>row.status==='active').length??'Unavailable'],
       ['Saved MCP connections',result(3)?.length??'Unavailable'],
-      ['Pending Telegram approvals',live?.pending??'Unavailable']
-    ]))
+      ['Pending Telegram approvals',live?.pending??'Unavailable'],
+      ['Open diagnostics',diag?String(diag.finding_count):'Unavailable']
+    ])+(deploys?'<h3>Recent deployments</h3><ul>'+deploys+'</ul>':''))
     +panel('Workers',rows?'<ul>'+rows+'</ul>':'<p>'+(live?'No workers registered.':'Worker status unavailable.')+'</p>')
-    +panel('Recent maintenance and failures',operations?'<ul>'+operations+'</ul>':'<p>'+(live?'No matching operations.':'Operation history unavailable.')+'</p>')+'</div>';
+    +panel('Incidents &amp; resource warnings',warnings?'<ul>'+warnings+'</ul>':'<p>No active resource warnings or recent failures recorded.</p>')+'</div>';
 }
 async function overviewPage(ctx){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  ownerPage(ctx,{title:'Coneale overview',subtitle:'Control plane health, connected workers, cloud inventory, and active operations.',body:ownerNavigation+await overviewSections()});
+  ownerPage(ctx,{title:'Coneale overview',subtitle:'Control plane health, connected workers, Beeper functional telemetry, cloud inventory, and warnings.',body:ownerNavigation+await overviewSections()});
 }
 async function nodesPage(ctx){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  const data=await paiApi('/v1/nodes');
+  const previewTarget=String(ctx.query?.target_node||'auto').slice(0,80);
+  const previewCaps=String(ctx.query?.required_capabilities||'').slice(0,200);
+  const previewTools=String(ctx.query?.required_tools||'').slice(0,200);
+  const reqBrowser=ctx.query?.require_browser==='1'||ctx.query?.require_browser==='true';
+  const reqDesktop=ctx.query?.require_desktop==='1'||ctx.query?.require_desktop==='true';
+  const previewQuery=new URLSearchParams({
+    target_node:previewTarget,
+    ...(previewCaps?{required_capabilities:previewCaps}:{}),
+    ...(previewTools?{required_tools:previewTools}:{}),
+    ...(reqBrowser?{require_browser:'true'}:{}),
+    ...(reqDesktop?{require_desktop:'true'}:{}),
+  });
+  const [data,preview]=await Promise.all([paiApi('/v1/nodes'),paiApi('/v1/nodes/placement-preview?'+previewQuery.toString())]);
   const nodes=data?.nodes||[];
   const cards=nodes.map(n=>{
     const m=n.metadata||{};
@@ -519,17 +565,32 @@ async function nodesPage(ctx){
     const desktopLabel=(m.desktop_session||'headless')+(m.desktop_via?' ('+m.desktop_via+')':'');
     const caps=(n.capabilities||[]).join(', ')||'None';
     const tools=m.installed_tools?Object.entries(m.installed_tools).filter(([,v])=>v).map(([k])=>k).join(', ')||'None':'Not reported';
+    const workloads=[];
+    if(n.status==='online'){
+      workloads.push('portable-exec');
+      if(m.browser_available)workloads.push('browser');
+      if(m.desktop_available)workloads.push('graphical');
+      if((n.capabilities||[]).includes('study'))workloads.push('study');
+    }
     return '<article class="console-card"><h2>'+escapeHtml(n.node_id)+' '+statusPill(n.status)+'</h2>'
       +'<dl><dt>Host / Architecture</dt><dd>'+escapeHtml((n.hostname||'unknown')+' · '+(n.architecture||'unknown'))+'</dd>'
       +'<dt>Tier / Tailscale</dt><dd>'+escapeHtml((n.tier||'worker')+' · '+(n.tailscale_ip||'Unknown'))+'</dd>'
       +'<dt>Last heartbeat</dt><dd>'+escapeHtml(n.last_seen||'Never')+'</dd>'
-      +'<dt>Memory</dt><dd>'+escapeHtml(memAvail+' free / '+memTot)+'</dd>'
-      +'<dt>Storage</dt><dd>'+escapeHtml(storage)+'</dd>'
+      +'<dt>Memory / Storage</dt><dd>'+escapeHtml(memAvail+' free / '+memTot+' · '+storage)+'</dd>'
       +'<dt>Desktop / Browser</dt><dd>'+escapeHtml(desktopLabel+' · '+(m.browser_binary||'none'))+'</dd>'
-      +'<dt>Capabilities</dt><dd>'+escapeHtml(caps)+'</dd>'
-      +'<dt>Detected tools</dt><dd>'+escapeHtml(tools)+'</dd></dl></article>';
+      +'<dt>Workload eligibility</dt><dd>'+escapeHtml(workloads.join(', ')||'offline/blocked')+'</dd>'
+      +'<dt>Capabilities / Tools</dt><dd>'+escapeHtml(caps+' | '+tools)+'</dd></dl></article>';
   }).join('');
-  ownerPage(ctx,{title:'Execution nodes',subtitle:'Authoritative worker inventory, hardware utilization, and capabilities.',body:ownerNavigation+(nodes.length?'<div class="console-grid">'+cards+'</div>':'<p class="empty-state">No execution workers registered or API unavailable.</p>')});
+  const previewBox='<section class="panel"><h2>Execution placement preview</h2>'
+    +'<form method="get" action="/pi/auth/nodes" class="inline-grid">'
+    +'<div><label for="pv-target">Target mode / node</label><input id="pv-target" name="target_node" value="'+escapeHtml(previewTarget)+'" placeholder="auto or pi5"></div>'
+    +'<div><label for="pv-caps">Required capabilities</label><input id="pv-caps" name="required_capabilities" value="'+escapeHtml(previewCaps)+'" placeholder="terminal,graphical,study"></div>'
+    +'<div><label for="pv-tools">Required tools</label><input id="pv-tools" name="required_tools" value="'+escapeHtml(previewTools)+'" placeholder="gh,wrangler,render"></div>'
+    +'<div><button class="primary" type="submit">Preview placement</button></div></form>'
+    +(preview?'<p>Decision: '+statusPill(preview.reason_code)+' Selected: <span class="mono">'+escapeHtml(preview.selected_node||'none')+'</span> — '+escapeHtml(preview.explanation||'')+'</p>'
+      +(preview.rejected_workers?.length?'<ul>'+preview.rejected_workers.map(r=>'<li><span class="mono">'+escapeHtml(r.node_id)+'</span> ('+escapeHtml(r.status)+'): '+escapeHtml((r.reasons||[]).join('; '))+'</li>').join('')+'</ul>':'')
+      :'<p class="hint">Placement preview unavailable.</p>')+'</section>';
+  ownerPage(ctx,{title:'Execution nodes',subtitle:'Authoritative worker inventory, hardware utilization, workload eligibility, and placement preview.',body:ownerNavigation+previewBox+(nodes.length?'<div class="console-grid">'+cards+'</div>':'<p class="empty-state">No execution workers registered or API unavailable.</p>')});
 }
 async function cloudPage(ctx,notice=''){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
@@ -540,29 +601,67 @@ async function cloudPage(ctx,notice=''){
   const providerCards=providers.map(p=>'<article class="console-card"><h2>'+escapeHtml(p.display_name||p.provider)+' '+statusPill(p.auth_state)+'</h2>'
     +'<p>Account: '+escapeHtml(p.account_name||p.account_id||'Unknown')+'</p>'
     +'<p>Last sync: '+escapeHtml(p.last_synced_at||'Not synced yet')+'</p>'
+    +'<p>Capabilities: '+escapeHtml((p.capabilities||[]).join(', ')||'None synced')+'</p>'
+    +'<p>Estimated / actual cost: '+escapeHtml(String(p.expenditure?.estimated||'unknown')+' / '+String(p.expenditure?.actual||'unknown'))+'</p>'
     +(p.missing_permissions?.length?'<p class="hint">Missing permissions: '+escapeHtml(p.missing_permissions.join(', '))+'</p>':'')
     +(p.error?'<p class="hint">'+escapeHtml(p.error)+'</p>':'')
     +'<form method="post" action="/pi/auth/cloud"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="provider" value="'+escapeHtml(p.provider)+'"><div class="actions"><button class="secondary" name="action" value="sync">Sync inventory</button>'+(p.auth_state==='revoked'?'<button class="secondary" name="action" value="connect">Re-check auth</button>':'<button class="secondary" name="action" value="revoke">Revoke</button>')+'</div></form></article>').join('');
-  const cliRows=clis.map(c=>'<tr><td>'+escapeHtml(c.cli)+'</td><td>'+escapeHtml(c.provider)+'</td><td>'+escapeHtml((c.node_id||'control-plane')+' · '+(c.availability_scope||c.installation_scope||'system'))+'</td><td>'+statusPill(c.status)+'</td><td class="mono">'+escapeHtml(c.version||'—')+'</td><td class="mono">'+escapeHtml(c.path||'—')+'</td></tr>').join('');
+  const cliRows=clis.map(c=>'<tr><td>'+escapeHtml(c.cli)+'</td><td>'+escapeHtml(c.provider)+'</td><td>'+escapeHtml((c.node_id||'control-plane')+' · '+(c.availability_scope||c.installation_scope||'system'))+'</td><td>'+statusPill(c.status)+'</td><td class="mono">'+escapeHtml(c.version||'—')+'</td><td class="mono">'+escapeHtml(c.path||'—')+'</td><td>'+escapeHtml(c.detail||'')+'</td></tr>').join('');
   const resRows=resources.slice(0,40).map(r=>'<tr><td>'+escapeHtml(r.provider)+'</td><td>'+escapeHtml(r.resource_type)+'</td><td>'+escapeHtml(r.name)+'</td><td>'+escapeHtml(r.region||'unknown')+'</td><td>'+statusPill(r.health)+'</td></tr>').join('');
+  const guidance='<section class="panel"><h2>Central Oracle cloud credentials</h2><p>Place scoped provider credentials on Oracle under <span class="mono">/etc/personal-ai/cloud/</span> (<span class="mono">0640 root:pai-api</span>, e.g. <span class="mono">cloudflare-api.token</span>, <span class="mono">render-api.key</span>, <span class="mono">github-token</span>, <span class="mono">neon-api.key</span>, <span class="mono">turso-token</span>) so central sync works even while workers are offline.</p></section>';
   const body=ownerNavigation+(notice?'<p class="admin-feedback" role="status">'+escapeHtml(notice)+'</p>':'')
+    +guidance
     +(providers.length?'<section><h2>Cloud providers</h2><div class="console-grid">'+providerCards+'</div></section>':'<p class="empty-state">Cloud inventory unavailable.</p>')
-    +(clis.length?'<section><h2>Native CLI capabilities</h2><div class="console-table-wrap"><table class="console-table"><thead><tr><th>CLI</th><th>Provider</th><th>Node / Scope</th><th>Status</th><th>Version</th><th>Path</th></tr></thead><tbody>'+cliRows+'</tbody></table></div></section>':'')
+    +(clis.length?'<section><h2>Native CLI capabilities</h2><div class="console-table-wrap"><table class="console-table"><thead><tr><th>CLI</th><th>Provider</th><th>Node / Scope</th><th>Status</th><th>Version</th><th>Path</th><th>Detail</th></tr></thead><tbody>'+cliRows+'</tbody></table></div></section>':'')
     +(resources.length?'<section><h2>Central resource inventory ('+resources.length+')</h2><div class="console-table-wrap"><table class="console-table"><thead><tr><th>Provider</th><th>Type</th><th>Name</th><th>Region</th><th>Health</th></tr></thead><tbody>'+resRows+'</tbody></table></div></section>':'<p class="empty-state">No cloud resources synced yet. Run Sync inventory on a connected provider.</p>');
-  ownerPage(ctx,{title:'Cloud management',subtitle:'Connected cloud accounts, CLI readiness, and resource inventory.',body});
+  ownerPage(ctx,{title:'Cloud management',subtitle:'Central Oracle provider connections, CLI readiness, quotas, and resource inventory.',body});
 }
 async function tasksPage(ctx,notice=''){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  const data=await paiApi('/v1/tasks?limit=50');
+  const selectedId=String(ctx.query?.task_id||'').replace(/[^a-zA-Z0-9_-]/g,'');
+  const [data,detail,logsData]=await Promise.all([
+    paiApi('/v1/tasks?limit=50'),
+    selectedId?paiApi('/v1/tasks/'+encodeURIComponent(selectedId)):Promise.resolve(null),
+    selectedId?paiApi('/v1/tasks/'+encodeURIComponent(selectedId)+'/logs?after_seq=0&limit=100'):Promise.resolve(null),
+  ]);
   const tasks=data?.tasks||[];
   const rows=tasks.map(t=>{
     const cancellable=['approval_required','queued','waiting_for_worker','running'].includes(t.status)&&t.operation!=='owner_maintenance';
     const cancelBtn=cancellable?'<form method="post" action="/pi/auth/tasks"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="task_id" value="'+escapeHtml(t.task_id)+'"><button class="secondary" name="action" value="cancel">Cancel</button></form>':'';
-    return '<tr><td class="mono">'+escapeHtml(t.task_id)+'</td><td>'+escapeHtml(t.target_node)+'</td><td>'+escapeHtml(t.operation)+'</td><td>'+statusPill(t.lifecycle_state||t.status)+'</td><td>'+escapeHtml(String(t.timeout_seconds||300))+'s</td><td>'+escapeHtml(t.updated_at||t.created_at||'')+'</td><td>'+cancelBtn+'</td></tr>';
+    return '<tr><td><a class="mono" href="/pi/auth/tasks?task_id='+encodeURIComponent(t.task_id)+'">'+escapeHtml(t.task_id)+'</a></td><td>'+escapeHtml(t.target_node)+'</td><td>'+escapeHtml(t.operation)+'</td><td>'+statusPill(t.lifecycle_state||t.status)+'</td><td>'+escapeHtml(String(t.timeout_seconds||300))+'s</td><td>'+escapeHtml(t.updated_at||t.created_at||'')+'</td><td>'+cancelBtn+'</td></tr>';
   }).join('');
+  let detailPanel='';
+  if(detail){
+    const logText=(logsData?.logs||[]).map(l=>'['+l.seq+' '+l.stream+'] '+l.chunk).join('\n')||'No streamed logs recorded.';
+    detailPanel='<section class="panel"><h2>Task detail: <span class="mono">'+escapeHtml(detail.task_id)+'</span> '+statusPill(detail.lifecycle_state||detail.status)+'</h2>'
+      +'<dl><dt>Node / Operation</dt><dd>'+escapeHtml(detail.target_node+' · '+detail.operation)+'</dd>'
+      +'<dt>Timeout / Attempts</dt><dd>'+escapeHtml(String(detail.timeout_seconds||300)+'s · attempt '+String(detail.attempts||0)+'/'+String(detail.max_attempts||1))+'</dd>'
+      +'<dt>Failure / Error</dt><dd>'+escapeHtml(detail.error||'None')+'</dd></dl>'
+      +'<pre class="approval-payload">'+escapeHtml(logText)+'</pre>'
+      +'<p><a href="/pi/auth/tasks">Clear selection</a></p></section>';
+  }
   const body=ownerNavigation+(notice?'<p class="admin-feedback" role="status">'+escapeHtml(notice)+'</p>':'')
-    +(tasks.length?'<div class="console-table-wrap"><table class="console-table"><thead><tr><th>Task ID</th><th>Node</th><th>Operation</th><th>State</th><th>Timeout</th><th>Updated</th><th>Action</th></tr></thead><tbody>'+rows+'</tbody></table></div>':'<p class="empty-state">No tasks recorded or task API unavailable.</p>');
-  ownerPage(ctx,{title:'Tasks & execution',subtitle:'Asynchronous task queue, progress, and lifecycle control.',body});
+    +detailPanel
+    +(tasks.length?'<div class="console-table-wrap"><table class="console-table"><thead><tr><th>Task ID (click for logs)</th><th>Node</th><th>Operation</th><th>State</th><th>Deadline</th><th>Updated</th><th>Action</th></tr></thead><tbody>'+rows+'</tbody></table></div>':'<p class="empty-state">No tasks recorded or task API unavailable.</p>');
+  ownerPage(ctx,{title:'Tasks & execution',subtitle:'Asynchronous task queue, execution logs, failure inspection, and lifecycle control.',body});
+}
+async function workflowsPage(ctx,notice=''){
+  if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
+  const [schedData,nodesData]=await Promise.all([paiApi('/v1/workflows/schedules'),paiApi('/v1/nodes')]);
+  const schedules=schedData?.schedules||[];
+  const workers=(nodesData?.nodes||[]).filter(n=>n.tier!=='control_plane').map(n=>n.node_id);
+  const workerOpts=(workers.length?workers:['pi5']).map(w=>'<option value="'+escapeHtml(w)+'">'+escapeHtml(w)+'</option>').join('');
+  const rows=schedules.map(s=>'<tr><td class="mono">'+escapeHtml(s.schedule_id)+'</td><td>'+escapeHtml(s.target_node)+'</td><td>'+escapeHtml(s.operation)+'</td><td>'+escapeHtml(String(s.interval_seconds))+'s</td><td>'+escapeHtml(s.next_run_at||'')+'</td><td>'+escapeHtml((s.last_run_at||'Never')+(s.last_task_id?' ('+s.last_task_id+')':''))+'</td><td>'+statusPill(s.enabled?(s.last_status||'enabled'):'cancelled')+'</td><td>'+(s.enabled?'<form method="post" action="/pi/auth/workflows"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="schedule_id" value="'+escapeHtml(s.schedule_id)+'"><button class="secondary" name="action" value="cancel">Cancel</button></form>':'')+'</td></tr>').join('');
+  const createForm='<section class="panel"><h2>Create persistent workflow schedule</h2><form method="post" action="/pi/auth/workflows" class="inline-grid">'
+    +'<div><label for="wf-id">Schedule ID</label><input id="wf-id" name="schedule_id" required pattern="[A-Za-z0-9._-]+" placeholder="pi-health-check"></div>'
+    +'<div><label for="wf-node">Worker</label><select id="wf-node" name="target_node">'+workerOpts+'</select></div>'
+    +'<div><label for="wf-cmd">Command</label><input id="wf-cmd" name="command" required placeholder="uptime"></div>'
+    +'<div><label for="wf-int">Interval (s)</label><input id="wf-int" type="number" name="interval_seconds" min="60" max="2592000" value="3600"></div>'
+    +'<div><button class="primary" name="action" value="create">Create schedule</button></div></form></section>';
+  const body=ownerNavigation+(notice?'<p class="admin-feedback" role="status">'+escapeHtml(notice)+'</p>':'')
+    +createForm
+    +(schedules.length?'<div class="console-table-wrap"><table class="console-table"><thead><tr><th>Schedule ID</th><th>Worker</th><th>Operation</th><th>Interval</th><th>Next run</th><th>Last run</th><th>Status</th><th>Action</th></tr></thead><tbody>'+rows+'</tbody></table></div>':'<p class="empty-state">No workflow schedules persisted on Oracle yet.</p>');
+  ownerPage(ctx,{title:'Workflows & schedules',subtitle:'Central Oracle workflow scheduling; due schedules enqueue even when workers are offline.',body});
 }
 async function browserPage(ctx,notice=''){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
@@ -584,18 +683,23 @@ async function gatewayPage(ctx){
     gwStatus='HTTP '+r.status;await r.body?.cancel();
   }catch{gwStatus='unreachable';}
   const body=ownerNavigation+'<div class="console-grid">'
-    +'<article class="console-card"><h2>Public gateway endpoint</h2><p class="mono">https://ai.bchbenjamin.in</p><p>Live probe: '+statusPill(gwStatus)+'</p><p>Current DNS target: <span class="mono">ai-agent-qgm1.onrender.com</span></p></article>'
-    +'<article class="console-card"><h2>GoModel migration staging</h2><p>State: '+statusPill('awaiting_authorization')+'</p><p>Pinned GoModel v0.2.13 candidate passed CI in <span class="mono">bchbenjamin/ai-agent</span> PR #7. Oracle cutover awaits explicit owner authorization for legacy database <span class="mono">aiida</span>.</p></article>'
+    +'<article class="console-card"><h2>Public gateway endpoint</h2><p class="mono">https://ai.bchbenjamin.in</p><p>Live probe: '+statusPill(gwStatus)+'</p><p>Current DNS target: <span class="mono">ai-agent-qgm1.onrender.com</span> (Cloudflare HTTP 403 ahead of Render origin).</p></article>'
+    +'<article class="console-card"><h2>Oracle GoModel staging</h2><p>State: '+statusPill('staged_awaiting_cutover_auth')+'</p><p>Staged under <span class="mono">/opt/ai-gateway-staging/</span> (<span class="mono">gomodel</span> + <span class="mono">gateway-compat</span>, CI verified in <span class="mono">bchbenjamin/ai-agent</span> PR #7). Cutover awaits explicit owner authorization for legacy Turso <span class="mono">aiida</span> database and DNS switch.</p></article>'
+    +'<article class="console-card"><h2>Expected upstream providers</h2><p>General Compute · DeepSeek · NVIDIA NIM · OpenRouter · OrcaRouter. Live model routing telemetry activates once cutover is authorized.</p></article>'
     +'</div>';
-  ownerPage(ctx,{title:'AI inference gateway',subtitle:'Layer 1 model routing health, providers, and Oracle migration status.',body});
+  ownerPage(ctx,{title:'AI inference gateway',subtitle:'Layer 1 model routing health, providers, and Oracle migration prerequisites.',body});
 }
 async function settingsPage(ctx){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
+  const [depsData,diagData]=await Promise.all([paiApi('/v1/deployments?limit=8'),paiApi('/v1/diagnostics')]);
+  const depRows=(depsData?.deployments||[]).map(d=>'<li><span class="mono">'+escapeHtml(String(d.release||d.revision||d.task_id))+'</span> · '+statusPill(d.status)+' · '+escapeHtml(d.completed_at||d.created_at||'')+'</li>').join('');
+  const warnRows=(diagData?.findings||[]).slice(0,8).map(f=>'<li>'+statusPill(f.category)+' '+escapeHtml(f.component+': '+f.detail)+'</li>').join('');
   const body=ownerNavigation+'<div class="console-grid">'
-    +'<article class="console-card"><h2>Platform revision</h2><dl><dt>Auth &amp; Console</dt><dd>owner-controls-v9</dd><dt>Control-plane DB</dt><dd class="mono">/var/lib/pai-api/control-plane.sqlite3</dd><dt>MCP registry</dt><dd class="mono">/var/lib/hermes-auth/coneale-mcp-registry.enc</dd><dt>Backups</dt><dd class="mono">/var/backups/coneale/</dd></dl></article>'
-    +'<article class="console-card"><h2>Worker enrollment</h2><p>Linux workers enroll via <span class="mono">deployment/install/provision-linux-worker.sh</span> and Windows workers via <span class="mono">deployment/install/enroll-windows-worker.ps1</span>.</p><p><a href="/pi/auth/skills">Browse shared skills catalog</a></p></article>'
+    +'<article class="console-card"><h2>Platform revision &amp; placement</h2><dl><dt>Auth &amp; Console</dt><dd>owner-controls-v9</dd><dt>Default placement</dt><dd>auto (prefers eligible pi5; falls back to compatible online workers without moving pinned tasks)</dd><dt>Control-plane DB</dt><dd class="mono">/var/lib/pai-api/control-plane.sqlite3</dd><dt>MCP registry</dt><dd class="mono">/var/lib/hermes-auth/coneale-mcp-registry.enc</dd><dt>Oracle / Pi backups</dt><dd class="mono">/var/backups/hermes-owner-controls* · /var/backups/coneale/</dd></dl></article>'
+    +'<article class="console-card"><h2>Deployment history</h2>'+(depRows?'<ul>'+depRows+'</ul>':'<p>No deployments recorded.</p>')+'</article>'
+    +'<article class="console-card"><h2>Diagnostics &amp; worker enrollment</h2>'+(warnRows?'<ul>'+warnRows+'</ul>':'<p>No open warnings.</p>')+'<p>Linux enrollment: <span class="mono">deployment/install/provision-linux-worker.sh</span> · Windows: <span class="mono">deployment/install/enroll-windows-worker.ps1</span>.</p></article>'
     +'</div>';
-  ownerPage(ctx,{title:'Platform settings',subtitle:'Configuration, backups, and worker enrollment references.',body});
+  ownerPage(ctx,{title:'Platform settings &amp; infrastructure',subtitle:'Execution placement policy, deployment revisions, backups, and diagnostics.',body});
 }
 router.get('/auth/overview',overviewPage);
 router.get('/auth/nodes',nodesPage);
@@ -627,6 +731,25 @@ router.post('/auth/tasks',async ctx=>{
   }
   ctx.redirect('/pi/auth/tasks');ctx.status=303;
 });
+router.get('/auth/workflows',ctx=>workflowsPage(ctx));
+router.post('/auth/workflows',async ctx=>{
+  if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+  const action=String(ctx.request.body?.action||'');
+  if(action==='cancel'){
+    const sid=String(ctx.request.body?.schedule_id||'').replace(/[^A-Za-z0-9._-]/g,'');
+    const res=sid?await paiApi('/v1/workflows/schedules/'+encodeURIComponent(sid)+'/cancel','POST'):null;
+    return workflowsPage(ctx,res?'Cancelled schedule '+sid:'Schedule cancellation failed or unavailable.');
+  }
+  if(action==='create'){
+    const sid=String(ctx.request.body?.schedule_id||'').replace(/[^A-Za-z0-9._-]/g,'');
+    const node=String(ctx.request.body?.target_node||'pi5').replace(/[^a-zA-Z0-9._-]/g,'');
+    const cmd=String(ctx.request.body?.command||'').trim();
+    const interval=Math.max(60,Math.min(2592000,Number(ctx.request.body?.interval_seconds||3600)));
+    const res=(sid&&cmd)?await paiApi('/v1/workflows/schedules','POST',{schedule_id:sid,target_node:node,operation:'exec',payload:{argv:cmd.split(/\s+/)},interval_seconds:interval}):null;
+    return workflowsPage(ctx,res?'Saved schedule '+res.schedule_id+' (next run '+res.next_run_at+').':'Could not create schedule; ensure valid ID, command, and worker target.');
+  }
+  ctx.redirect('/pi/auth/workflows');ctx.status=303;
+});
 router.get('/auth/browser',ctx=>browserPage(ctx));
 router.post('/auth/browser',async ctx=>{
   if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
@@ -642,10 +765,22 @@ router.get('/auth/settings',settingsPage);
 router.get('/auth/skills',skillsPage);
 async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativeNotice='',previewUrl='',manualAuth=false,failed=false,oauthState=null){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  const [overview,skills,entries,nativeData,grants]=await Promise.all([
+  const [overview,skills,entries,nativeData,grants,beeperHealth]=await Promise.all([
     overviewSections(),sharedSkills(),mcpRegistry?.adminList().catch(()=>null),nativeRequest({operation:'list'}).catch(()=>null),
-    listGrants(db,process.env.HERMES_OWNER_USER_ID).catch(()=>[])
+    listGrants(db,process.env.HERMES_OWNER_USER_ID).catch(()=>[]),mcpApi('/beeper/health')
   ]);
+  const builtinPanel='<section class="panel"><h2>Core &amp; provider integrations</h2><div class="console-grid">'
+    +'<article class="console-card"><h3>Beeper (Oracle VM) '+(beeperHealth?statusPill(beeperHealth.state):statusPill('unknown'))+'</h3>'
+    +'<p>Latency: '+escapeHtml(beeperHealth?.latency_ms!=null?beeperHealth.latency_ms+' ms':'Unknown')+' · Accounts: '+escapeHtml(String(beeperHealth?.account_count??'Unknown'))+'</p>'
+    +'<p class="hint">'+escapeHtml(beeperHealth?.last_error||'Scoped forced-command REST/CLI bridge independent of Pi.')+'</p>'
+    +'<form method="post" action="/pi/auth/connections"><input type="hidden" name="csrf" value="{{CSRF}}"><button class="secondary" name="operation" value="beeper-probe">Probe Beeper health</button></form></article>'
+    +'<article class="console-card"><h3>Monid MCP '+statusPill(entries?.some(e=>String(e.url||'').includes('monid.ai'))?'connected':'available_to_connect')+'</h3>'
+    +'<p class="mono">https://mcp.monid.ai/v1</p><p>Supports MCP OAuth PKCE via Clerk discovery.</p>'
+    +'<form method="post" action="/pi/auth/connections"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="url" value="https://mcp.monid.ai/v1"><button class="secondary" name="operation" value="discover">Connect Monid</button></form></article>'
+    +'<article class="console-card"><h3>InstaBox MCP '+statusPill(entries?.some(e=>String(e.url||'').includes('instabox.sh'))?'connected':'authorization_required')+'</h3>'
+    +'<p class="mono">https://api.instabox.sh/mcp</p><p>Independent provider MCP requiring an <span class="mono">ibk_...</span> bearer key (distinct from Simular Box and the offline instabox Tailscale node).</p>'
+    +'<form method="post" action="/pi/auth/connections"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="url" value="https://api.instabox.sh/mcp"><button class="secondary" name="operation" value="discover">Discover / Enter key</button></form></article>'
+    +'</div></section>';
   const nativePanel=renderNative(nativeData,nativePreview,nativeNotice,{showAdd:!!nativeNotice});
   const clientLabel=id=>{try{const host=new URL(id).hostname.replace(/^www\./,'');if(/chatgpt\.com$/.test(host))return 'ChatGPT';if(/claude\.ai$/.test(host))return 'Claude';if(/gemini\.google\.com$/.test(host))return 'Gemini';return host;}catch{return 'Connected application';}};
   if(!entries)return ownerPage(ctx,{title:'Integrations',body:ownerNavigation+'<section id="integrations"><h2>Integrations</h2><p role="alert">The central encrypted integration registry is unavailable. Existing sessions are preserved.</p></section><details class="advanced-admin"><summary>Existing runtime sessions</summary>'+nativePanel+'</details><details class="advanced-admin"><summary>System overview and shared skills</summary>'+overview+skills+'</details>'});
@@ -668,7 +803,7 @@ async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativ
   const setup=results||authFallback
     ? results+authFallback+'<a href="'+connectionsPath+'">Use a different server URL</a>'
     : connectForm;
-  ownerPage(ctx,{title:'Integrations',body:ownerNavigation+feedback+setup+'<section id="integrations" class="integration-list"><h2>Connected integrations</h2>'+(rows||'<p>No integrations connected.</p>')+'</section>'+legacyNative+'<details class="advanced-admin"><summary>System overview and shared skills</summary>'+overview+skills+'</details>'});
+  ownerPage(ctx,{title:'Integrations',body:ownerNavigation+feedback+builtinPanel+setup+'<section id="integrations" class="integration-list"><h2>Connected integrations</h2>'+(rows||'<p>No integrations connected.</p>')+'</section>'+legacyNative+'<details class="advanced-admin"><summary>System overview and shared skills</summary>'+overview+skills+'</details>'});
 }
 router.get('/auth/connections',ctx=>{
   if(ctx.query.view==='overview')return overviewPage(ctx);
@@ -735,6 +870,10 @@ router.post('/auth/connections',async ctx=>{
       if(request.operation==='discover')return connectionsPage(ctx,'',[],{name:request.name,tools:result.tools});
       ctx.redirect(connectionsPath);ctx.status=303;return;
     }catch{return connectionsPage(ctx,'',[],null,'Native operation rejected or unavailable. Check authorization and current connector state.');}
+  }
+  if(form.operation==='beeper-probe'){
+    const res=await mcpApi('/beeper/health?probe=1');
+    return connectionsPage(ctx,res?`Beeper functional probe: ${res.state}${res.latency_ms!=null?` (${res.latency_ms} ms)`:''}.`:'Beeper health probe unavailable.');
   }
   if(!mcpRegistry){ctx.status=503;return;}
   if(!['discover','oauth-start','migrate-native','add','remove','test','enable','disable','grant'].includes(form.operation)){ctx.status=400;return;}
