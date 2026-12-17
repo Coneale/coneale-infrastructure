@@ -91,3 +91,30 @@ def test_browser_session_registration_and_revocation(tmp_path, monkeypatch):
             assert client.get("/v1/browser/sessions", headers=h_admin).json()["count"] == 0
     finally:
         middleware.token_manager.store = prev
+
+
+def test_node_agent_merges_execution_helper_wayland_and_cli_capabilities(monkeypatch):
+    from node_agent.core.agent import NodeAgent
+
+    agent = NodeAgent("pi5", "http://127.0.0.1:8000", "tok")
+    monkeypatch.setattr(
+        agent,
+        "_probe_helper_capabilities",
+        lambda: {
+            "wayland": True,
+            "browser": "/usr/bin/google-chrome",
+            "tools": {"wrangler": True, "render": True, "gh": True},
+            "cli_capabilities": [
+                {"cli": "wrangler", "provider": "cloudflare", "status": "unauthenticated", "installation_scope": "execution_helper", "path": "/home/bchbenjamin/.local/bin/wrangler", "version": "4.171.0"},
+            ],
+            "ssd_present": False,
+            "cf_token_file": True,
+        },
+    )
+    status = agent.get_node_status()
+    assert status["desktop_available"] is True
+    assert status["desktop_session"] in ("wayland", "x11")
+    assert status["installed_tools"]["wrangler"] is True
+    assert status["installed_tools"]["render"] is True
+    assert status["cloudflare_token_configured"] is True
+    assert status["cli_capabilities"][0]["installation_scope"] == "execution_helper"

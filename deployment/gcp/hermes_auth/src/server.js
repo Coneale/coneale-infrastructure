@@ -402,11 +402,12 @@ const ownerNavigation='<nav aria-label="Administration">'
   +'</nav>';
 
 async function paiApi(path,method='GET',body=null){
-  if(!approvalBridge?.token)return null;
+  const apiToken = consoleApiToken || approvalBridge?.token;
+  if(!apiToken)return null;
   try{
-    const opts={method,headers:{Authorization:'Bearer '+approvalBridge.token,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(8000)};
+    const opts={method,headers:{Authorization:'Bearer '+apiToken,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(8000)};
     if(body!==null){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}
-    const res=await fetch((approvalBridge.apiBase||'http://127.0.0.1:8000')+path,opts);
+    const res=await fetch((approvalBridge?.apiBase||(testMode&&process.env.PAI_TEST_APPROVAL_API_BASE)||'http://127.0.0.1:8000')+path,opts);
     if(!res.ok)return null;
     return await res.json();
   }catch{return null;}
@@ -514,7 +515,8 @@ async function nodesPage(ctx){
     const m=n.metadata||{};
     const memAvail=m.memory_available_kb?Math.round(m.memory_available_kb/1024)+' MiB':'Unknown';
     const memTot=m.memory_total_kb?Math.round(m.memory_total_kb/1024)+' MiB':(n.ram_mb?n.ram_mb+' MiB':'Unknown');
-    const storage=m.storage_total_mb?m.storage_available_mb+' MiB free / '+m.storage_total_mb+' MiB':'Unknown';
+    const storage=m.storage_total_mb?m.storage_available_mb+' MiB free / '+m.storage_total_mb+' MiB'+(m.low_disk_warning?' (LOW DISK)':''):'Unknown';
+    const desktopLabel=(m.desktop_session||'headless')+(m.desktop_via?' ('+m.desktop_via+')':'');
     const caps=(n.capabilities||[]).join(', ')||'None';
     const tools=m.installed_tools?Object.entries(m.installed_tools).filter(([,v])=>v).map(([k])=>k).join(', ')||'None':'Not reported';
     return '<article class="console-card"><h2>'+escapeHtml(n.node_id)+' '+statusPill(n.status)+'</h2>'
@@ -523,7 +525,7 @@ async function nodesPage(ctx){
       +'<dt>Last heartbeat</dt><dd>'+escapeHtml(n.last_seen||'Never')+'</dd>'
       +'<dt>Memory</dt><dd>'+escapeHtml(memAvail+' free / '+memTot)+'</dd>'
       +'<dt>Storage</dt><dd>'+escapeHtml(storage)+'</dd>'
-      +'<dt>Desktop / Browser</dt><dd>'+escapeHtml((m.desktop_session||'headless')+' · '+(m.browser_binary||'none'))+'</dd>'
+      +'<dt>Desktop / Browser</dt><dd>'+escapeHtml(desktopLabel+' · '+(m.browser_binary||'none'))+'</dd>'
       +'<dt>Capabilities</dt><dd>'+escapeHtml(caps)+'</dd>'
       +'<dt>Detected tools</dt><dd>'+escapeHtml(tools)+'</dd></dl></article>';
   }).join('');
@@ -540,12 +542,12 @@ async function cloudPage(ctx,notice=''){
     +'<p>Last sync: '+escapeHtml(p.last_synced_at||'Not synced yet')+'</p>'
     +(p.missing_permissions?.length?'<p class="hint">Missing permissions: '+escapeHtml(p.missing_permissions.join(', '))+'</p>':'')
     +(p.error?'<p class="hint">'+escapeHtml(p.error)+'</p>':'')
-    +'<form method="post" action="/pi/auth/cloud"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="provider" value="'+escapeHtml(p.provider)+'"><div class="actions"><button class="secondary" name="action" value="sync">Sync inventory</button></div></form></article>').join('');
-  const cliRows=clis.map(c=>'<tr><td>'+escapeHtml(c.cli)+'</td><td>'+escapeHtml(c.provider)+'</td><td>'+statusPill(c.status)+'</td><td class="mono">'+escapeHtml(c.version||'—')+'</td><td class="mono">'+escapeHtml(c.path||'—')+'</td></tr>').join('');
+    +'<form method="post" action="/pi/auth/cloud"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="provider" value="'+escapeHtml(p.provider)+'"><div class="actions"><button class="secondary" name="action" value="sync">Sync inventory</button>'+(p.auth_state==='revoked'?'<button class="secondary" name="action" value="connect">Re-check auth</button>':'<button class="secondary" name="action" value="revoke">Revoke</button>')+'</div></form></article>').join('');
+  const cliRows=clis.map(c=>'<tr><td>'+escapeHtml(c.cli)+'</td><td>'+escapeHtml(c.provider)+'</td><td>'+escapeHtml((c.node_id||'control-plane')+' · '+(c.availability_scope||c.installation_scope||'system'))+'</td><td>'+statusPill(c.status)+'</td><td class="mono">'+escapeHtml(c.version||'—')+'</td><td class="mono">'+escapeHtml(c.path||'—')+'</td></tr>').join('');
   const resRows=resources.slice(0,40).map(r=>'<tr><td>'+escapeHtml(r.provider)+'</td><td>'+escapeHtml(r.resource_type)+'</td><td>'+escapeHtml(r.name)+'</td><td>'+escapeHtml(r.region||'unknown')+'</td><td>'+statusPill(r.health)+'</td></tr>').join('');
   const body=ownerNavigation+(notice?'<p class="admin-feedback" role="status">'+escapeHtml(notice)+'</p>':'')
     +(providers.length?'<section><h2>Cloud providers</h2><div class="console-grid">'+providerCards+'</div></section>':'<p class="empty-state">Cloud inventory unavailable.</p>')
-    +(clis.length?'<section><h2>Native CLI capabilities (Control Plane)</h2><div class="console-table-wrap"><table class="console-table"><thead><tr><th>CLI</th><th>Provider</th><th>Status</th><th>Version</th><th>Path</th></tr></thead><tbody>'+cliRows+'</tbody></table></div></section>':'')
+    +(clis.length?'<section><h2>Native CLI capabilities</h2><div class="console-table-wrap"><table class="console-table"><thead><tr><th>CLI</th><th>Provider</th><th>Node / Scope</th><th>Status</th><th>Version</th><th>Path</th></tr></thead><tbody>'+cliRows+'</tbody></table></div></section>':'')
     +(resources.length?'<section><h2>Central resource inventory ('+resources.length+')</h2><div class="console-table-wrap"><table class="console-table"><thead><tr><th>Provider</th><th>Type</th><th>Name</th><th>Region</th><th>Health</th></tr></thead><tbody>'+resRows+'</tbody></table></div></section>':'<p class="empty-state">No cloud resources synced yet. Run Sync inventory on a connected provider.</p>');
   ownerPage(ctx,{title:'Cloud management',subtitle:'Connected cloud accounts, CLI readiness, and resource inventory.',body});
 }
@@ -604,6 +606,14 @@ router.post('/auth/cloud',async ctx=>{
   if(ctx.request.body?.action==='sync'&&provider){
     const res=await paiApi('/v1/cloud/providers/'+encodeURIComponent(provider)+'/sync','POST');
     return cloudPage(ctx,res?'Synced '+provider+' ('+(res.resources_synced??0)+' resources).':'Cloud sync failed or API unavailable.');
+  }
+  if(ctx.request.body?.action==='connect'&&provider){
+    const res=await paiApi('/v1/cloud/providers/'+encodeURIComponent(provider)+'/connect','POST',{});
+    return cloudPage(ctx,res?'Checked '+provider+' -> '+res.auth_state:'Provider check unavailable.');
+  }
+  if(ctx.request.body?.action==='revoke'&&provider){
+    const res=await paiApi('/v1/cloud/providers/'+encodeURIComponent(provider)+'/revoke','POST');
+    return cloudPage(ctx,res?'Revoked '+provider+' connection.':'Provider revocation unavailable.');
   }
   ctx.redirect('/pi/auth/cloud');ctx.status=303;
 });
@@ -807,6 +817,9 @@ router.post('/auth/connections',async ctx=>{
 // private Telegram callback. Telegram is a complete owner approval and does
 // not prompt for an additional TOTP code.
 const approvalTokenFile = process.env.PAI_APPROVAL_TOKEN_FILE;
+const consoleTokenFile = process.env.PAI_CONSOLE_TOKEN_FILE;
+let consoleApiToken = null;
+if (consoleTokenFile) { try { consoleApiToken = (await readFile(consoleTokenFile, 'utf8')).trim(); } catch { console.warn(JSON.stringify({event:'console_token_unavailable'})); } }
 let approvalBridge = null;
 if(approvalTokenFile) try { approvalBridge = new ApprovalBridge({
   token:(await readFile(approvalTokenFile,'utf8')).trim(),

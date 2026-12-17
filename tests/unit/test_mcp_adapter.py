@@ -69,6 +69,7 @@ def test_official_mcp_server_registers_expected_tools():
         "get_task",
         "get_task_logs",
         "list_tasks",
+        "list_deployments",
         "cancel_task",
         "list_cloud_providers",
         "list_cloud_resources",

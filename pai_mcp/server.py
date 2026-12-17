@@ -165,10 +165,14 @@ def _validate_task_payload(operation: str, payload: dict[str, Any]) -> None:
     if operation not in {"exec", "shell", "service_status", "service_restart"}:
         raise ValueError("operation must be exec, shell, service_status or service_restart")
     max_timeout = max_task_timeout_seconds()
-    if "timeout" in payload:
-        timeout = payload["timeout"]
-        if type(timeout) is not int or not 1 <= timeout <= max_timeout:
-            raise ValueError(f"payload.timeout must be an integer from 1 to {max_timeout} seconds")
+    raw_t = payload.get("timeout")
+    raw_ts = payload.get("timeout_seconds")
+    if raw_t is not None and raw_ts is not None and raw_t != raw_ts:
+        raise ValueError("Conflicting payload.timeout and payload.timeout_seconds")
+    payload_timeout = raw_ts if raw_ts is not None else raw_t
+    if payload_timeout is not None:
+        if type(payload_timeout) is not int or not 1 <= payload_timeout <= max_timeout:
+            raise ValueError(f"payload timeout must be an integer from 1 to {max_timeout} seconds")
     if operation == "exec":
         argv = payload.get("argv")
         if not (
@@ -553,6 +557,12 @@ def list_tasks(
     return _api("GET", f"/v1/tasks?{'&'.join(params)}")
 
 
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def list_deployments(limit: int = 10) -> dict[str, Any]:
+    """List non-sensitive Oracle control-plane and release deployment statuses (requires nodes:read)."""
+    return _api("GET", f"/v1/deployments?limit={max(1, min(int(limit), 50))}")
+
+
 @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
 def cancel_task(task_id: str) -> dict[str, Any]:
     """Request cancellation of a pending, queued, or running task (requires tasks:approve)."""
@@ -722,16 +732,130 @@ def query_context(query: str, limit: int = 10) -> dict[str, Any]:
     return result
 
 
+_TOOL_SCOPE_REQUIREMENTS: dict[str, tuple[str, ...]] = {
+    "list_nodes": ("nodes:read",),
+    "get_node_status": ("nodes:read",),
+    "submit_task": ("terminal:execute",),
+    "browser_start": ("terminal:execute",),
+    "browser_fetch": ("terminal:execute",),
+    "browser_action": ("terminal:execute",),
+    "desktop_action": ("terminal:execute",),
+    "desktop_plan": ("terminal:execute",),
+    "file_action": ("files:read",),
+    "desktop_result": ("terminal:execute",),
+    "list_shared_capabilities": (),
+    "discover_addons": (),
+    "read_shared_skill": ("context:read",),
+    "read_owner_soul": ("context:read",),
+    "get_task": ("terminal:execute",),
+    "get_task_logs": ("terminal:execute",),
+    "list_tasks": ("terminal:execute",),
+    "list_deployments": ("nodes:read",),
+    "cancel_task": ("tasks:approve",),
+    "list_cloud_providers": ("nodes:read",),
+    "list_cloud_resources": ("nodes:read",),
+    "cloud_cli_status": ("nodes:read",),
+    "sync_cloud_provider": ("deploy:execute",),
+    "study_resume": ("terminal:execute", "files:read"),
+    "study_advance": ("terminal:execute", "files:read", "files:write"),
+    "study_review_section": ("terminal:execute", "files:read", "files:write"),
+    "study_list_resources": ("terminal:execute", "files:read"),
+    "study_prepare_sources": ("terminal:execute", "files:read", "files:write"),
+    "study_inspect_sources": ("terminal:execute", "files:read"),
+    "study_extract_figures": ("terminal:execute", "files:read"),
+    "study_extract_office_figure": ("terminal:execute", "files:read", "files:write"),
+    "study_get_generation_packet": ("terminal:execute", "files:read"),
+    "study_submit_section": ("terminal:execute", "files:read", "files:write"),
+    "study_validate_notes": ("terminal:execute", "files:read", "files:write"),
+    "study_package_notes": ("terminal:execute", "files:read", "files:write"),
+    "study_get_job": ("terminal:execute", "files:read"),
+    "study_read_artifact": ("terminal:execute", "files:read"),
+    "study_result": ("terminal:execute", "files:read"),
+    "query_context": ("context:read",),
+    "client_capabilities": (),
+    "read_context_document": ("context:read",),
+    "remember_context": ("context:write",),
+    "save_workflow_checkpoint": ("context:write",),
+    "read_workflow_checkpoint": ("context:read",),
+    "list_integrations": (),
+    "read_integration": ("beeper:read",),
+    "write_integration": ("integrations:write",),
+    "box_health_probe": ("box:execute",),
+    "list_native_conversations": ("sessions:read",),
+    "read_native_conversation": ("sessions:read",),
+}
+
+
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def client_capabilities() -> dict[str, Any]:
-    """Inspect your authenticated identity and scopes. Discover available nodes separately."""
+    """Inspect authenticated identity, granted scopes, tool availability, and placement policy."""
     identity = _api("GET", "/v1/auth/me")
+    scopes = set(identity.get("scopes") or [])
+    client_type = identity.get("client_type")
     tool_names = [tool.name for tool in server._tool_manager.list_tools()]
+    permitted_tools: list[str] = []
+    requires_auth: dict[str, list[str]] = {}
+    for name in tool_names:
+        req = _TOOL_SCOPE_REQUIREMENTS.get(name, ())
+        # read_integration can use beeper:read, box:read, or integrations:read; write_integration uses beeper:write or integrations:write
+        if name == "read_integration":
+            ok = bool(scopes & {"beeper:read", "box:read", "integrations:read"})
+            missing = [] if ok else ["beeper:read|box:read|integrations:read"]
+        elif name == "write_integration":
+            ok = bool(scopes & {"beeper:write", "integrations:write"})
+            missing = [] if ok else ["beeper:write|integrations:write"]
+        else:
+            missing = [s for s in req if s not in scopes]
+            ok = not missing
+        if ok:
+            permitted_tools.append(name)
+        else:
+            requires_auth[name] = missing
+
+    policy_excluded: dict[str, str] = {}
+    if client_type == "external-brain" or "nodes:admin" not in scopes:
+        policy_excluded["admin_exec/package_manage"] = "Requires non-external-brain client with nodes:admin and signed approval"
+    if "deploy:execute" not in scopes:
+        policy_excluded["owner_maintenance"] = "Requires deploy:execute and Telegram approval"
+    if "tasks:approve" not in scopes:
+        policy_excluded["cancel_task"] = "Requires tasks:approve"
+
+    temporarily_unavailable: dict[str, Any] = {"offline_nodes": [], "unready_providers": []}
+    if "nodes:read" in scopes:
+        try:
+            nodes_resp = _api("GET", "/v1/nodes")
+            temporarily_unavailable["offline_nodes"] = [
+                {"node_id": n["node_id"], "status": n.get("status"), "last_seen": n.get("last_seen")}
+                for n in (nodes_resp.get("nodes") or [])
+                if n.get("status") != "online" and n.get("tier") != "control_plane"
+            ]
+        except Exception:
+            pass
+        try:
+            cloud_resp = _api("GET", "/v1/cloud/summary")
+            temporarily_unavailable["unready_providers"] = [
+                {"provider": p["provider"], "auth_state": p.get("auth_state")}
+                for p in (cloud_resp.get("providers") or [])
+                if p.get("auth_state") != "connected"
+            ]
+        except Exception:
+            pass
+
     return {
         **identity,
         "server_tool_count": len(tool_names),
         "server_tools": tool_names,
+        "permitted_tool_count": len(permitted_tools),
+        "permitted_tools": permitted_tools,
+        "requires_additional_authorization": requires_auth,
+        "policy_excluded_tools": policy_excluded,
+        "temporarily_unavailable": temporarily_unavailable,
         "execution_placement": PLACEMENT_POLICY,
+        "connector_sync_guidance": (
+            "If an external client shows only an older cached subset (for example 13 tools and 12 scopes), "
+            "OAuth Reconnect alone reuses the cached connector manifest. Trigger Connector Refresh "
+            "(or recreate the connector) so the client re-reads protected-resource scopes and tools/list."
+        ),
         "owner_policy": (
             "At the start of relevant work, use read_owner_soul if it is exposed by this client; "
             "otherwise use read_context_document(document_id='owner-soul'). Current user intent, "
@@ -809,6 +933,12 @@ async def read_integration(integration: str, tool: str, arguments: dict[str, Any
     if integration.startswith("custom-"):
         return await call_custom_integration(identity,integration,tool,arguments)
     return await call_readonly(integration, tool, arguments, set(identity["scopes"]))
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def list_deployments(limit: int = 10) -> dict[str, Any]:
+    """List non-sensitive Oracle control-plane and release deployment statuses (requires nodes:read)."""
+    return _api("GET", f"/v1/deployments?limit={max(1, min(int(limit), 50))}")
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))

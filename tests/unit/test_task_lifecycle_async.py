@@ -272,5 +272,41 @@ def test_idempotency_offline_queue_filtering_and_pruning(tmp_path, monkeypatch):
             pruned = store.prune_task_history(retention_days=30)
             assert pruned["tasks_deleted"] == 1
             assert store.get_task(claimed_off["task_id"]) is None
+
+            # Nested payload.timeout_seconds honored when top-level timeout_seconds omitted
+            nested = client.post(
+                "/v1/tasks",
+                headers=headers,
+                json={"target_node": "pi5", "operation": "shell", "payload": {"command": "echo hi", "timeout_seconds": 120}},
+            )
+            assert nested.status_code == 202
+            assert nested.json()["timeout_seconds"] == 120
+
+            # Conflicting payload.timeout and payload.timeout_seconds rejected
+            conflict = client.post(
+                "/v1/tasks",
+                headers=headers,
+                json={"target_node": "pi5", "operation": "shell", "payload": {"command": "echo hi", "timeout": 60, "timeout_seconds": 120}},
+            )
+            assert conflict.status_code == 400
+
+            # Scoped deployment visibility returns owner_maintenance without cross-client leakage
+            deploy_token = store.issue_token("deploy-cli", "admin", "owner", {"deploy:execute"})
+            dresp = client.post(
+                "/v1/tasks",
+                headers={"Authorization": f"Bearer {deploy_token}"},
+                json={"target_node": "oracle", "operation": "owner_maintenance", "payload": {"action": "deploy_hermes_control_plane", "release": "a" * 40}},
+            )
+            assert dresp.status_code == 202
+            dtid = dresp.json()["task_id"]
+            # External client cannot read other client's raw task via /v1/tasks/{id}, but CAN inspect /v1/deployments
+            ext_token = store.issue_token("ext-viewer", "external-brain", "owner", {"nodes:read", "terminal:execute"})
+            h_ext = {"Authorization": f"Bearer {ext_token}"}
+            assert client.get(f"/v1/tasks/{dtid}", headers=h_ext).status_code == 403
+            deps = client.get("/v1/deployments", headers=h_ext)
+            assert deps.status_code == 200
+            match = next(d for d in deps.json()["deployments"] if d["task_id"] == dtid)
+            assert match["action"] == "deploy_hermes_control_plane" and match["release"] == "a" * 40
+            assert "client_id" not in match
     finally:
         middleware.token_manager.store = prev

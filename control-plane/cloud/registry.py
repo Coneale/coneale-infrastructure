@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import shutil
+import signal
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -148,23 +149,44 @@ def _run_cli_probe(argv: list[str], env: dict[str, str] | None = None) -> tuple[
         merged_env.update(env)
     merged_env.setdefault("DO_NOT_TRACK", "1")
     merged_env.setdefault("NO_COLOR", "1")
+    proc = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=8,
-            check=False,
+            start_new_session=True,
             env=merged_env,
         )
-        return proc.returncode, (proc.stdout or "").strip()
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        out, _ = proc.communicate(timeout=8)
+        return proc.returncode or 0, (out or "").strip()
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
+        return 127, "CLI probe timed out"
+    except OSError as exc:
         return 127, str(exc)
 
 
-def check_cli_capability(name: str, *, run_auth_check: bool = True) -> dict[str, Any]:
+def _installation_scope(binary: str | None) -> str:
+    if not binary:
+        return "missing"
+    p = str(binary)
+    if p.startswith(("/usr/bin/", "/usr/local/bin/", "/bin/", "/usr/sbin/", "/sbin/")):
+        return "system"
+    return "user_local"
+
+
+def check_cli_capability(name: str, *, run_auth_check: bool = True, scope_override: str | None = None) -> dict[str, Any]:
     """Inspect a cloud CLI without mutating host state or leaking credentials."""
     spec = CLI_SPECS.get(name)
     if not spec:
@@ -176,12 +198,14 @@ def check_cli_capability(name: str, *, run_auth_check: bool = True) -> dict[str,
             "cli": name,
             "provider": spec.provider,
             "status": "missing",
+            "installation_scope": "missing",
             "on_path": False,
             "path": None,
             "version": None,
             "architecture": arch,
             "detail": f"{name} is not installed on this node",
         }
+    install_scope = scope_override or _installation_scope(binary)
     rc, ver_out = _run_cli_probe([binary, *spec.version_args])
     version_line = ver_out.splitlines()[0][:120] if ver_out else None
     if not on_path:
@@ -189,17 +213,19 @@ def check_cli_capability(name: str, *, run_auth_check: bool = True) -> dict[str,
             "cli": name,
             "provider": spec.provider,
             "status": "off_path",
+            "installation_scope": install_scope,
             "on_path": False,
             "path": binary,
             "version": version_line,
             "architecture": arch,
-            "detail": f"{name} found at {binary} but is not on default PATH",
+            "detail": f"{name} found at {binary} ({install_scope}) but is not on default PATH",
         }
     if not run_auth_check:
         return {
             "cli": name,
             "provider": spec.provider,
             "status": "unauthenticated",
+            "installation_scope": install_scope,
             "on_path": True,
             "path": binary,
             "version": version_line,
@@ -211,6 +237,7 @@ def check_cli_capability(name: str, *, run_auth_check: bool = True) -> dict[str,
         "cli": name,
         "provider": spec.provider,
         "status": auth_status,
+        "installation_scope": install_scope,
         "on_path": True,
         "path": binary,
         "version": version_line,
@@ -452,9 +479,29 @@ class CloudflareAdapter(CloudProviderAdapter):
                 else:
                     missing_permissions.append("pages:read")
 
+                workers_resp = client.get(f"/accounts/{account_id}/workers/scripts", headers=headers).json()
+                if workers_resp.get("success"):
+                    capabilities.append("workers:read")
+                    for script in workers_resp.get("result", []):
+                        sname = script.get("id") or script.get("name")
+                        if sname:
+                            resources.append(
+                                {
+                                    "resource_id": f"cf:worker:{sname}",
+                                    "provider": self.provider,
+                                    "resource_type": "worker_script",
+                                    "name": sname,
+                                    "region": "global",
+                                    "health": "healthy",
+                                    "metadata": {"modified_on": script.get("modified_on")},
+                                }
+                            )
+                else:
+                    missing_permissions.append("workers:read")
+
             auth_state = (
                 "insufficient_permissions"
-                if missing_permissions and "pages:read" in missing_permissions
+                if missing_permissions and any(p in missing_permissions for p in ("pages:read", "workers:read"))
                 else "connected"
             )
             return CloudSyncResult(
@@ -483,8 +530,21 @@ class CloudflareAdapter(CloudProviderAdapter):
                 client.close()
 
     def execute_operation(
-        self, operation: str, arguments: dict[str, Any], config: dict[str, Any] | None = None
+        self,
+        operation: str,
+        arguments: dict[str, Any],
+        config: dict[str, Any] | None = None,
+        http_client: httpx.Client | None = None,
     ) -> dict[str, Any]:
+        if operation == "discover":
+            res = self.sync(config, http_client=http_client)
+            return {
+                "provider": self.provider,
+                "operation": operation,
+                "status": res.auth_state,
+                "resources": res.resources,
+                "error": res.error,
+            }
         if operation != "deploy_pages":
             return super().execute_operation(operation, arguments, config)
         project_name = str(arguments.get("project_name", "")).strip()
@@ -553,9 +613,17 @@ class GitHubAdapter(CloudProviderAdapter):
     supports_live_sync = True
     supported_operations = ("status", "discover", "repo_list", "workflow_runs")
 
-    def detect_auth_state(self, config: dict[str, Any] | None = None) -> tuple[str, str]:
+    def detect_auth_state(self, config: dict[str, Any] | None = None, *, run_cli_probe: bool = False) -> tuple[str, str]:
         if config and config.get("auth_state") == "revoked":
             return "revoked", "GitHub connection revoked"
+        if os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"):
+            return "connected", "GitHub token environment variable configured"
+        hosts_file = Path("~/.config/gh/hosts.yml").expanduser()
+        if hosts_file.is_file():
+            return "connected", f"GitHub CLI hosts configuration present at {hosts_file}"
+        if not run_cli_probe:
+            binary, _ = _find_cli_binary(CLI_SPECS["gh"])
+            return ("authorization_required", "GitHub CLI present; run sync or login check" if binary else "GitHub CLI not installed")
         cli = check_cli_capability("gh")
         if cli["status"] == "operational":
             return "connected", cli["detail"]
@@ -564,7 +632,7 @@ class GitHubAdapter(CloudProviderAdapter):
         return "insufficient_permissions", cli["detail"]
 
     def sync(self, config: dict[str, Any] | None = None) -> CloudSyncResult:
-        state, detail = self.detect_auth_state(config)
+        state, detail = self.detect_auth_state(config, run_cli_probe=True)
         if state != "connected":
             return CloudSyncResult(provider=self.provider, auth_state=state, error=detail)
         rc, user_out = _run_cli_probe(["gh", "api", "user", "--jq", ".login"])
@@ -614,13 +682,27 @@ class RenderAdapter(CloudProviderAdapter):
         if os.environ.get("RENDER_API_KEY", "").strip():
             return os.environ["RENDER_API_KEY"].strip()
         path = Path((config or {}).get("credential_path") or "~/.config/coneale/render-api.key").expanduser()
-        return _read_secret_file(path)
+        key = _read_secret_file(path)
+        if key:
+            return key
+        cli_yaml = Path("~/.render/cli.yaml").expanduser()
+        raw_yaml = _read_secret_file(cli_yaml)
+        if raw_yaml:
+            for line in raw_yaml.splitlines():
+                stripped = line.strip()
+                if stripped.startswith(("api_key:", "apiKey:", "key:")):
+                    candidate = stripped.split(":", 1)[1].strip().strip("\"'")
+                    if candidate:
+                        return candidate
+        return ""
 
-    def detect_auth_state(self, config: dict[str, Any] | None = None) -> tuple[str, str]:
+    def detect_auth_state(self, config: dict[str, Any] | None = None, *, run_cli_probe: bool = False) -> tuple[str, str]:
         if config and config.get("auth_state") == "revoked":
             return "revoked", "Render connection revoked"
         if self._api_key(config):
             return "connected", "Render API key configured"
+        if not run_cli_probe:
+            return "authorization_required", "Render CLI/API requires `render login` or scoped RENDER_API_KEY"
         cli = check_cli_capability("render")
         if cli["status"] == "operational":
             return "connected", cli["detail"]
@@ -675,67 +757,84 @@ class RenderAdapter(CloudProviderAdapter):
                 client.close()
 
     def execute_operation(
-        self, operation: str, arguments: dict[str, Any], config: dict[str, Any] | None = None
+        self,
+        operation: str,
+        arguments: dict[str, Any],
+        config: dict[str, Any] | None = None,
+        http_client: httpx.Client | None = None,
     ) -> dict[str, Any]:
-        if operation != "deploy_pages":
+        if operation == "discover":
+            res = self.sync(config, http_client=http_client)
+            return {
+                "provider": self.provider,
+                "operation": operation,
+                "status": res.auth_state,
+                "resources": res.resources,
+                "error": res.error,
+            }
+        if operation not in ("service_logs", "deploy", "rollback"):
             return super().execute_operation(operation, arguments, config)
-        project_name = str(arguments.get("project_name", "")).strip()
-        directory = str(arguments.get("directory", "")).strip()
-        branch = str(arguments.get("branch", "main")).strip() or "main"
-        if not project_name or not directory:
-            raise ValueError("deploy_pages requires project_name and directory")
-        dir_path = Path(directory).expanduser().resolve()
-        if not dir_path.is_dir():
-            raise ValueError(f"Deployment directory does not exist: {directory}")
-        cli = check_cli_capability("wrangler")
-        token = self._resolve_token(config)
-        if cli["status"] != "operational" and not token:
+        service_id = str(arguments.get("service_id", "")).strip()
+        if not service_id:
+            raise ValueError(f"{operation} requires service_id")
+        key = self._api_key(config)
+        if not key:
             return {
                 "provider": self.provider,
                 "operation": operation,
                 "status": "authorization_required",
-                "error": "Cloudflare Pages deployment requires authenticated wrangler or a Pages-scoped CLOUDFLARE_API_TOKEN",
+                "error": "Render operation requires `render login` or scoped RENDER_API_KEY",
             }
-        binary = cli["path"] or shutil.which("wrangler")
-        if not binary:
+        owns_client = http_client is None
+        client = http_client or httpx.Client(
+            base_url="https://api.render.com/v1",
+            timeout=httpx.Timeout(20.0, connect=5.0),
+            trust_env=False,
+        )
+        headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+        try:
+            if operation == "service_logs":
+                resp = client.get(f"/services/{service_id}/logs?limit=100", headers=headers)
+            elif operation == "deploy":
+                resp = client.post(
+                    f"/services/{service_id}/deploys",
+                    headers=headers,
+                    json={"clearCache": "do_not_clear"},
+                )
+            else:
+                deploy_id = str(arguments.get("deploy_id", "")).strip()
+                if not deploy_id:
+                    raise ValueError("rollback requires deploy_id")
+                resp = client.post(
+                    f"/services/{service_id}/deploys",
+                    headers=headers,
+                    json={"deployId": deploy_id},
+                )
+            if resp.status_code in (401, 403):
+                return {
+                    "provider": self.provider,
+                    "operation": operation,
+                    "status": "expired" if resp.status_code == 401 else "insufficient_permissions",
+                    "error": f"Render API returned HTTP {resp.status_code}",
+                }
+            resp.raise_for_status()
             return {
                 "provider": self.provider,
                 "operation": operation,
-                "status": "missing_cli",
-                "error": "wrangler CLI is not installed",
+                "status": "succeeded",
+                "service_id": service_id,
+                "data": resp.json() if resp.content else {},
             }
-        env = dict(os.environ)
-        if token:
-            env["CLOUDFLARE_API_TOKEN"] = token
-        elif Path("~/.config/.wrangler").expanduser().is_dir():
-            env["XDG_CONFIG_HOME"] = str(Path("~/.config").expanduser())
-        proc = subprocess.run(
-            [binary, "pages", "deploy", str(dir_path), "--project-name", project_name, "--branch", branch],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=300,
-            check=False,
-            env=env,
-        )
-        out = (proc.stdout or "")[-4000:]
-        if proc.returncode != 0:
+        except httpx.HTTPError as exc:
             return {
                 "provider": self.provider,
                 "operation": operation,
                 "status": "failed",
-                "returncode": proc.returncode,
-                "output": out,
+                "error": f"Render API error: {type(exc).__name__}",
             }
-        return {
-            "provider": self.provider,
-            "operation": operation,
-            "status": "succeeded",
-            "returncode": 0,
-            "project_name": project_name,
-            "output": out,
-        }
+        finally:
+            if owns_client:
+                client.close()
 
 
 class _CLIBackedProviderAdapter(CloudProviderAdapter):
@@ -745,13 +844,18 @@ class _CLIBackedProviderAdapter(CloudProviderAdapter):
         self.cli_name = cli_name
         self.config_paths = config_paths
 
-    def detect_auth_state(self, config: dict[str, Any] | None = None) -> tuple[str, str]:
+    def detect_auth_state(self, config: dict[str, Any] | None = None, *, run_cli_probe: bool = False) -> tuple[str, str]:
         if config and config.get("auth_state") == "revoked":
             return "revoked", f"{self.display_name} connection revoked"
         for raw_path in self.config_paths:
             p = Path(raw_path).expanduser()
             if p.exists():
                 return "connected", f"{self.display_name} configuration present at {p}"
+        if not run_cli_probe:
+            binary, _ = _find_cli_binary(CLI_SPECS[self.cli_name])
+            if binary:
+                return "authorization_required", f"{self.cli_name} installed at {binary}; authentication required"
+            return "not_connected", f"{self.cli_name} is not installed"
         cli = check_cli_capability(self.cli_name)
         if cli["status"] == "operational":
             return "connected", cli["detail"]

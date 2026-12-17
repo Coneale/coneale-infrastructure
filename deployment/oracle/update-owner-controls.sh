@@ -58,6 +58,7 @@ apienv=/etc/personal-ai/api.env
 mcpenv=/etc/personal-ai/mcp.env
 maintenanceenv=/etc/personal-ai/maintenance-executor.env
 approvalfile=/etc/hermes-auth/approval-api-token
+consolefile=/etc/hermes-auth/console-api-token
 botfile=/etc/hermes-auth/approval-telegram-token
 node=/opt/node-v24.22.3-linux-x64/bin/node
 [[ -x "$node" && -x "$api/.venv/bin/python" && -f "$authenv" && -f "$apienv" ]]
@@ -216,7 +217,7 @@ systemctl is-active --quiet coneale-maintenance-executor.service && executor_was
 systemctl is-enabled --quiet coneale-maintenance-executor.service && executor_was_enabled=1 || true
 backup=$(mktemp -d /var/backups/hermes-owner-controls.XXXXXX)
 chmod 700 "$backup"
-paths=("$authenv" "$apienv" "$approvalfile" "$botfile" /usr/local/libexec/coneale-maintenance-executor.py /etc/systemd/system/coneale-maintenance-executor.service)
+paths=("$authenv" "$apienv" "$approvalfile" "$consolefile" "$botfile" /usr/local/libexec/coneale-maintenance-executor.py /etc/systemd/system/coneale-maintenance-executor.service)
 paths+=("$maintenanceenv" "$mcpenv" /etc/hermes-auth/mcp-registry-key /etc/hermes-auth/mcp-registry-broker-token /etc/personal-ai/mcp-registry-broker-token)
 paths+=(/var/lib/hermes-auth/coneale-mcp-registry.enc)
 paths+=(/usr/local/libexec/coneale-sync-owner-soul.py /etc/systemd/system/coneale-owner-soul-sync.service /etc/systemd/system/coneale-owner-soul-sync.path /etc/systemd/system/personal-ai-mcp.service /var/lib/pai-mcp/owner/SOUL.md)
@@ -406,6 +407,30 @@ if [[ "$reuse_approval" == 0 ]]; then
  install -o root -g hermes-auth -m 0640 "$backup/new-api-token" "$approvalfile"
  rm -f "$backup/new-api-token"
 fi
+reuse_console=0
+if [[ -e "$consolefile" ]]; then
+ [[ -f "$consolefile" && ! -L "$consolefile" && $(stat -c '%u:%g:%a' "$consolefile") == "0:$(getent group hermes-auth | cut -d: -f3):640" ]] || { echo 'Existing console credential file has unsafe ownership or permissions; stop for owner review.' >&2; false; }
+ if python3 - "$consolefile" <<'PY'
+import json,pathlib,sys,urllib.request
+try:
+    token=pathlib.Path(sys.argv[1]).read_text().strip()
+    req=urllib.request.Request("http://127.0.0.1:8000/v1/auth/me",headers={"Authorization":"Bearer "+token})
+    with urllib.request.urlopen(req,timeout=6) as r: data=json.load(r)
+    if not str(data.get("client_id","")).startswith("owner-console-") or data.get("client_type")=="external-brain" or not {"nodes:read","nodes:admin","tasks:approve","deploy:execute"} <= set(data.get("scopes",[])):
+        raise ValueError()
+except Exception:
+    raise SystemExit(1)
+PY
+ then reuse_console=1; fi
+fi
+if [[ "$reuse_console" == 0 ]]; then
+ console_client="owner-console-$(date -u +%Y%m%dT%H%M%S)-$$"
+ runuser -u pai-api -- env PAI_DB_PATH="$db" PYTHONPATH="$api" "$api/.venv/bin/python" -m personal_ai_api.cli issue-token \
+  --client-id "$console_client" --client-type admin --user owner --scopes nodes:read,nodes:admin,tasks:approve,deploy:execute > "$backup/new-console-token"
+ [[ -s "$backup/new-console-token" ]]
+ install -o root -g hermes-auth -m 0640 "$backup/new-console-token" "$consolefile"
+ rm -f "$backup/new-console-token"
+fi
 # Independent custom MCP registry credentials; never reuse OAuth or approval tokens.
 # The existing private registry must remain decryptable across releases.
 python3 - <<'PYREGISTRY'
@@ -505,6 +530,7 @@ def update(name,values):
         if os.path.exists(tmp):os.unlink(tmp)
 update(sys.argv[1],{
  "PAI_APPROVAL_TOKEN_FILE":"/etc/hermes-auth/approval-api-token",
+ "PAI_CONSOLE_TOKEN_FILE":"/etc/hermes-auth/console-api-token",
  "PAI_APPROVAL_TELEGRAM_BOT_TOKEN_FILE":"/etc/hermes-auth/approval-telegram-token",
  "PAI_APPROVAL_TELEGRAM_OWNER_CHAT":sys.argv[3],
  "PAI_APPROVAL_STATE_FILE":"",

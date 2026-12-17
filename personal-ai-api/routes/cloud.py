@@ -36,13 +36,42 @@ class CloudOperationBody(BaseModel):
     confirmed: bool = False
 
 
+def _worker_provider_hint(provider: str, store) -> tuple[str, str] | None:
+    """Inspect online worker heartbeat metadata for provider CLI/token readiness."""
+    for node in store.list_nodes():
+        if node.get("status") != "online":
+            continue
+        meta = node.get("metadata") or {}
+        nid = node["node_id"]
+        if provider == "cloudflare" and meta.get("cloudflare_token_configured"):
+            return (
+                "authorization_required",
+                f"Worker {nid} has user-local Cloudflare token; configure scoped API token or Wrangler session for control-plane sync",
+            )
+        for item in meta.get("cli_capabilities") or []:
+            if not isinstance(item, dict) or item.get("provider") != provider:
+                continue
+            st = item.get("status")
+            if st == "operational":
+                return "connected", f"CLI operational via worker {nid} ({item.get('installation_scope', 'execution_helper')})"
+            if st == "insufficient_permissions":
+                return "insufficient_permissions", f"CLI on worker {nid} has insufficient permissions"
+            if st == "unauthenticated":
+                return "authorization_required", f"CLI installed on worker {nid} ({item.get('installation_scope', 'user_local')}) but unauthenticated"
+    return None
+
+
 def _ensure_provider_seeded(provider: str) -> dict[str, Any]:
     store = get_store()
     existing = store.get_cloud_provider(provider)
-    if existing:
+    if existing and (existing.get("auth_state") == "revoked" or existing.get("last_synced_at")):
         return existing
     adapter = get_adapter(provider)
     state, detail = adapter.detect_auth_state()
+    if state in ("not_connected", "not_configured", "authorization_required"):
+        hint = _worker_provider_hint(provider, store)
+        if hint and (state in ("not_connected", "not_configured") or hint[0] == "connected"):
+            state, detail = hint
     return store.upsert_cloud_provider(
         {
             "provider": adapter.provider,
@@ -65,8 +94,48 @@ def get_cloud_cli_status(
     run_auth_check: bool = True,
     client: dict = Depends(require_scope("nodes:read")),
 ):
-    clis = check_cli_capabilities(run_auth_check=run_auth_check)
-    return {"clis": clis, "count": len(clis)}
+    control_plane_clis = [
+        {**entry, "node_id": "control-plane", "availability_scope": entry.get("installation_scope", "system")}
+        for entry in check_cli_capabilities(run_auth_check=run_auth_check)
+    ]
+    worker_clis: dict[str, list[dict[str, Any]]] = {}
+    best_by_cli: dict[str, dict[str, Any]] = {entry["cli"]: entry for entry in control_plane_clis}
+    rank = {"operational": 5, "insufficient_permissions": 4, "unauthenticated": 3, "off_path": 2, "unavailable": 1, "missing": 0}
+    for node in get_store().list_nodes():
+        if node.get("status") != "online":
+            continue
+        meta = node.get("metadata") or {}
+        reported = meta.get("cli_capabilities") or []
+        if not isinstance(reported, list) or not reported:
+            continue
+        nid = node["node_id"]
+        normalized: list[dict[str, Any]] = []
+        for row in reported:
+            if not isinstance(row, dict) or not row.get("cli"):
+                continue
+            item = {
+                **row,
+                "node_id": nid,
+                "availability_scope": row.get("installation_scope") or "execution_helper",
+            }
+            normalized.append(item)
+            name = item["cli"]
+            cur = best_by_cli.get(name)
+            cur_rank = rank.get(cur.get("status", ""), 0) if cur else -1
+            new_rank = rank.get(item.get("status", ""), 0)
+            if cur is None or new_rank > cur_rank or (
+                new_rank == cur_rank and new_rank > 0 and cur.get("node_id") == "control-plane"
+            ):
+                best_by_cli[name] = item
+        if normalized:
+            worker_clis[nid] = normalized
+    clis = list(best_by_cli.values())
+    return {
+        "clis": clis,
+        "count": len(clis),
+        "control_plane_clis": control_plane_clis,
+        "worker_clis": worker_clis,
+    }
 
 
 @router.get("/cloud/resources")
