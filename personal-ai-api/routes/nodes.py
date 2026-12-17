@@ -10,7 +10,14 @@ from pydantic import BaseModel, Field, model_validator
 
 from control_plane.audit.logger import AuditLogger
 from control_plane.storage import get_store
-from control_plane.execution_placement import is_control_plane_node, placement_info, PLACEMENT_ERROR, online_execution_nodes, NO_WORKERS
+from control_plane.execution_placement import (
+    is_control_plane_node,
+    placement_info,
+    PLACEMENT_ERROR,
+    online_execution_nodes,
+    NO_WORKERS,
+    explain_worker_placement,
+)
 
 from ..auth.middleware import require_scope
 
@@ -72,6 +79,126 @@ def list_nodes(client: dict = Depends(require_scope("nodes:read"))):
     return {"nodes": nodes, "online_execution_nodes": [n["node_id"] for n in online],
             "execution_status": "ready" if online else "no_execution_nodes_online",
             "message": None if online else NO_WORKERS}
+
+
+@router.get("/nodes/placement-preview")
+def placement_preview(
+    target_node: str = "auto",
+    required_capabilities: str | None = None,
+    required_tools: str | None = None,
+    preferred_node: str | None = None,
+    architecture: str | None = None,
+    os_name: str | None = None,
+    min_ram_mb: int = 0,
+    min_storage_mb: int = 0,
+    require_browser: bool = False,
+    require_desktop: bool = False,
+    client: dict = Depends(require_scope("nodes:read")),
+):
+    caps = [c.strip() for c in (required_capabilities or "").split(",") if c.strip()]
+    tools = [t.strip() for t in (required_tools or "").split(",") if t.strip()]
+    return explain_worker_placement(
+        get_store().list_nodes(),
+        target_node=target_node,
+        required_capabilities=caps,
+        required_tools=tools,
+        preferred_node=preferred_node,
+        architecture=architecture,
+        os_name=os_name,
+        min_ram_mb=max(0, int(min_ram_mb)),
+        min_storage_mb=max(0, int(min_storage_mb)),
+        require_browser=require_browser,
+        require_desktop=require_desktop,
+    )
+
+
+@router.get("/diagnostics")
+def control_plane_diagnostics(client: dict = Depends(require_scope("nodes:read"))):
+    """Return structured, non-secret diagnostics across workers, CLIs, providers, and tasks."""
+    store = get_store()
+    nodes = store.list_nodes()
+    providers = store.list_cloud_providers()
+    recent_tasks = store.list_tasks(limit=40)
+    findings: list[dict[str, Any]] = []
+
+    for node in nodes:
+        nid = node["node_id"]
+        meta = node.get("metadata") or {}
+        if node.get("status") != "online":
+            findings.append({
+                "category": "worker_offline",
+                "component": nid,
+                "severity": "warn" if nid != "pi5" else "warning",
+                "detail": f"Worker '{nid}' is offline (last heartbeat {node.get('last_seen') or 'never'})",
+            })
+        if meta.get("low_disk_warning"):
+            findings.append({
+                "category": "insufficient_resources",
+                "component": nid,
+                "severity": "warning",
+                "detail": f"Worker '{nid}' reported low root storage ({meta.get('storage_available_mb')} MiB free)",
+            })
+        for cli in meta.get("cli_capabilities") or []:
+            if not isinstance(cli, dict):
+                continue
+            st = cli.get("status")
+            if st == "runtime_incompatible":
+                findings.append({
+                    "category": "runtime_incompatible",
+                    "component": f"{nid}:{cli.get('cli')}",
+                    "severity": "warning",
+                    "detail": cli.get("detail") or f"{cli.get('cli')} runtime incompatible on {nid}",
+                })
+            elif st == "insufficient_permissions":
+                findings.append({
+                    "category": "insufficient_permissions",
+                    "component": f"{nid}:{cli.get('cli')}",
+                    "severity": "warning",
+                    "detail": cli.get("detail") or f"{cli.get('cli')} lacks required permissions",
+                })
+
+    for prov in providers:
+        st = prov.get("auth_state")
+        if st in {"authorization_required", "expired", "insufficient_permissions", "unavailable"}:
+            findings.append({
+                "category": "provider_auth_required" if st in {"authorization_required", "expired"} else ("insufficient_permissions" if st == "insufficient_permissions" else "integration_degraded"),
+                "component": f"cloud:{prov['provider']}",
+                "severity": "warning",
+                "detail": prov.get("error") or f"{prov['provider']} is {st}",
+            })
+
+    for task in recent_tasks:
+        st = task.get("status")
+        if st in {"failed", "timed_out", "interrupted"}:
+            findings.append({
+                "category": "request_timed_out" if st == "timed_out" else "task_failure",
+                "component": f"{task.get('target_node')}:{task.get('operation')}",
+                "correlation_id": task.get("task_id"),
+                "severity": "error",
+                "detail": task.get("error") or f"Task ended in state {st}",
+            })
+
+    online_workers = [n["node_id"] for n in online_execution_nodes(nodes)]
+    return {
+        "control_plane": "oracle",
+        "workers_online": online_workers,
+        "workers_total": len([n for n in nodes if not is_control_plane_node(n)]),
+        "finding_count": len(findings),
+        "findings": findings[:50],
+    }
+
+
+@router.get("/audit")
+def list_audit_events(limit: int = 40, client: dict = Depends(require_scope("nodes:admin"))):
+    limit = max(1, min(int(limit), 100))
+    with get_store().connect() as db:
+        rows = db.execute(
+            "SELECT event_id, timestamp, client_id, user_identity, target_node, operation, "
+            "target_resource AS resource, approval_status, result AS outcome "
+            "FROM audit_events ORDER BY seq DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return {"events": [dict(r) for r in rows], "count": len(rows)}
 
 
 @router.get("/nodes/{node_id}")

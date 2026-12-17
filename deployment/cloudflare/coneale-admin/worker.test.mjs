@@ -48,10 +48,13 @@ test('provider authorization redirect is accepted only for the exact owner creat
 });
 
 test('admin ingress allows redesigned console sections',async()=>{
- const fake=async(url)=>new Response('ok:'+new URL(url).pathname,{status:200});
- for(const path of ['/pi/auth/overview','/pi/auth/nodes','/pi/auth/cloud','/pi/auth/tasks','/pi/auth/browser','/pi/auth/gateway','/pi/auth/settings']){
+ const fake=async(url)=>new Response('ok:'+new URL(url).pathname+new URL(url).search,{status:200});
+ for(const path of ['/pi/auth/overview','/pi/auth/nodes','/pi/auth/cloud','/pi/auth/tasks','/pi/auth/workflows','/pi/auth/skills','/pi/auth/browser','/pi/auth/gateway','/pi/auth/settings']){
   const res=await handle(new Request(origin+path,{headers:{cookie:'__Host-hermes-grant-admin=fixture'}}),fake);
   assert.equal(res.status,200);
   assert.equal(await res.text(),'ok:'+path);
  }
+ const taskDetail=await handle(new Request(origin+'/pi/auth/tasks?task_id=task_0123456789abcdef01234567',{headers:{cookie:'__Host-hermes-grant-admin=fixture'}}),fake);
+ assert.equal(taskDetail.status,200);
+ assert.equal(await taskDetail.text(),'ok:/pi/auth/tasks?task_id=task_0123456789abcdef01234567');
 });

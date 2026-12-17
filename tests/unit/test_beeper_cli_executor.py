@@ -171,3 +171,85 @@ def test_idempotency_record_does_not_store_message_body(monkeypatch, tmp_path):
     args["text"] = "different body"
     with pytest.raises(m.RequestError, match="different content"):
         m._begin_idempotent("send_message", args)
+
+
+def test_desktop_rest_adapter_avoids_slow_chats_search_and_maps_errors(monkeypatch, tmp_path):
+    target_dir = tmp_path / ".beeper" / "targets"
+    target_dir.mkdir(parents=True)
+    (target_dir / f"{m.TARGET}.json").write_text(
+        json.dumps({"baseURL": "http://127.0.0.1:23374", "auth": {"accessToken": "tok-synth"}})
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    requested_paths = []
+
+    class FakeResp:
+        def __init__(self, payload, status=200):
+            self.status = status
+            self._raw = json.dumps(payload).encode() if isinstance(payload, (dict, list)) else b""
+
+        def read(self, _n=-1):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=15):
+        url = req.full_url
+        requested_paths.append(url)
+        if url.endswith("/health"):
+            return FakeResp(b"")
+        if url.endswith("/v1/accounts"):
+            return FakeResp([{"accountID": "whatsapp.123", "network": "WhatsApp"}])
+        if "/v1/chats?" in url:
+            return FakeResp({
+                "items": [
+                    {
+                        "id": "!chat-1:beeper.local",
+                        "title": "Compiler Study Group",
+                        "participants": {"items": [{"fullName": "Alice"}]},
+                    }
+                ],
+                "hasMore": False,
+                "oldestCursor": "c1",
+                "newestCursor": "c2",
+            })
+        if "/v1/chats/%21chat-1%3Abeeper.local/messages" in url:
+            return FakeResp({
+                "items": [{"id": "m2", "sortKey": "200"}, {"id": "m1", "sortKey": "100"}],
+                "hasMore": True,
+                "oldestCursor": "100",
+                "newestCursor": "200",
+            })
+        if "/v1/messages/search" in url:
+            return FakeResp({"items": [{"id": "m9"}], "hasMore": False})
+        raise AssertionError(f"Unexpected REST path {url}")
+
+    monkeypatch.setattr(m.urllib.request, "urlopen", fake_urlopen)
+
+    probe = m.execute("health_probe", {})
+    assert probe["status"] == "connected_operational" and probe["account_count"] == 1
+
+    chats = m.execute("search_chats", {"query": "compiler", "limit": 5})
+    assert len(chats["result"]["data"]) == 1
+    assert not any("/v1/chats/search" in p for p in requested_paths)
+
+    msgs = m.execute("list_messages", {"chat_id": "!chat-1:beeper.local", "limit": 2, "before_cursor": "250"})
+    assert msgs["oldest_cursor"] == "100" and msgs["newest_cursor"] == "200"
+
+    search_res = m.execute("search_messages", {"query": "exam", "account": "whatsapp", "limit": 5})
+    assert len(search_res["result"]["data"]) == 1
+    assert any("accountIDs=whatsapp.123" in p for p in requested_paths)
+
+    import urllib.error
+    monkeypatch.setattr(
+        m.urllib.request,
+        "urlopen",
+        lambda req, timeout=15: (_ for _ in ()).throw(urllib.error.HTTPError(req.full_url, 429, "Too Many", {}, None)),
+    )
+    with pytest.raises(m.RequestError) as err:
+        m.execute("get_accounts", {})
+    assert err.value.code == "rate_limited"

@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import random
 import subprocess
+import threading
+import time
 import httpx
 from typing import Any
 from mcp import ClientSession
@@ -27,11 +32,211 @@ _BEEPER_EXECUTOR_MAX = 10 * 1024 * 1024
 _BEEPER_READ_TIMEOUT_TOOLS = _BEEPER_READ_TOOLS
 _BEEPER_SSH_TIMEOUT_SECONDS = 90
 _BEEPER_QUICK_TIMEOUT_SECONDS = 70
+_BEEPER_PROBE_TIMEOUT_SECONDS = 15
+_BEEPER_PROBE_CACHE_TTL_SECONDS = 30.0
+_BEEPER_MAX_CONCURRENCY = 2
+_BEEPER_SEMAPHORE = threading.BoundedSemaphore(_BEEPER_MAX_CONCURRENCY)
+_BEEPER_METRICS_LOCK = threading.Lock()
+_BEEPER_METRICS: dict[str, Any] = {
+    "state": "unknown",
+    "last_checked_at": None,
+    "last_probe_monotonic": 0.0,
+    "last_latency_ms": None,
+    "recent_latencies_ms": deque(maxlen=20),
+    "recent_outcomes": deque(maxlen=20),
+    "last_error_code": None,
+    "last_error": None,
+    "account_count": None,
+}
 
 BOX_PROBES = frozenset({"hostname", "uptime", "uname -m", "free -m"})
 
 
-def available_integrations(scopes: set[str]) -> dict[str, Any]:
+def _record_beeper_metric(
+    *,
+    ok: bool,
+    latency_ms: float,
+    error_code: str | None = None,
+    error_message: str | None = None,
+    account_count: int | None = None,
+) -> None:
+    with _BEEPER_METRICS_LOCK:
+        _BEEPER_METRICS["last_checked_at"] = datetime.now(timezone.utc).isoformat()
+        _BEEPER_METRICS["last_latency_ms"] = round(latency_ms, 2)
+        _BEEPER_METRICS["recent_latencies_ms"].append(round(latency_ms, 2))
+        _BEEPER_METRICS["recent_outcomes"].append(bool(ok))
+        if account_count is not None:
+            _BEEPER_METRICS["account_count"] = account_count
+        if ok:
+            _BEEPER_METRICS["last_error_code"] = None
+            _BEEPER_METRICS["last_error"] = None
+            _BEEPER_METRICS["state"] = (
+                "connected_degraded" if latency_ms >= 5000.0 else "connected_operational"
+            )
+        else:
+            _BEEPER_METRICS["last_error_code"] = error_code or "unavailable"
+            _BEEPER_METRICS["last_error"] = error_message
+            _BEEPER_METRICS["state"] = {
+                "unauthorized": "authentication_required",
+                "timeout": "timed_out",
+                "rate_limited": "rate_limited",
+                "unavailable": "unreachable",
+                "upstream_sync_delayed": "upstream_sync_delayed",
+            }.get(error_code or "", "connected_degraded")
+
+
+def _beeper_telemetry_snapshot() -> dict[str, Any]:
+    with _BEEPER_METRICS_LOCK:
+        latencies = list(_BEEPER_METRICS["recent_latencies_ms"])
+        outcomes = list(_BEEPER_METRICS["recent_outcomes"])
+        error_rate = (
+            round(sum(1 for ok in outcomes if not ok) / len(outcomes), 3)
+            if outcomes
+            else None
+        )
+        avg_latency = round(sum(latencies) / len(latencies), 2) if latencies else None
+        return {
+            "state": _BEEPER_METRICS["state"],
+            "last_checked_at": _BEEPER_METRICS["last_checked_at"],
+            "last_latency_ms": _BEEPER_METRICS["last_latency_ms"],
+            "avg_latency_ms": avg_latency,
+            "recent_error_rate": error_rate,
+            "recent_sample_count": len(outcomes),
+            "last_error_code": _BEEPER_METRICS["last_error_code"],
+            "last_error": _BEEPER_METRICS["last_error"],
+            "account_count": _BEEPER_METRICS["account_count"],
+        }
+
+
+def _beeper_ssh_call(tool: str, arguments: dict[str, Any], *, timeout_seconds: int) -> dict[str, Any]:
+    from integrations.beeper.cli_executor import RequestError
+    encoded = json.dumps({"tool": tool, "arguments": arguments}, ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8")
+    if len(encoded) > _BEEPER_EXECUTOR_MAX:
+        raise ValueError("Beeper request exceeds the transfer limit")
+    if not _beeper_executor_ready():
+        raise RuntimeError("Oracle Beeper CLI executor is not installed")
+    argv = ["/usr/bin/ssh", "-T", "-p", "22", "-i", str(_BEEPER_KEY),
+            "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
+            "-o", "UserKnownHostsFile=" + str(_BEEPER_KNOWN_HOSTS),
+            _BEEPER_DESTINATION]
+    acquired = _BEEPER_SEMAPHORE.acquire(timeout=timeout_seconds)
+    if not acquired:
+        raise RequestError("rate_limited", "Beeper executor concurrency limit reached")
+    t0 = time.monotonic()
+    try:
+        result = subprocess.run(argv, input=encoded, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL,
+                                timeout=timeout_seconds,
+                                check=False,
+                                env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8"})
+    except subprocess.TimeoutExpired:
+        _record_beeper_metric(
+            ok=False,
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+            error_code="timeout",
+            error_message="Oracle Beeper operation timed out",
+        )
+        raise RuntimeError("Oracle Beeper operation timed out") from None
+    except OSError:
+        _record_beeper_metric(
+            ok=False,
+            latency_ms=(time.monotonic() - t0) * 1000.0,
+            error_code="unavailable",
+            error_message="Oracle Beeper executor could not be started",
+        )
+        raise RuntimeError("Oracle Beeper executor could not be started") from None
+    finally:
+        _BEEPER_SEMAPHORE.release()
+
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    if result.returncode or len(result.stdout) > _BEEPER_EXECUTOR_MAX:
+        _record_beeper_metric(
+            ok=False,
+            latency_ms=elapsed_ms,
+            error_code="unavailable",
+            error_message="Oracle Beeper executor is unavailable",
+        )
+        raise RuntimeError("Oracle Beeper executor is unavailable")
+    try:
+        response = json.loads(result.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        _record_beeper_metric(
+            ok=False,
+            latency_ms=elapsed_ms,
+            error_code="unavailable",
+            error_message="Oracle Beeper executor returned invalid JSON",
+        )
+        raise RuntimeError("Oracle Beeper executor returned invalid JSON") from None
+    if not isinstance(response, dict) or response.get("ok") is not True:
+        error = response.get("error", {}) if isinstance(response, dict) else {}
+        code = error.get("code") if isinstance(error, dict) else None
+        message = error.get("message") if isinstance(error, dict) else None
+        _record_beeper_metric(
+            ok=False,
+            latency_ms=elapsed_ms,
+            error_code=code if isinstance(code, str) else "unavailable",
+            error_message=message if isinstance(message, str) else "Oracle Beeper CLI request failed",
+        )
+        if code in {"invalid_argument", "forbidden", "unauthorized", "idempotency_conflict",
+                    "operation_uncertain", "timeout", "result_too_large", "rate_limited",
+                    "unavailable", "not_found"} and isinstance(message, str):
+            raise RequestError(code, message)
+        raise RuntimeError("Oracle Beeper CLI request failed")
+    res = response["result"]
+    acct_count = res.get("account_count") if isinstance(res, dict) and isinstance(res.get("account_count"), int) else None
+    _record_beeper_metric(ok=True, latency_ms=elapsed_ms, account_count=acct_count)
+    return res
+
+
+def beeper_health_status(*, run_probe: bool = False) -> dict[str, Any]:
+    """Return functional Beeper health, latency, and recent error metrics."""
+    if not _beeper_executor_ready():
+        return {
+            "configured": False,
+            "state": "executor_not_installed",
+            "transport": "restricted-oracle-cli",
+            "latency_ms": None,
+            "avg_latency_ms": None,
+            "recent_error_rate": None,
+            "last_checked_at": None,
+            "last_error": "Oracle Beeper SSH executor key is not installed",
+        }
+    now = time.monotonic()
+    with _BEEPER_METRICS_LOCK:
+        cache_fresh = (
+            _BEEPER_METRICS["last_checked_at"] is not None
+            and now - _BEEPER_METRICS["last_probe_monotonic"] < _BEEPER_PROBE_CACHE_TTL_SECONDS
+        )
+    if run_probe or not cache_fresh:
+        try:
+            res = _beeper_ssh_call("health_probe", {}, timeout_seconds=_BEEPER_PROBE_TIMEOUT_SECONDS)
+            with _BEEPER_METRICS_LOCK:
+                _BEEPER_METRICS["last_probe_monotonic"] = time.monotonic()
+                if isinstance(res, dict) and res.get("status") in {"connected_operational", "connected_degraded"}:
+                    _BEEPER_METRICS["state"] = res["status"]
+        except Exception:
+            with _BEEPER_METRICS_LOCK:
+                _BEEPER_METRICS["last_probe_monotonic"] = time.monotonic()
+    snap = _beeper_telemetry_snapshot()
+    return {
+        "configured": True,
+        "transport": "restricted-oracle-cli",
+        "state": snap["state"],
+        "latency_ms": snap["last_latency_ms"],
+        "avg_latency_ms": snap["avg_latency_ms"],
+        "recent_error_rate": snap["recent_error_rate"],
+        "recent_sample_count": snap["recent_sample_count"],
+        "account_count": snap["account_count"],
+        "last_checked_at": snap["last_checked_at"],
+        "last_error_code": snap["last_error_code"],
+        "last_error": snap["last_error"],
+    }
+
+
+def available_integrations(scopes: set[str], *, include_live_health: bool = False) -> dict[str, Any]:
     integrations = []
     for name, (_, token_env, read_scope, read_tools) in SERVICES.items():
         can_read = read_scope in scopes
@@ -53,9 +258,18 @@ def available_integrations(scopes: set[str]) -> dict[str, Any]:
         allowed = set(_BEEPER_READ_TOOLS) if can_read else set()
         if can_write:
             allowed.update(_BEEPER_WRITE_TOOLS)
-        integrations.append({"name": "beeper", "configured": ready,
-                             "transport": "restricted-oracle-cli", "allowed_tools": sorted(allowed),
-                             "status": "ready" if ready else "executor_not_installed"})
+        entry: dict[str, Any] = {
+            "name": "beeper",
+            "configured": ready,
+            "transport": "restricted-oracle-cli",
+            "allowed_tools": sorted(allowed),
+            "status": "ready" if ready else "executor_not_installed",
+        }
+        if include_live_health and ready:
+            health = beeper_health_status(run_probe=True)
+            entry["status"] = health["state"]
+            entry["health"] = health
+        integrations.append(entry)
     return {"integrations": integrations}
 
 
@@ -69,54 +283,32 @@ def _call_beeper_cli(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
     The controller sends a JSON request over SSH stdin. Its key is restricted
     server-side to the adapter; no caller-controlled command or URL is passed.
+    Safe idempotent read operations retry once after a short jittered backoff on
+    transient unavailability/timeouts; write operations never retry automatically.
     """
     from integrations.beeper.cli_executor import READ_TOOLS, WRITE_TOOLS, RequestError, command
     if tool not in READ_TOOLS | WRITE_TOOLS:
         raise PermissionError("Beeper tool is not on the reviewed CLI allowlist")
     if not isinstance(arguments, dict):
         raise ValueError("Beeper arguments must be an object")
-    # Validate the full field set locally before sending it. The remote wrapper
-    # repeats all checks and maps the request to fixed CLI argv.
     command(tool, arguments)
-    encoded = json.dumps({"tool": tool, "arguments": arguments}, ensure_ascii=False,
-                         separators=(",", ":")).encode("utf-8")
-    if len(encoded) > _BEEPER_EXECUTOR_MAX:
-        raise ValueError("Beeper request exceeds the transfer limit")
-    if not _beeper_executor_ready():
-        raise RuntimeError("Oracle Beeper CLI executor is not installed")
-    argv = ["/usr/bin/ssh", "-T", "-p", "22", "-i", str(_BEEPER_KEY),
-            "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-            "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
-            "-o", "UserKnownHostsFile=" + str(_BEEPER_KNOWN_HOSTS),
-            _BEEPER_DESTINATION]
-    try:
-        result = subprocess.run(argv, input=encoded, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL,
-                                timeout=(_BEEPER_SSH_TIMEOUT_SECONDS
-                                         if tool in _BEEPER_READ_TIMEOUT_TOOLS
-                                         else _BEEPER_QUICK_TIMEOUT_SECONDS),
-                                check=False,
-                                env={"PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8"})
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("Oracle Beeper operation timed out") from None
-    except OSError:
-        raise RuntimeError("Oracle Beeper executor could not be started") from None
-    if result.returncode or len(result.stdout) > _BEEPER_EXECUTOR_MAX:
-        raise RuntimeError("Oracle Beeper executor is unavailable")
-    try:
-        response = json.loads(result.stdout)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise RuntimeError("Oracle Beeper executor returned invalid JSON") from None
-    if not isinstance(response, dict) or response.get("ok") is not True:
-        error = response.get("error", {}) if isinstance(response, dict) else {}
-        code = error.get("code") if isinstance(error, dict) else None
-        message = error.get("message") if isinstance(error, dict) else None
-        if code in {"invalid_argument", "forbidden", "unauthorized", "idempotency_conflict",
-                    "operation_uncertain", "timeout", "result_too_large"} and isinstance(message, str):
-            raise RequestError(code, message)
-        raise RuntimeError("Oracle Beeper CLI request failed")
-    return response["result"]
+    readonly = tool in READ_TOOLS
+    timeout_seconds = _BEEPER_SSH_TIMEOUT_SECONDS if readonly else _BEEPER_QUICK_TIMEOUT_SECONDS
+    attempts = 2 if readonly else 1
+    for attempt in range(attempts):
+        try:
+            return _beeper_ssh_call(tool, arguments, timeout_seconds=timeout_seconds)
+        except RequestError as exc:
+            if not readonly or attempt + 1 >= attempts or exc.code not in {"timeout", "unavailable"}:
+                raise
+            time.sleep(0.25 + random.uniform(0.05, 0.2))
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            retryable = readonly and ("unavailable" in msg or "timed out" in msg) and "not installed" not in msg
+            if not retryable or attempt + 1 >= attempts:
+                raise
+            time.sleep(0.25 + random.uniform(0.05, 0.2))
+    raise RuntimeError("Oracle Beeper CLI request failed")
 
 
 async def call_readonly(name: str, tool: str, arguments: dict[str, Any], scopes: set[str]) -> dict[str, Any]:

@@ -20,7 +20,14 @@ from control_plane.config import default_task_timeout_seconds, max_task_timeout_
 from control_plane.storage import get_store
 from control_plane.approval_policy import approval_level
 from control_plane.owner_maintenance import OPERATION, APPROVED_STATUS, validate_request, owner_message
-from control_plane.execution_placement import is_control_plane_node, is_control_plane_node_id, PLACEMENT_ERROR, online_execution_nodes, NO_WORKERS
+from control_plane.execution_placement import (
+    is_control_plane_node,
+    is_control_plane_node_id,
+    PLACEMENT_ERROR,
+    online_execution_nodes,
+    NO_WORKERS,
+    explain_worker_placement,
+)
 
 from ..auth.middleware import get_current_client, require_scope
 
@@ -59,6 +66,9 @@ class TaskCreate(BaseModel):
     max_attempts: int = Field(default=1, ge=1, le=5)
     retry_backoff_seconds: int = Field(default=5, ge=1, le=300)
     allow_offline_queue: bool = False
+    required_capabilities: list[str] = Field(default_factory=list, max_length=16)
+    required_tools: list[str] = Field(default_factory=list, max_length=16)
+    preferred_node: str | None = Field(default=None, max_length=80)
 
     @model_validator(mode="after")
     def limit_payload(self):
@@ -115,26 +125,48 @@ def submit_task(
     required = _required_scope(body.operation, body.required_scope)
     if not ScopeValidator.has_scope(client["scopes"], required):
         raise HTTPException(403, f"Operation requires {required}")
+    resolved_target = body.target_node
     if body.operation == OPERATION:
+        if resolved_target == "auto":
+            raise HTTPException(400, "owner_maintenance must explicitly target 'oracle'")
         try:
-            validate_request(body.target_node, body.payload)
+            validate_request(resolved_target, body.payload)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         task_id = "task_" + secrets.token_hex(12)
         needs_approval = True
         trusted_execution = False
     else:
-        if is_control_plane_node_id(body.target_node):
+        if resolved_target == "auto":
+            decision = explain_worker_placement(
+                get_store().list_nodes(),
+                target_node="auto",
+                required_capabilities=body.required_capabilities,
+                required_tools=body.required_tools,
+                preferred_node=body.preferred_node,
+            )
+            if not decision["selected_node"]:
+                raise HTTPException(
+                    409,
+                    {
+                        "reason_code": decision["reason_code"],
+                        "message": decision["explanation"],
+                        "missing_requirements": decision["missing_requirements"],
+                        "rejected_workers": decision["rejected_workers"],
+                    },
+                )
+            resolved_target = decision["selected_node"]
+        if is_control_plane_node_id(resolved_target):
             raise HTTPException(403, PLACEMENT_ERROR)
-        node = get_store().get_node(body.target_node)
+        node = get_store().get_node(resolved_target)
         if is_control_plane_node(node):
             raise HTTPException(403, PLACEMENT_ERROR)
         if not node:
-            raise HTTPException(404, f"Target node '{body.target_node}' is not registered")
+            raise HTTPException(404, f"Target node '{resolved_target}' is not registered")
         node_online = node.get("status") == "online"
         if not node_online and not body.allow_offline_queue:
             eligible = online_execution_nodes(get_store().list_nodes())
-            raise HTTPException(409, NO_WORKERS if not eligible else f"Execution node '{body.target_node}' is offline. Discover an online worker before submitting a task.")
+            raise HTTPException(409, NO_WORKERS if not eligible else f"Execution node '{resolved_target}' is offline. Discover an online worker before submitting a task.")
         if body.operation in {"admin_exec","package_manage"}:
             from control_plane.worker_admin import validate_operation,signer_ready
             if not ScopeValidator.has_scope(client["scopes"],"terminal:execute"):
@@ -253,7 +285,7 @@ def submit_task(
         response, deduplicated = get_store().create_or_reuse_task(
             {
                 "task_id": task_id,
-                "target_node": body.target_node,
+                "target_node": resolved_target,
                 "operation": body.operation,
                 "payload": body.payload,
                 "required_scope": required,
@@ -279,7 +311,7 @@ def submit_task(
         AuditLogger().log(
             client["client_id"],
             client["user"],
-            body.target_node,
+            resolved_target,
             f"tasks:submit:{body.operation}",
             body.payload.get("resource", ""),
             "required" if needs_approval else "not_required",

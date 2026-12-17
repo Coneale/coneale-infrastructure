@@ -357,3 +357,25 @@ def test_owner_controls_avoids_runuser_for_pai_api_and_provisions_central_cloud_
     assert "setpriv --reuid=" in installer
     assert 'systemctl stop personal-ai-api.service' in installer
     assert "install -d -o root -g pai-api -m 0750 /etc/personal-ai/cloud" in installer
+
+
+def test_admin_console_exposes_all_ten_sections_and_diagnostics():
+    server_js = (ROOT / "deployment/gcp/hermes_auth/src/server.js").read_text()
+    for route in (
+        "'/auth/overview'",
+        "'/auth/nodes'",
+        "'/auth/cloud'",
+        "'/auth/tasks'",
+        "'/auth/workflows'",
+        "'/auth/skills'",
+        "'/auth/gateway'",
+        "'/auth/settings'",
+        "'/auth/browser'",
+        "'/auth/sessions'",
+    ):
+        assert route in server_js
+    assert "/v1/nodes/placement-preview" in server_js
+    assert "/v1/workflows/schedules" in server_js
+    assert "/beeper/health" in server_js
+    assert "/v1/diagnostics" in server_js
+    assert "/v1/audit" in server_js

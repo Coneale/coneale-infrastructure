@@ -118,3 +118,124 @@ def test_node_agent_merges_execution_helper_wayland_and_cli_capabilities(monkeyp
     assert status["installed_tools"]["render"] is True
     assert status["cloudflare_token_configured"] is True
     assert status["cli_capabilities"][0]["installation_scope"] == "execution_helper"
+
+
+def test_intelligent_placement_and_pi_offline_acceptance_matrix(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from control_plane.execution_placement import explain_worker_placement
+
+    monkeypatch.setenv("PAI_DB_PATH", str(tmp_path / "matrix.sqlite3"))
+    store = get_store()
+    prev = middleware.token_manager.store
+    middleware.token_manager.store = store
+    admin_token = store.issue_token("admin-matrix", "admin", "owner", ADMIN_SCOPES)
+
+    store.register_node(
+        {
+            "node_id": "pi5",
+            "hostname": "raspberrypi",
+            "architecture": "aarch64",
+            "ram_mb": 4096,
+            "tier": "primary_worker",
+            "capabilities": ["terminal", "graphical", "wayland", "browser", "study"],
+            "metadata": {
+                "memory_available_kb": 2_000_000,
+                "storage_available_mb": 10_000,
+                "browser_available": True,
+                "desktop_available": True,
+                "installed_tools": {"gh": True, "render": True, "wrangler": True},
+                "cli_capabilities": [
+                    {"cli": "gh", "status": "operational"},
+                    {"cli": "render", "status": "operational"},
+                    {"cli": "wrangler", "status": "runtime_incompatible"},
+                ],
+            },
+        },
+        "tok-pi5",
+    )
+    store.register_node(
+        {
+            "node_id": "instabox",
+            "hostname": "coneale-instabox",
+            "architecture": "x86_64",
+            "ram_mb": 8192,
+            "tier": "worker",
+            "capabilities": ["terminal", "graphical", "browser", "study"],
+            "metadata": {
+                "memory_available_kb": 6_000_000,
+                "storage_available_mb": 30_000,
+                "browser_available": True,
+                "desktop_available": True,
+                "installed_tools": {"gh": True, "wrangler": True},
+                "cli_capabilities": [
+                    {"cli": "gh", "status": "operational"},
+                    {"cli": "wrangler", "status": "operational"},
+                ],
+            },
+        },
+        "tok-insta",
+    )
+
+    try:
+        with TestClient(app) as client:
+            h = {"Authorization": f"Bearer {admin_token}"}
+
+            # Scenario 1: Both online -> unpinned 'auto' chooses compatible worker, wrangler picks instabox.
+            pv_wrangler = client.get("/v1/nodes/placement-preview?target_node=auto&required_tools=wrangler", headers=h).json()
+            assert pv_wrangler["selected_node"] == "instabox"
+            assert any(r["node_id"] == "pi5" and "runtime_incompatible" in str(r["reasons"]) for r in pv_wrangler["rejected_workers"])
+
+            # Scenario 2: Pi offline, InstaBox online -> portable & study workloads move to instabox, pinned pi5 refuses silent fallback!
+            stale = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+            with store.connect() as db:
+                db.execute("UPDATE nodes SET last_seen=? WHERE node_id='pi5'", (stale,))
+
+            portable = client.post(
+                "/v1/tasks",
+                headers=h,
+                json={"target_node": "auto", "operation": "exec", "payload": {"argv": ["hostname"]}, "required_capabilities": ["terminal"]},
+            )
+            assert portable.status_code == 202
+            assert portable.json()["target_node"] == "instabox"
+
+            pinned_pi = client.post(
+                "/v1/tasks",
+                headers=h,
+                json={"target_node": "pi5", "operation": "exec", "payload": {"argv": ["hostname"]}},
+            )
+            assert pinned_pi.status_code == 409
+
+            browser_auto = client.post(
+                "/v1/browser/sessions",
+                headers=h,
+                json={"node_id": "auto", "browser": "chrome", "profile_label": "portable"},
+            )
+            assert browser_auto.status_code == 201
+            assert browser_auto.json()["node_id"] == "instabox"
+
+            # Central capabilities & diagnostics remain healthy when Pi is offline.
+            diag = client.get("/v1/diagnostics", headers=h)
+            assert diag.status_code == 200
+            assert any(f["category"] == "worker_offline" and f["component"] == "pi5" for f in diag.json()["findings"])
+
+            audit_resp = client.get("/v1/audit?limit=10", headers=h)
+            assert audit_resp.status_code == 200 and audit_resp.json()["count"] >= 1
+
+            # Scenario 3: Both offline -> clear placement explanation without crashing or falling back to Oracle.
+            with store.connect() as db:
+                db.execute("UPDATE nodes SET last_seen=? WHERE node_id='instabox'", (stale,))
+
+            both_off = client.post(
+                "/v1/tasks",
+                headers=h,
+                json={"target_node": "auto", "operation": "exec", "payload": {"argv": ["hostname"]}},
+            )
+            assert both_off.status_code == 409
+            assert both_off.json()["detail"]["reason_code"] == "worker_offline"
+
+            # Oracle always rejected by explain_worker_placement.
+            oracle_blocked = explain_worker_placement(store.list_nodes(), target_node="oracle")
+            assert oracle_blocked["reason_code"] == "control_plane_forbidden"
+            assert oracle_blocked["selected_node"] is None
+    finally:
+        middleware.token_manager.store = prev
