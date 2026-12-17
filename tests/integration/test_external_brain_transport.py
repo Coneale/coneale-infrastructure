@@ -174,3 +174,28 @@ def test_external_brain_tools_schemas_and_workflow_roundtrip(tmp_path):
     with service(["-m", "uvicorn", "personal_ai_api.server.app:app", "--host", "127.0.0.1", "--port", str(api_port)], env, api_port):
         with service(["-m", "pai_mcp.server"], env, mcp_port):
             asyncio.run(verify_external())
+            # Stateless POST with newer dated MCP-Protocol-Version (e.g. ChatGPT 2026-07-28) must succeed directly without 400 fallback
+            compat = httpx.post(
+                url,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2026-07-28",
+                },
+                json={"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "list_nodes", "arguments": {}}},
+                timeout=5,
+                trust_env=False,
+            )
+            assert compat.status_code == 200, compat.text
+            bad_proto = httpx.post(
+                url,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "invalid-proto",
+                },
+                json={"jsonrpc": "2.0", "id": 100, "method": "tools/list", "params": {}},
+                timeout=5,
+                trust_env=False,
+            )
+            assert bad_proto.status_code == 400
