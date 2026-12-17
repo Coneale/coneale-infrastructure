@@ -189,3 +189,81 @@ def test_render_adapter_service_logs_and_cli_yaml(monkeypatch, tmp_path):
         assert logs_res["status"] == "succeeded" and logs_res["data"] == {"logs": ["started"]}
     finally:
         client.close()
+
+
+def test_central_cloud_credentials_and_github_rest_sync_when_pi_is_offline(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from control_plane.cloud.registry import GitHubAdapter, NeonAdapter
+
+    monkeypatch.setenv("PAI_DB_PATH", str(tmp_path / "central-cloud.sqlite3"))
+    cloud_dir = tmp_path / "etc-cloud"
+    cloud_dir.mkdir()
+    (cloud_dir / "github-token").write_text("ghp_central_oracle_token\n")
+    (cloud_dir / "cloudflare-api.token").write_text("cf_central_oracle_token\n")
+    (cloud_dir / "neon-api.key").write_text("neon_central_oracle_key\n")
+    monkeypatch.setenv("CONEALE_CLOUD_CREDENTIALS_DIR", str(cloud_dir))
+    for var in ("GH_TOKEN", "GITHUB_TOKEN", "CLOUDFLARE_API_TOKEN", "NEON_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "isolated-home"))
+
+    # Symlink credentials must never be trusted.
+    symlink_dir = tmp_path / "etc-cloud-sym"
+    symlink_dir.mkdir()
+    target = tmp_path / "secret.txt"
+    target.write_text("should-not-read\n")
+    (symlink_dir / "github-token").symlink_to(target)
+    monkeypatch.setenv("CONEALE_CLOUD_CREDENTIALS_DIR", str(symlink_dir))
+    assert GitHubAdapter()._resolve_token() == ""
+    monkeypatch.setenv("CONEALE_CLOUD_CREDENTIALS_DIR", str(cloud_dir))
+
+    assert NeonAdapter().detect_auth_state()[0] == "connected"
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/user":
+            return httpx.Response(200, json={"login": "bchbenjamin"})
+        if request.url.path == "/user/repos":
+            return httpx.Response(
+                200,
+                json=[{"full_name": "bchbenjamin/coneale-infrastructure", "private": False, "html_url": "https://github.com/bchbenjamin/coneale-infrastructure", "updated_at": "2026-12-17T00:00:00Z"}],
+            )
+        raise AssertionError(f"Unexpected GitHub path {request.url.path}")
+
+    gh_client = httpx.Client(base_url="https://api.github.com", transport=httpx.MockTransport(gh_handler))
+    try:
+        gh_res = GitHubAdapter().sync(http_client=gh_client)
+        assert gh_res.auth_state == "connected"
+        assert gh_res.account_id == "bchbenjamin"
+        assert len(gh_res.resources) == 1
+        assert gh_res.resources[0]["name"] == "bchbenjamin/coneale-infrastructure"
+    finally:
+        gh_client.close()
+
+    store = get_store()
+    prev = middleware.token_manager.store
+    middleware.token_manager.store = store
+    admin_token = store.issue_token("admin-central", "admin", "owner", ADMIN_SCOPES)
+    # Register pi5 and force it offline (stale heartbeat) to verify central independence.
+    store.register_node({"node_id": "pi5", "hostname": "raspberrypi", "architecture": "aarch64", "ram_mb": 4096, "tier": "primary_worker"}, "tok")
+    stale = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    with store.connect() as db:
+        db.execute("UPDATE nodes SET last_seen=? WHERE node_id='pi5'", (stale,))
+    try:
+        with TestClient(app) as client:
+            h = {"Authorization": f"Bearer {admin_token}"}
+            nodes = client.get("/v1/nodes", headers=h).json()["nodes"]
+            assert next(n for n in nodes if n["node_id"] == "pi5")["status"] == "offline"
+            providers = {p["provider"]: p for p in client.get("/v1/cloud/providers", headers=h).json()["providers"]}
+            assert providers["cloudflare"]["auth_state"] == "connected"
+            assert providers["github"]["auth_state"] == "connected"
+            assert providers["neon"]["auth_state"] == "connected"
+            assert (
+                client.post(
+                    "/v1/context/workflows/wf-oracle-only",
+                    headers=h,
+                    json={"revision": 0, "objective": "Central Oracle step", "status": "running"},
+                ).status_code
+                == 200
+            )
+            assert client.get("/v1/context/workflows/wf-oracle-only", headers=h).status_code == 200
+    finally:
+        middleware.token_manager.store = prev

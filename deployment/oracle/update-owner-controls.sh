@@ -281,6 +281,33 @@ wait_api() {
  echo 'API health check failed' >&2
  return 1
 }
+run_db_cli() {
+ local pai_uid pai_gid f stopped=0 rc=0
+ pai_uid=$(id -u pai-api)
+ pai_gid=$(id -g pai-api)
+ if setpriv --reuid="$pai_uid" --regid="$pai_gid" --clear-groups true 2>/dev/null; then
+  setpriv --reuid="$pai_uid" --regid="$pai_gid" --clear-groups env PAI_DB_PATH="$db" PYTHONPATH="$api" "$api/.venv/bin/python" -m personal_ai_api.cli "$@"
+  return $?
+ fi
+ # Hardened executor units may drop CAP_SETUID; briefly quiesce API access so
+ # root-executed SQLite writes never race or leave root-owned WAL/SHM files.
+ if systemctl is-active --quiet personal-ai-api.service; then
+  systemctl stop personal-ai-api.service >/dev/null
+  stopped=1
+ fi
+ env PAI_DB_PATH="$db" PYTHONPATH="$api" "$api/.venv/bin/python" -m personal_ai_api.cli "$@" || rc=$?
+ for f in "$db" "$db-wal" "$db-shm" "$db-journal"; do
+  if [[ -e "$f" && ! -L "$f" ]]; then
+   chown "$pai_uid:$pai_gid" "$f"
+   chmod 0600 "$f"
+  fi
+ done
+ if [[ "$stopped" == 1 ]]; then
+  systemctl start personal-ai-api.service >/dev/null
+  wait_api >/dev/null
+ fi
+ return "$rc"
+}
 rollback() {
   local failure_status=${1:-1}
   local failure_line=${2:-unknown}
@@ -297,7 +324,7 @@ rollback() {
    if [[ -f "$backup$p" ]]; then cp -a "$backup$p" "$p"; else rm -f -- "$p"; fi
   done
   if [[ "$issued" == 1 ]]; then
-   runuser -u pai-api -- env PAI_DB_PATH="$db" PYTHONPATH="$api" "$api/.venv/bin/python" -m personal_ai_api.cli revoke-client --client-id "$client" >/dev/null
+   run_db_cli revoke-client --client-id "$client" >/dev/null || true
   fi
   systemctl daemon-reload || true
   local restore_ok=1
@@ -401,8 +428,11 @@ if [[ "$reuse_approval" == 0 ]]; then
  # Dedicated non-external identity, scoped only to owner task decisions.
  # Never send this credential to a chatbot or put it in environment output.
  issued=1
- runuser -u pai-api -- env PAI_DB_PATH="$db" PYTHONPATH="$api" "$api/.venv/bin/python" -m personal_ai_api.cli issue-token \
-  --client-id "$client" --client-type admin --user owner --scopes tasks:approve > "$backup/new-api-token"
+ run_db_cli issue-token \
+  --client-id "$client" --client-type admin --user owner --scopes tasks:approve > "$backup/new-api-token" || {
+   echo 'Failed to issue approval bridge API token.' >&2
+   false
+  }
  [[ -s "$backup/new-api-token" ]]
  install -o root -g hermes-auth -m 0640 "$backup/new-api-token" "$approvalfile"
  rm -f "$backup/new-api-token"
@@ -425,8 +455,11 @@ PY
 fi
 if [[ "$reuse_console" == 0 ]]; then
  console_client="owner-console-$(date -u +%Y%m%dT%H%M%S)-$$"
- runuser -u pai-api -- env PAI_DB_PATH="$db" PYTHONPATH="$api" "$api/.venv/bin/python" -m personal_ai_api.cli issue-token \
-  --client-id "$console_client" --client-type admin --user owner --scopes nodes:read,nodes:admin,tasks:approve,deploy:execute > "$backup/new-console-token"
+ run_db_cli issue-token \
+  --client-id "$console_client" --client-type admin --user owner --scopes nodes:read,nodes:admin,tasks:approve,deploy:execute > "$backup/new-console-token" || {
+   echo 'Failed to issue owner console API token.' >&2
+   false
+  }
  [[ -s "$backup/new-console-token" ]]
  install -o root -g hermes-auth -m 0640 "$backup/new-console-token" "$consolefile"
  rm -f "$backup/new-console-token"
@@ -498,6 +531,7 @@ install -o root -g root -m 0644 "$stage/deployment/oracle/coneale-owner-soul-syn
 install -o root -g root -m 0644 "$stage/deployment/oracle/coneale-owner-soul-sync.path" /etc/systemd/system/coneale-owner-soul-sync.path
 install -o root -g root -m 0644 "$stage/deployment/systemd/personal-ai-mcp.service" /etc/systemd/system/personal-ai-mcp.service
 install -d -o root -g pai-mcp -m 0750 /var/lib/pai-mcp/owner
+install -d -o root -g pai-api -m 0750 /etc/personal-ai/cloud
 systemctl daemon-reload
 systemctl start coneale-owner-soul-sync.service
 systemctl enable --now coneale-owner-soul-sync.path >/dev/null

@@ -20,7 +20,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
 from pai_mcp.instructions import BRAIN_INSTRUCTIONS
-from control_plane.execution_placement import is_control_plane_node_id, PLACEMENT_ERROR, PLACEMENT_POLICY, NO_WORKERS
+from control_plane.execution_placement import is_control_plane_node_id, PLACEMENT_ERROR, PLACEMENT_POLICY, NO_WORKERS, select_worker
 from control_plane.config import api_base_url, max_task_timeout_seconds
 from pai_mcp.integrations import available_integrations, call_readonly, call_beeper_write
 from pai_mcp.integrations import call_box_probe, list_custom_integrations, call_custom_integration
@@ -608,6 +608,19 @@ _STUDY_LAUNCHER = "import os,sys; from pathlib import Path; p=Path.home()/'.loca
 _STUDY_READ = {"jobs","workflow","resources","probe","status","search","read_page","figures","preview","figure_preview","prompt","read_section","artifact"}
 _STUDY_WRITE = {"extract_office_figure","advance","review_section","prepare","crop","ocr","write_section","validate","package"}
 
+def _select_study_node() -> str:
+    """Resolve an eligible execution worker for study workloads, defaulting to pi5 when available."""
+    try:
+        listing = _api("GET", "/v1/nodes")
+        nodes = listing.get("nodes", []) if isinstance(listing, dict) else []
+    except Exception:
+        return "pi5"
+    chosen = select_worker(nodes, required_capabilities=["study"], preferred_node="pi5")
+    if chosen is None:
+        chosen = select_worker(nodes, preferred_node="pi5") or select_worker(nodes)
+    return chosen["node_id"] if chosen else "pi5"
+
+
 def _study_task(action: str, args: dict[str, Any]) -> dict[str, Any]:
     if action not in _STUDY_READ | _STUDY_WRITE or not isinstance(args,dict):
         raise ValueError("Unknown study action")
@@ -620,7 +633,7 @@ def _study_task(action: str, args: dict[str, Any]) -> dict[str, Any]:
     encoded=json.dumps(args,ensure_ascii=False,separators=(",",":"))
     if len(encoded)>14000:
         raise ValueError("Study request too large; paginate or append section chunks")
-    return submit_task("pi5","exec",{"argv":["python3","-c",_STUDY_LAUNCHER,action,encoded],"timeout":120})
+    return submit_task(_select_study_node(),"exec",{"argv":["python3","-c",_STUDY_LAUNCHER,action,encoded],"timeout":120})
 
 @server.tool()
 def study_resume(job_id: str | None = None) -> dict[str, Any]:
@@ -700,7 +713,8 @@ def study_result(task_id: str) -> list[TextContent | ImageContent]:
         raise PermissionError("Study result requires terminal and file read scopes")
     task=_api("GET",f"/v1/tasks/{quote(task_id,safe='')}")
     argv=(task.get("payload") or {}).get("argv")
-    if task.get("target_node")!="pi5" or task.get("operation")!="exec" or not isinstance(argv,list) or len(argv)!=5 or argv[:3]!=["python3","-c",_STUDY_LAUNCHER] or argv[3] not in _STUDY_READ|_STUDY_WRITE:
+    target_node = task.get("target_node")
+    if not target_node or is_control_plane_node_id(target_node) or task.get("operation")!="exec" or not isinstance(argv,list) or len(argv)!=5 or argv[:3]!=["python3","-c",_STUDY_LAUNCHER] or argv[3] not in _STUDY_READ|_STUDY_WRITE:
         raise ValueError("Not a study task")
     if task.get("status")!="completed":
         return [TextContent(type="text",text=json.dumps({"task_id":task_id,"status":task.get("status"),"error":task.get("error"),"result":task.get("result")}))]
