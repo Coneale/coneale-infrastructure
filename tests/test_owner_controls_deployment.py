@@ -328,3 +328,20 @@ def test_custom_registry_release_preserves_distinct_credentials_and_readiness():
     assert "mcp_registry_ready" in installer
     assert "Registry encryption key missing" in installer
     assert "secrets.token_hex(32)" in installer
+
+
+def test_owner_controls_manifest_includes_cloud_browser_app_and_mcp_oauth():
+    installer = (ROOT / "deployment/oracle/update-owner-controls.sh").read_text()
+    api_block = installer.split("api_files=(", 1)[1].split("\n)", 1)[0]
+    auth_block = installer.split("auth_files=(", 1)[1].split(")", 1)[0]
+    for path in (
+        "control-plane/cloud/__init__.py",
+        "control-plane/cloud/registry.py",
+        "personal-ai-api/server/app.py",
+        "personal-ai-api/routes/cloud.py",
+        "personal-ai-api/routes/browser.py",
+    ):
+        assert path in api_block, f"missing from api_files: {path}"
+        assert (ROOT / path).is_file()
+    assert "mcp-oauth.js" in auth_block
+    assert (ROOT / "deployment/gcp/hermes_auth/src/mcp-oauth.js").is_file()
