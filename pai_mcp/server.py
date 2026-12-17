@@ -18,6 +18,7 @@ import httpx
 import uvicorn
 from fastapi.responses import JSONResponse
 from mcp.server.fastmcp import FastMCP
+from mcp.server.streamable_http import SUPPORTED_PROTOCOL_VERSIONS
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Route
@@ -29,7 +30,7 @@ from pai_mcp.integrations import call_box_probe, list_custom_integrations, call_
 from pai_mcp.hermes_sessions import list_native_conversations as _list_native_conversations
 from pai_mcp.hermes_sessions import read_native_conversation as _read_native_conversation
 import asyncio
-from mcp.types import ToolAnnotations, ImageContent, TextContent
+from mcp.types import LATEST_PROTOCOL_VERSION, ToolAnnotations, ImageContent, TextContent
 from urllib.parse import quote
 
 
@@ -1197,6 +1198,32 @@ class PersonalAIBearerMiddleware(BaseHTTPMiddleware):
             api_token_var.reset(reset_tok)
 
 
+class _ProtocolCompatMiddleware:
+    """Normalize valid newer dated MCP-Protocol-Version headers (e.g. 2026-07-28) to LATEST_PROTOCOL_VERSION."""
+
+    def __init__(self, app):
+        self.app = app
+        self._supported = set(SUPPORTED_PROTOCOL_VERSIONS)
+        self._latest = max(self._supported) if self._supported else LATEST_PROTOCOL_VERSION
+        self._fallback = self._latest.encode("ascii")
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            headers = []
+            changed = False
+            for k, v in scope.get("headers") or ():
+                if k.lower() == b"mcp-protocol-version":
+                    ver = v.decode("latin-1").strip()
+                    if ver not in self._supported and re.fullmatch(r"\d{4}-\d{2}-\d{2}", ver) and ver > self._latest:
+                        headers.append((k, self._fallback))
+                        changed = True
+                        continue
+                headers.append((k, v))
+            if changed:
+                scope = {**scope, "headers": headers}
+        await self.app(scope, receive, send)
+
+
 def main() -> None:
     transport = os.environ.get("PAI_MCP_TRANSPORT", "stdio")
     if transport == "stdio":
@@ -1211,7 +1238,7 @@ def main() -> None:
     elif transport == "streamable-http":
         async def _beeper_health_route(request):
             try:
-                identity = await asyncio.to_thread(client_capabilities)
+                identity = await asyncio.to_thread(_request_identity)
             except Exception:
                 return JSONResponse({"error": "Authentication required"}, status_code=401)
             scopes = set(identity.get("scopes") or [])
@@ -1225,7 +1252,7 @@ def main() -> None:
         app.router.routes.insert(0, Route("/beeper/health", _beeper_health_route, methods=["GET"]))
         app.add_middleware(PersonalAIBearerMiddleware)
         uvicorn.run(
-            app,
+            _ProtocolCompatMiddleware(app),
             host=os.environ.get("PAI_MCP_HOST", "127.0.0.1"),
             port=int(os.environ.get("PAI_MCP_PORT", "8765")),
             log_level=os.environ.get("PAI_LOG_LEVEL", "info"),
