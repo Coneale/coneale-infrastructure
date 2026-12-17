@@ -517,7 +517,7 @@ async function overviewSections(){
     +'<article class="metric-card"><p class="metric-label">Active tasks</p><p class="metric-value">'+(tasksData?activeTasks:'Unknown')+'</p><p class="metric-sub">Pending approvals: '+(live?.pending??'Unknown')+'</p></article>'
     +'<article class="metric-card"><p class="metric-label">Cloud &amp; Beeper</p><p class="metric-value">'+(cloud?cloud.resources_total:'Unknown')+'</p><p class="metric-sub">Providers: '+(cloud?cloud.providers_connected+'/'+cloud.providers_total:'Unknown')+' · Beeper: '+escapeHtml(beeper?.state||'unknown')+'</p></article>'
     +'</div>';
-  const rows=live?.workers?.map(w=>'<li>'+escapeHtml(w.node_id)+' · '+statusPill(w.status)
+  const rows=live?.workers?.map(w=>'<li>'+escapeHtml(w.node_id)+' · '+escapeHtml(w.status)+' '+statusPill(w.status)
     +' · Last heartbeat '+escapeHtml(w.last_seen||'unavailable')+'</li>').join('');
   const warnings=(diag?.findings||[]).slice(0,8).map(f=>'<li>'+statusPill(f.category)+' '+escapeHtml(f.component+': '+f.detail)+'</li>').join('');
   const deploys=(deps?.deployments||[]).map(d=>'<li><span class="mono">'+escapeHtml(String(d.release||d.revision||d.task_id))+'</span> · '+statusPill(d.status)+' · '+escapeHtml(d.completed_at||d.created_at||'')+'</li>').join('');
