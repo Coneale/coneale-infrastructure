@@ -98,6 +98,8 @@ def test_cloudflare_sync_distinguishes_dns_tunnels_and_missing_pages_scope(monke
             )
         if path.endswith("/pages/projects"):
             return httpx.Response(403, json={"success": False, "errors": [{"code": 10000, "message": "Authentication error"}]})
+        if path.endswith("/workers/scripts"):
+            return httpx.Response(200, json={"success": True, "result": [{"id": "coneale-admin", "modified_on": "2026-12-17T00:00:00Z"}]})
         raise AssertionError(f"Unexpected path {path}")
 
     client = httpx.Client(base_url="https://api.cloudflare.com/client/v4", transport=httpx.MockTransport(handler))
@@ -105,7 +107,8 @@ def test_cloudflare_sync_distinguishes_dns_tunnels_and_missing_pages_scope(monke
     client.close()
     assert result.auth_state == "insufficient_permissions"
     assert "pages:read" in result.missing_permissions
-    assert len(result.resources) == 3
+    assert "workers:read" in result.capabilities
+    assert len(result.resources) == 4
 
 
 def test_cloud_api_routes_permissions_and_persistence(tmp_path, monkeypatch):
@@ -149,5 +152,40 @@ def test_cloud_api_routes_permissions_and_persistence(tmp_path, monkeypatch):
             rev = client.post("/v1/cloud/providers/render/revoke", headers=h_admin)
             assert rev.status_code == 200
             assert rev.json()["auth_state"] == "revoked"
+
+            # Aggregated worker CLI capabilities merge into /v1/cloud/cli-status
+            store.register_node({"node_id": "pi5", "hostname": "raspberrypi", "architecture": "aarch64", "ram_mb": 4096, "tier": "primary_worker"}, "tok")
+            store.heartbeat("pi5", {"cli_capabilities": [{"cli": "wrangler", "provider": "cloudflare", "status": "unauthenticated", "installation_scope": "execution_helper", "path": "/home/bchbenjamin/.local/bin/wrangler", "version": "4.171.0"}]})
+            merged_cli = client.get("/v1/cloud/cli-status?run_auth_check=false", headers=h_admin).json()
+            assert "pi5" in merged_cli["worker_clis"]
+            wr = next(c for c in merged_cli["clis"] if c["cli"] == "wrangler")
+            assert wr["node_id"] == "pi5" and wr["availability_scope"] == "execution_helper"
     finally:
         middleware.token_manager.store = prev
+
+
+def test_render_adapter_service_logs_and_cli_yaml(monkeypatch, tmp_path):
+    from control_plane.cloud.registry import RenderAdapter
+
+    render_dir = tmp_path / ".render"
+    render_dir.mkdir()
+    (render_dir / "cli.yaml").write_text("api_key: rnd_test_yaml_key\n")
+    monkeypatch.delenv("RENDER_API_KEY", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/services"):
+            return httpx.Response(200, json=[{"service": {"id": "srv-1", "name": "ai-agent", "region": "oregon", "suspended": "not_suspended"}}])
+        if request.url.path.endswith("/services/srv-1/logs"):
+            return httpx.Response(200, json={"logs": ["started"]})
+        raise AssertionError(f"Unexpected path {request.url.path}")
+
+    client = httpx.Client(base_url="https://api.render.com/v1", transport=httpx.MockTransport(handler))
+    try:
+        adapter = RenderAdapter()
+        state, _ = adapter.detect_auth_state()
+        assert state == "connected"
+        logs_res = adapter.execute_operation("service_logs", {"service_id": "srv-1"}, http_client=client)
+        assert logs_res["status"] == "succeeded" and logs_res["data"] == {"logs": ["started"]}
+    finally:
+        client.close()

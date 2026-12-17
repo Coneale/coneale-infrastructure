@@ -229,10 +229,16 @@ def submit_task(
             else:
                 consequences = f"Runs the requested {body.operation} operation on {body.target_node}; effects depend on the reviewed payload."
     max_timeout = max_task_timeout_seconds()
-    payload_timeout = body.payload.get("timeout") if isinstance(body.payload, dict) else None
+    payload_timeout = None
+    if isinstance(body.payload, dict):
+        raw_t = body.payload.get("timeout")
+        raw_ts = body.payload.get("timeout_seconds")
+        if raw_t is not None and raw_ts is not None and raw_t != raw_ts:
+            raise HTTPException(400, "Conflicting payload.timeout and payload.timeout_seconds")
+        payload_timeout = raw_ts if raw_ts is not None else raw_t
     if payload_timeout is not None:
         if type(payload_timeout) is not int or not 1 <= payload_timeout <= max_timeout:
-            raise HTTPException(400, f"payload.timeout must be an integer from 1 to {max_timeout} seconds")
+            raise HTTPException(400, f"payload timeout must be an integer from 1 to {max_timeout} seconds")
     effective_timeout = body.timeout_seconds if body.timeout_seconds is not None else (
         payload_timeout if payload_timeout is not None else default_task_timeout_seconds()
     )
@@ -321,6 +327,36 @@ def list_tasks(
         item.pop("trusted_execution", None)
         sanitized.append(_approval_metadata(item))
     return {"tasks": sanitized, "count": len(sanitized), "limit": max(1, min(limit, 200)), "offset": max(0, offset)}
+
+
+@router.get("/deployments")
+def list_deployments(
+    limit: int = 10,
+    client: dict = Depends(require_scope("nodes:read")),
+):
+    """Return non-sensitive Coneale deployment status records without exposing private task payloads."""
+    bounded = max(1, min(limit, 50))
+    rows = get_store().list_tasks(operation=OPERATION, limit=bounded)
+    deployments = []
+    for row in rows:
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        result = row.get("result") if isinstance(row.get("result"), dict) else {}
+        deployments.append({
+            "task_id": row["task_id"],
+            "target_node": row.get("target_node"),
+            "action": payload.get("action"),
+            "release": payload.get("release") or payload.get("revision"),
+            "status": row.get("status"),
+            "lifecycle_state": row.get("lifecycle_state"),
+            "requires_approval": bool(row.get("requires_approval")),
+            "approved": bool(row.get("approved")),
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+            "completed_at": row.get("completed_at"),
+            "verification": result.get("verification"),
+            "error": row.get("error"),
+        })
+    return {"deployments": deployments, "count": len(deployments)}
 
 
 @router.get("/tasks/pending-approval")

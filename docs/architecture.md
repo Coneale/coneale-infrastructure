@@ -49,3 +49,6 @@ This document consolidates the live Coneale architecture across control plane, e
    - Wayland (`labwc`) native inspection (`grim`, `wlr-randr`, `wtype`, `wayland-mcp`) and consent-based browser integration with explicit session selection, visible indicators, expiry, and revocation.
 6. **AI Inference Gateway (`ai.bchbenjamin.in`)**:
    - Layer 1 inference-only router (OpenAI/Anthropic-compatible APIs) isolated from personal context and control-plane credentials.
+7. **Trust Domain Isolation & Legacy Optionality**:
+   - Oracle (`oci-hermes`) and Raspberry Pi loopback (`127.0.0.1:8000`) maintain separate token stores; Oracle-issued `PAI_HERMES_API_KEY` tokens are intentionally rejected by Pi loopback rather than bridging trust boundaries without explicit configuration.
+   - `simular_box` (`box_health_probe`) is retained solely as a `legacy-optional` compatibility adapter and is not a required Coneale infrastructure dependency.

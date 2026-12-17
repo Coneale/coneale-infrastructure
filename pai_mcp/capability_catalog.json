@@ -30,12 +30,12 @@
     {
       "id": "simular_box",
       "kind": "native-mcp",
-      "access": "native Box MCP; external read-only allowlist and fixed health probes",
+      "optional": true,
+      "access": "Legacy optional Box MCP compatibility adapter (not a required Coneale dependency); external read-only allowlist and fixed health probe",
       "scope": "box:read",
-      "state": "partial-federation",
+      "state": "legacy-optional",
       "dependencies": [
-        "Simulax Box",
-        "upstream credential"
+        "Optional external Box MCP (not required for Coneale)"
       ],
       "doc": "docs/deployment/external-brain-mcp.md"
     },

@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -46,6 +47,7 @@ class NodeAgent:
         self._running = False
         self._active_task_id: str | None = None
         self._lock = threading.Lock()
+        self._helper_probe_cache: tuple[float, dict[str, Any]] | None = None
 
     def _headers(self) -> dict[str, str]:
         if not self.node_token:
@@ -59,24 +61,109 @@ class NodeAgent:
         except Exception:
             return 0
 
-    @staticmethod
-    def _detect_environment_capabilities() -> dict[str, Any]:
+    def _probe_helper_capabilities(self) -> dict[str, Any]:
+        """Inspect user-context graphical session and CLIs via the narrow execution helper."""
+        helper = self.runner.execution_helper
+        if not helper or not Path(helper).is_file():
+            return {}
+        now = time.monotonic()
+        if self._helper_probe_cache and now - self._helper_probe_cache[0] < 60.0:
+            return self._helper_probe_cache[1]
+        probe_script = (
+            "import glob, json, os, platform, shutil, subprocess\n"
+            "from pathlib import Path\n"
+            "home = Path.home()\n"
+            "path = ':'.join([str(home/'.local/bin'), str(home/'.npm-global/bin'), '/usr/local/bin', os.environ.get('PATH','')])\n"
+            "wayland = []\n"
+            "for d in (os.environ.get('XDG_RUNTIME_DIR',''), f'/run/user/{os.getuid()}', '/run/user/1000'):\n"
+            "    if d and os.path.isdir(d):\n"
+            "        wayland.extend(glob.glob(os.path.join(d, 'wayland-*')))\n"
+            "        if wayland: break\n"
+            "tools = {t: bool(shutil.which(t, path=path)) for t in ('gh','wrangler','render','gcloud','oci','vercel','turso','neonctl','cloudflared','grim','wtype','node','python3')}\n"
+            "browser = next((b for b in ('google-chrome','google-chrome-stable','chromium','chromium-browser','microsoft-edge') if shutil.which(b, path=path)), None)\n"
+            "specs = {\n"
+            "  'wrangler': ('cloudflare', ['--version'], ['whoami']),\n"
+            "  'render': ('render', ['--version'], ['whoami']),\n"
+            "  'gh': ('github', ['--version'], ['auth', 'status']),\n"
+            "  'gcloud': ('gcp', ['--version'], ['auth', 'list', '--format=json']),\n"
+            "  'oci': ('oci', ['--version'], None),\n"
+            "  'vercel': ('vercel', ['--version'], ['whoami']),\n"
+            "  'turso': ('turso', ['--version'], ['auth', 'token']),\n"
+            "  'neonctl': ('neon', ['--version'], ['me']),\n"
+            "}\n"
+            "cli_caps = []\n"
+            "env = {**os.environ, 'PATH': path, 'DO_NOT_TRACK': '1', 'NO_COLOR': '1'}\n"
+            "if (home / '.config/.wrangler').is_dir(): env.setdefault('XDG_CONFIG_HOME', str(home / '.config'))\n"
+            "for name, (prov, vargs, aargs) in specs.items():\n"
+            "  b = shutil.which(name, path=path)\n"
+            "  if not b:\n"
+            "    cli_caps.append({'cli':name,'provider':prov,'status':'missing','installation_scope':'missing','on_path':False,'path':None,'version':None,'architecture':platform.machine(),'detail':f'{name} is not installed'})\n"
+            "    continue\n"
+            "  scope = 'system' if b.startswith(('/usr/bin/','/usr/local/bin/','/bin/')) else 'execution_helper'\n"
+            "  try:\n"
+            "    vp = subprocess.run([b,*vargs],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=6,env=env)\n"
+            "    ver = (vp.stdout or '').strip().splitlines()[0][:120] if (vp.stdout or '').strip() else None\n"
+            "  except Exception:\n"
+            "    ver = None\n"
+            "  status, detail = 'unauthenticated', f'{name} requires authentication'\n"
+            "  if name == 'oci':\n"
+            "    if (home/'.oci/config').is_file(): status, detail = 'operational', 'OCI CLI config present'\n"
+            "    else: status, detail = 'unauthenticated', 'OCI CLI installed; ~/.oci/config not present'\n"
+            "  elif aargs:\n"
+            "    try:\n"
+            "      ap = subprocess.run([b,*aargs],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=8,env=env)\n"
+            "      out = (ap.stdout or '').strip(); low = out.lower()\n"
+            "      if ap.returncode == 0 and 'not authenticated' not in low and 'login' not in low:\n"
+            "        if name == 'gcloud' and (out == '[]' or not out): status, detail = 'unauthenticated', 'No active gcloud account'\n"
+            "        else: status, detail = 'operational', f'{name} authenticated via execution_helper'\n"
+            "      elif any(tok in low for tok in ('permission','forbidden','insufficient','403','scope')):\n"
+            "        status, detail = 'insufficient_permissions', f'{name} insufficient permissions'\n"
+            "    except Exception:\n"
+            "      status, detail = 'unavailable', f'{name} auth probe timed out'\n"
+            "  cli_caps.append({'cli':name,'provider':prov,'status':status,'installation_scope':scope,'on_path':True,'path':b,'version':ver,'architecture':platform.machine(),'detail':detail})\n"
+            "ssd = any(Path(d).exists() for d in ('/dev/nvme0n1','/dev/sda'))\n"
+            "print(json.dumps({'wayland':bool(wayland),'tools':tools,'browser':browser,'cli_capabilities':cli_caps,'ssd_present':ssd,'cf_token_file':(home/'.config/coneale/cloudflare-api.token').is_file()}))\n"
+        )
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/sudo", "-n", helper, "user-exec", "--", "python3", "-c", probe_script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout.strip())
+                self._helper_probe_cache = (now, parsed)
+                return parsed
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+        return {}
+
+    def _detect_environment_capabilities(self) -> dict[str, Any]:
         """Inspect local desktop, browser, storage mounts, and installed CLIs without failing."""
         capabilities = ["terminal", "systemd", "context"]
         desktop_session = None
         desktop_available = False
+        desktop_via = None
         uid = os.getuid() if hasattr(os, "getuid") else 1000
         for candidate_uid in (uid, 1000):
             runtime_dir = Path(f"/run/user/{candidate_uid}")
-            if runtime_dir.is_dir():
-                if list(runtime_dir.glob("wayland-*")):
+            try:
+                if runtime_dir.is_dir() and list(runtime_dir.glob("wayland-*")):
                     desktop_available = True
                     desktop_session = "wayland"
+                    desktop_via = "direct"
                     capabilities.extend(["graphical", "wayland"])
                     break
+            except OSError:
+                pass
         if not desktop_available and os.environ.get("DISPLAY"):
             desktop_available = True
             desktop_session = "x11"
+            desktop_via = "direct"
             capabilities.extend(["graphical", "x11"])
         browser_path = None
         for b in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"):
@@ -89,16 +176,36 @@ class NodeAgent:
         tools: dict[str, bool] = {}
         for tool in ("gh", "wrangler", "render", "gcloud", "oci", "vercel", "turso", "neonctl", "cloudflared", "grim", "wtype", "node", "python3"):
             tools[tool] = bool(shutil.which(tool) or (Path.home() / ".local/bin" / tool).is_file())
+        helper_data = self._probe_helper_capabilities()
+        if helper_data:
+            if not desktop_available and helper_data.get("wayland"):
+                desktop_available = True
+                desktop_session = "wayland"
+                desktop_via = "execution_helper"
+                capabilities.extend(["graphical", "wayland"])
+            if not browser_path and helper_data.get("browser"):
+                browser_path = helper_data["browser"]
+                capabilities.append("browser")
+            for k, v in (helper_data.get("tools") or {}).items():
+                if v:
+                    tools[k] = True
         mounts: list[dict[str, Any]] = []
+        low_disk_warning = False
         for mount_point in ("/", "/mnt/pi_data"):
             mp = Path(mount_point)
             if mp.exists() and (mount_point == "/" or os.path.ismount(mount_point)):
                 try:
                     u = shutil.disk_usage(mount_point)
+                    total_mb = u.total // (1024 * 1024)
+                    avail_mb = u.free // (1024 * 1024)
+                    used_pct = round(((u.total - u.free) / u.total) * 100.0, 1) if u.total else 0.0
+                    if mount_point == "/" and (avail_mb < 5120 or used_pct >= 85.0):
+                        low_disk_warning = True
                     mounts.append({
                         "mount": mount_point,
-                        "total_mb": u.total // (1024 * 1024),
-                        "available_mb": u.free // (1024 * 1024),
+                        "total_mb": total_mb,
+                        "available_mb": avail_mb,
+                        "used_percent": used_pct,
                     })
                 except OSError:
                     pass
@@ -106,10 +213,15 @@ class NodeAgent:
             "capabilities": sorted(set(capabilities)),
             "desktop_available": desktop_available,
             "desktop_session": desktop_session,
+            "desktop_via": desktop_via,
             "browser_available": bool(browser_path),
             "browser_binary": Path(browser_path).name if browser_path else None,
             "installed_tools": tools,
+            "cli_capabilities": helper_data.get("cli_capabilities") or [],
+            "cloudflare_token_configured": bool(helper_data.get("cf_token_file")),
+            "ssd_present": helper_data.get("ssd_present"),
             "mounts": mounts,
+            "low_disk_warning": low_disk_warning,
         }
 
     def get_node_status(self) -> dict[str, Any]:
@@ -156,9 +268,14 @@ class NodeAgent:
             "worker_version": "0.2.0",
             "desktop_available": env_caps["desktop_available"],
             "desktop_session": env_caps["desktop_session"],
+            "desktop_via": env_caps["desktop_via"],
             "browser_available": env_caps["browser_available"],
             "browser_binary": env_caps["browser_binary"],
             "installed_tools": env_caps["installed_tools"],
+            "cli_capabilities": env_caps["cli_capabilities"],
+            "cloudflare_token_configured": env_caps["cloudflare_token_configured"],
+            "ssd_present": env_caps["ssd_present"],
+            "low_disk_warning": env_caps["low_disk_warning"],
             "mounts": env_caps["mounts"],
             "status": "healthy",
         }

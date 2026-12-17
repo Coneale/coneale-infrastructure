@@ -345,3 +345,6 @@ def test_owner_controls_manifest_includes_cloud_browser_app_and_mcp_oauth():
         assert (ROOT / path).is_file()
     assert "mcp-oauth.js" in auth_block
     assert (ROOT / "deployment/gcp/hermes_auth/src/mcp-oauth.js").is_file()
+    assert "PAI_CONSOLE_TOKEN_FILE" in installer
+    assert "console-api-token" in installer
+    assert 'set(data.get("scopes",[]))!={"tasks:approve"}' in installer

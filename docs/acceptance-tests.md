@@ -1,6 +1,21 @@
 # Coneale Acceptance Tests
 
-## Verification Results (2026-12-17, branch `fix/coneale-master-repair`)
+## Verification Results (2026-12-17, Sprint 2 branch `fix/coneale-sprint2-stabilization`)
+
+- Python compile check (`python -m compileall -q control-plane personal-ai-api node-agent pai_mcp integrations`): **PASSED**
+- Shell syntax check (`bash -n deployment/oracle/update-owner-controls.sh`): **PASSED**
+- Core Python test suite (`pytest -q tests --ignore=tests/unit/test_windows_worker.py`): **354 passed, 4 skipped**
+- Windows worker suite (`pytest -q tests/unit/test_windows_worker.py` with system PIL): **12 passed, 1 skipped**
+- Study worker acceptance (`tests/study_worker_acceptance.py` in `coneale-study` venv): **7 passed**
+- `hermes_auth` JS test suite (`npm test` in `deployment/gcp/hermes_auth`): **54 passed, 0 failed**
+- Cloudflare admin worker suite (`node --test deployment/cloudflare/coneale-admin/worker.test.mjs`): **5 passed, 0 failed**
+- Live `pai-agent` execution-helper probe (`sudo -n /usr/local/libexec/pai-privileged user-exec -- ...`): **PASSED** (detects `/run/user/1000/wayland-0`, `gh`, `wrangler`, `render`, `cloudflared`, `google-chrome` without weakening `ProtectHome`)
+- Live Monid Clerk OAuth discovery (`discoverOAuthMetadata('https://mcp.monid.ai/v1')`): **PASSED** (`authorization_server=https://clerk.app.monid.ai`)
+- Live Pi Wayland desktop screenshot (`coneale-desktop screenshot '{}'`) & local browser fetch (`coneale-browser fetch`): **PASSED**
+- Live Oracle MCP `tools/list` via `https://relay-gcp.bchbenjamin.in/pi/mcp/mcp`: **HTTP 200, 49 tools** (Sprint 2 adds `list_deployments` -> **50 tools**)
+- Pi disk hygiene cleanup (`go-build`, `uv`, `npm _cacache`): **PASSED** (freed 5.5 GiB: `6.5G -> 12G` free, `89% -> 79%` used)
+
+## Previous Sprint Results (2026-12-17, branch `fix/coneale-master-repair`)
 
 - Python compile check (`python -m compileall -q control-plane personal-ai-api node-agent pai_mcp integrations`): **PASSED**
 - Shell syntax check (`find . -name "*.sh" ... -exec bash -n {} +`): **PASSED**
