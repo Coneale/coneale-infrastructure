@@ -281,3 +281,59 @@ def test_runtime_incompatible_node_classification_and_extra_bin_discovery(monkey
     res = reg.check_cli_capability("wrangler")
     assert res["status"] == "runtime_incompatible"
     assert "v22.12.0" in res["detail"]
+
+
+def test_render_functional_readiness_states_and_single_workspace_recovery(monkeypatch):
+    import control_plane.cloud.registry as reg
+
+    monkeypatch.setattr(reg, "_find_cli_binary", lambda spec: ("/home/u/.local/bin/render", True))
+
+    # 1. Authenticated, workspace missing, 1 unambiguous workspace -> workspace_required in read probe
+    def probe_ws_missing(argv, env=None):
+        if argv[1:2] == ["--version"]:
+            return (0, "render v2.44.0")
+        if argv[1:2] == ["whoami"]:
+            return (0, "bchbenjamin@gmail.com")
+        if argv[1:3] == ["workspace", "current"]:
+            return (1, "No active workspace selected. Run `render workspace set`.")
+        if argv[1:2] == ["workspaces"]:
+            return (0, '[{"id":"tea-only-1","name":"My Workspace"}]')
+        raise AssertionError(f"Unexpected probe {argv}")
+
+    monkeypatch.setattr(reg, "_run_cli_probe", probe_ws_missing)
+    res_ws = reg.check_cli_capability("render")
+    assert res_ws["status"] == "workspace_required"
+    assert "tea-only-1" in res_ws["detail"]
+
+    # 2. Automatic single-workspace recovery via RenderAdapter.execute_operation("recover")
+    ws_selected = False
+
+    def probe_recover(argv, env=None):
+        nonlocal ws_selected
+        if argv[1:2] == ["whoami"]:
+            return (0, "bchbenjamin@gmail.com")
+        if argv[1:3] == ["workspace", "current"]:
+            return (0, '{"id":"tea-only-1","name":"My Workspace"}') if ws_selected else (1, "workspace not set")
+        if argv[1:2] == ["workspaces"]:
+            return (0, '[{"id":"tea-only-1","name":"My Workspace"}]')
+        if argv[1:3] == ["workspace", "set"]:
+            assert argv[3] == "tea-only-1"
+            ws_selected = True
+            return (0, "Workspace set")
+        if argv[1:2] == ["services"]:
+            return (0, '[{"service":{"id":"srv-1","name":"portfolio-api"}}]')
+        raise AssertionError(f"Unexpected probe {argv}")
+
+    monkeypatch.setattr(reg, "_run_cli_probe", probe_recover)
+    rec = reg.RenderAdapter().execute_operation("recover", {})
+    assert rec["status"] == "succeeded"
+    assert rec["cli_readiness"]["status"] == "operational"
+
+    # 3. Workspace selected, but `render services` inventory probe fails -> service_inventory_unavailable
+    monkeypatch.setattr(
+        reg,
+        "_run_cli_probe",
+        lambda argv, env=None: (0, '{"id":"tea-only-1","name":"My Workspace"}') if argv[1] in ("--version", "whoami", "workspace") else (1, "upstream 502"),
+    )
+    res_svc_fail = reg.check_cli_capability("render")
+    assert res_svc_fail["status"] == "service_inventory_unavailable"

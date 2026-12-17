@@ -266,7 +266,7 @@ def available_integrations(scopes: set[str], *, include_live_health: bool = Fals
             "status": "ready" if ready else "executor_not_installed",
         }
         if include_live_health and ready:
-            health = beeper_health_status(run_probe=True)
+            health = beeper_health_status(run_probe=False)
             entry["status"] = health["state"]
             entry["health"] = health
         integrations.append(entry)

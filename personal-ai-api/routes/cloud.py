@@ -54,6 +54,10 @@ def _worker_provider_hint(provider: str, store) -> tuple[str, str] | None:
             st = item.get("status")
             if st == "operational":
                 return "connected", f"CLI operational via worker {nid} ({item.get('installation_scope', 'execution_helper')})"
+            if st == "workspace_required":
+                return "configuration_required", item.get("detail") or f"CLI on worker {nid} requires workspace/project selection"
+            if st == "service_inventory_unavailable":
+                return "unavailable", item.get("detail") or f"CLI on worker {nid} service inventory probe failed"
             if st == "insufficient_permissions":
                 return "insufficient_permissions", f"CLI on worker {nid} has insufficient permissions"
             if st == "unauthenticated":
@@ -101,7 +105,7 @@ def get_cloud_cli_status(
     ]
     worker_clis: dict[str, list[dict[str, Any]]] = {}
     best_by_cli: dict[str, dict[str, Any]] = {entry["cli"]: entry for entry in control_plane_clis}
-    rank = {"operational": 6, "insufficient_permissions": 5, "unauthenticated": 4, "off_path": 3, "runtime_incompatible": 2, "unavailable": 1, "missing": 0}
+    rank = {"operational": 8, "insufficient_permissions": 7, "service_inventory_unavailable": 6, "workspace_required": 5, "unauthenticated": 4, "off_path": 3, "runtime_incompatible": 2, "unavailable": 1, "missing": 0}
     for node in get_store().list_nodes():
         if node.get("status") != "online":
             continue
@@ -273,6 +277,11 @@ def sync_cloud_provider(
     if existing and existing.get("auth_state") == "revoked":
         config = {**(config or {}), "auth_state": "revoked"}
     result = adapter.sync(config)
+    if provider == "render" and hasattr(adapter, "execute_operation"):
+        rec = adapter.execute_operation("recover", {}, config=config)
+        if result.auth_state != "connected" and rec.get("status") == "workspace_required":
+            result.auth_state = "configuration_required"
+            result.error = (rec.get("cli_readiness") or {}).get("detail") or result.error
     saved = get_store().upsert_cloud_provider(
         {
             "provider": adapter.provider,
@@ -328,6 +337,11 @@ def run_cloud_operation(
     config = existing.get("config") if existing else None
     if body.operation in ("status", "discover", "dns_inspect", "tunnel_inspect"):
         result = adapter.sync(config)
+    if provider == "render" and hasattr(adapter, "execute_operation"):
+        rec = adapter.execute_operation("recover", {}, config=config)
+        if result.auth_state != "connected" and rec.get("status") == "workspace_required":
+            result.auth_state = "configuration_required"
+            result.error = (rec.get("cli_readiness") or {}).get("detail") or result.error
         output = {
             "provider": body.provider,
             "operation": body.operation,

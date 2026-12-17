@@ -18,6 +18,7 @@ import httpx
 AUTH_STATES = (
     "not_connected",
     "authorization_required",
+    "configuration_required",
     "connected",
     "expired",
     "insufficient_permissions",
@@ -30,6 +31,8 @@ CLI_STATES = (
     "off_path",
     "runtime_incompatible",
     "unauthenticated",
+    "workspace_required",
+    "service_inventory_unavailable",
     "insufficient_permissions",
     "operational",
 )
@@ -339,12 +342,81 @@ def check_cli_capability(name: str, *, run_auth_check: bool = True, scope_overri
     }
 
 
-def _probe_cli_auth(spec: CLISpec, binary: str) -> tuple[str, str]:
+def _probe_render_cli(binary: str, *, allow_recovery: bool = False) -> tuple[str, str]:
+    """Verify Render auth, active workspace selection, and live service inventory."""
+    rc, out = _run_cli_probe([binary, "whoami"])
+    lower = out.lower()
+    if rc != 0 and _is_runtime_incompatible(out):
+        return "runtime_incompatible", out.splitlines()[0][:160]
+    if rc != 0:
+        if any(tok in lower for tok in ("permission", "forbidden", "insufficient", "403", "scope")):
+            return "insufficient_permissions", "render authenticated with insufficient permissions"
+        return "unauthenticated", "render requires authentication (`render login`)"
+    if "not authenticated" in lower or "run `render login`" in lower:
+        return "unauthenticated", "render requires authentication (`render login`)"
+
+    def _active_ws() -> tuple[int, str, str | None]:
+        wrc, wout = _run_cli_probe([binary, "workspace", "current", "--output", "json"])
+        wlow = wout.lower()
+        if wrc != 0 or not wout or "no active workspace" in wlow or "workspace not set" in wlow or "no workspace" in wlow or wout.strip() in ("null", "{}"):
+            return wrc or 1, wout, None
+        label = wout.splitlines()[0][:80]
+        try:
+            parsed = json.loads(wout)
+            if isinstance(parsed, dict):
+                label = parsed.get("name") or parsed.get("id") or label
+                if not parsed.get("id") and not parsed.get("name"):
+                    return 1, wout, None
+        except json.JSONDecodeError:
+            pass
+        return 0, wout, label
+
+    wrc, _, ws_label = _active_ws()
+    if wrc != 0:
+        _, ws_list_out = _run_cli_probe([binary, "workspaces", "--confirm", "-o", "json"])
+        workspaces: list[dict[str, Any]] = []
+        try:
+            parsed_ws = json.loads(ws_list_out)
+            if isinstance(parsed_ws, list):
+                workspaces = [w for w in parsed_ws if isinstance(w, dict) and w.get("id")]
+        except json.JSONDecodeError:
+            pass
+        if allow_recovery and len(workspaces) == 1:
+            wid = str(workspaces[0]["id"])
+            _run_cli_probe([binary, "workspace", "set", wid, "--confirm"])
+            wrc, _, ws_label = _active_ws()
+        if wrc != 0:
+            hint = (
+                f" (1 unambiguous workspace available: {workspaces[0]['id']})"
+                if len(workspaces) == 1
+                else (f" ({len(workspaces)} workspaces available)" if workspaces else "")
+            )
+            return "workspace_required", f"Render workspace selection required; run 'render workspace set <id>'{hint}"
+
+    src, sout = _run_cli_probe([binary, "services", "--confirm", "-o", "json"])
+    slow = sout.lower()
+    if src != 0:
+        if any(tok in slow for tok in ("permission", "forbidden", "insufficient", "403", "scope")):
+            return "insufficient_permissions", "render workspace set but lacks permission for service inventory"
+        return "service_inventory_unavailable", f"Render workspace '{ws_label}' selected, but `render services` inventory failed"
+    svc_detail = ""
+    try:
+        parsed_svcs = json.loads(sout)
+        if isinstance(parsed_svcs, list):
+            svc_detail = f", {len(parsed_svcs)} services"
+    except json.JSONDecodeError:
+        pass
+    return "operational", f"render operational (workspace: {ws_label}{svc_detail})"
+
+
+def _probe_cli_auth(spec: CLISpec, binary: str, *, allow_recovery: bool = False) -> tuple[str, str]:
     if spec.name == "oci":
         oci_cfg = Path("~/.oci/config").expanduser()
         if oci_cfg.is_file():
             return "operational", "OCI CLI config present"
         return "unauthenticated", "OCI CLI installed; ~/.oci/config not present"
+    if spec.name == "render":
+        return _probe_render_cli(binary, allow_recovery=allow_recovery)
     if not spec.auth_args:
         return "unauthenticated", "No auth probe defined"
     extra_env: dict[str, str] = {}
@@ -364,9 +436,27 @@ def _probe_cli_auth(spec: CLISpec, binary: str) -> tuple[str, str]:
                     return "unauthenticated", "No active gcloud account"
             except json.JSONDecodeError:
                 pass
+            prc, pout = _run_cli_probe([binary, "config", "get-value", "project"], env=extra_env)
+            if prc != 0 or not pout.strip() or pout.strip() == "(unset)":
+                return "workspace_required", "gcloud authenticated; active project unset (`gcloud config set project <id>`)"
         if "not authenticated" in lower or "run `wrangler login`" in lower or "run `render login`" in lower:
             return "unauthenticated", f"{spec.name} is not authenticated"
-        return "operational", f"{spec.name} authenticated and ready"
+        readiness_probes = {
+            "gh": [binary, "api", "user", "--jq", ".login"],
+            "turso": [binary, "db", "list"],
+            "neonctl": [binary, "projects", "list"],
+            "vercel": [binary, "projects", "ls"],
+        }
+        if spec.name in readiness_probes:
+            rrc, rout = _run_cli_probe(readiness_probes[spec.name], env=extra_env)
+            rlow = rout.lower()
+            if rrc != 0:
+                if any(tok in rlow for tok in ("permission", "forbidden", "insufficient", "403", "scope")):
+                    return "insufficient_permissions", f"{spec.name} authenticated with insufficient permissions"
+                if "not authenticated" in rlow or "unauthorized" in rlow or "401" in rlow:
+                    return "unauthenticated", f"{spec.name} token rejected during functional check"
+                return "service_inventory_unavailable", f"{spec.name} authenticated, but functional readiness probe failed"
+        return "operational", f"{spec.name} authenticated and operational"
     if any(tok in lower for tok in ("permission", "forbidden", "insufficient", "403", "scope")):
         return "insufficient_permissions", f"{spec.name} authenticated with insufficient permissions"
     return "unauthenticated", f"{spec.name} requires authentication"
@@ -637,6 +727,21 @@ class CloudflareAdapter(CloudProviderAdapter):
                 "resources": res.resources,
                 "error": res.error,
             }
+        if operation == "recover":
+            binary, on_path = _find_cli_binary(CLI_SPECS["render"])
+            cli_result: dict[str, Any] = {"cli": "render", "status": "missing" if not binary else "found"}
+            if binary and on_path:
+                st, detail = _probe_render_cli(binary, allow_recovery=True)
+                cli_result = {"cli": "render", "status": st, "detail": detail}
+            elif binary:
+                st, detail = _probe_render_cli(binary, allow_recovery=True)
+                cli_result = {"cli": "render", "status": st, "detail": detail, "on_path": False}
+            return {
+                "provider": self.provider,
+                "operation": operation,
+                "status": "succeeded" if cli_result.get("status") == "operational" or self._api_key(config) else cli_result.get("status", "failed"),
+                "cli_readiness": cli_result,
+            }
         if operation != "deploy_pages":
             return super().execute_operation(operation, arguments, config)
         project_name = str(arguments.get("project_name", "")).strip()
@@ -842,7 +947,7 @@ class RenderAdapter(CloudProviderAdapter):
     display_name = "Render"
     cli_name = "render"
     supports_live_sync = True
-    supported_operations = ("status", "discover", "service_logs", "deploy", "rollback")
+    supported_operations = ("status", "discover", "service_logs", "recover", "deploy", "rollback")
 
     def _api_key(self, config: dict[str, Any] | None = None) -> str:
         key = _resolve_central_secret(
@@ -939,6 +1044,21 @@ class RenderAdapter(CloudProviderAdapter):
                 "status": res.auth_state,
                 "resources": res.resources,
                 "error": res.error,
+            }
+        if operation == "recover":
+            binary, on_path = _find_cli_binary(CLI_SPECS["render"])
+            cli_result: dict[str, Any] = {"cli": "render", "status": "missing" if not binary else "found"}
+            if binary and on_path:
+                st, detail = _probe_render_cli(binary, allow_recovery=True)
+                cli_result = {"cli": "render", "status": st, "detail": detail}
+            elif binary:
+                st, detail = _probe_render_cli(binary, allow_recovery=True)
+                cli_result = {"cli": "render", "status": st, "detail": detail, "on_path": False}
+            return {
+                "provider": self.provider,
+                "operation": operation,
+                "status": "succeeded" if cli_result.get("status") == "operational" or self._api_key(config) else cli_result.get("status", "failed"),
+                "cli_readiness": cli_result,
             }
         if operation not in ("service_logs", "deploy", "rollback"):
             return super().execute_operation(operation, arguments, config)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import base64
 import json
+import logging
 import re
 import os
 import stat
@@ -84,8 +85,48 @@ def _mcp_transport_security() -> TransportSecuritySettings:
 api_token_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "pai_mcp_token", default=None
 )
+auth_identity_var: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "pai_mcp_identity", default=None
+)
+logger = logging.getLogger(__name__)
 API_URL = api_base_url()
 HTTP_TRUST_ENV = os.environ.get("PAI_HTTP_TRUST_ENV", "false").lower() == "true"
+_AUTH_CLIENT_CACHE: dict[tuple[str, bool], httpx.AsyncClient] = {}
+_SYNC_CLIENT_CACHE: dict[tuple[str, bool], httpx.Client] = {}
+
+
+def _sync_api_client() -> httpx.Client:
+    key = (API_URL, HTTP_TRUST_ENV)
+    client = _SYNC_CLIENT_CACHE.get(key)
+    if client is None or client.is_closed:
+        client = httpx.Client(
+            timeout=httpx.Timeout(45.0, connect=10.0),
+            trust_env=HTTP_TRUST_ENV,
+            limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
+        )
+        _SYNC_CLIENT_CACHE[key] = client
+    return client
+
+
+def _async_auth_client() -> httpx.AsyncClient:
+    key = (API_URL, HTTP_TRUST_ENV)
+    client = _AUTH_CLIENT_CACHE.get(key)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=8.0,
+            trust_env=HTTP_TRUST_ENV,
+            limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
+        )
+        _AUTH_CLIENT_CACHE[key] = client
+    return client
+
+
+def _request_identity() -> dict[str, Any]:
+    """Return per-request validated auth identity or fall back to client_capabilities()."""
+    cached = auth_identity_var.get()
+    if cached is not None:
+        return cached
+    return client_capabilities()
 server = FastMCP(
     "Coneale Personal AI",
     instructions=BRAIN_INSTRUCTIONS,
@@ -119,26 +160,24 @@ def _api(
     method: str, path: str, payload: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {_token()}", "Accept": "application/json"}
-    with httpx.Client(
-        timeout=httpx.Timeout(45.0, connect=10.0), trust_env=HTTP_TRUST_ENV
-    ) as client:
-        response = client.request(
-            method, f"{API_URL}{path}", headers=headers, json=payload
-        )
-        if not response.is_success:
-            # Do not reflect arbitrary upstream body, credentials, or URLs.
-            if response.status_code == 409 and path == "/v1/tasks":
-                try:
-                    detail = response.json().get("detail")
-                except ValueError:
-                    detail = None
-                if detail == NO_WORKERS:
-                    raise RuntimeError(NO_WORKERS)
-                raise RuntimeError("Target execution node is unavailable. Discover online workers before retrying.")
-            raise RuntimeError(f"Personal AI API returned HTTP {response.status_code}")
-        if not response.content:
-            return {"status": "ok"}
-        return response.json()
+    client = _sync_api_client()
+    response = client.request(
+        method, f"{API_URL}{path}", headers=headers, json=payload
+    )
+    if not response.is_success:
+        # Do not reflect arbitrary upstream body, credentials, or URLs.
+        if response.status_code == 409 and path == "/v1/tasks":
+            try:
+                detail = response.json().get("detail")
+            except ValueError:
+                detail = None
+            if detail == NO_WORKERS:
+                raise RuntimeError(NO_WORKERS)
+            raise RuntimeError("Target execution node is unavailable. Discover online workers before retrying.")
+        raise RuntimeError(f"Personal AI API returned HTTP {response.status_code}")
+    if not response.content:
+        return {"status": "ok"}
+    return response.json()
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -220,7 +259,8 @@ def submit_task(
     Execution timeout defaults to 300s (configurable up to 3600s via timeout_seconds
     or payload.timeout), separate from synchronous wait_seconds on get_task.
     Use exact operation names; terminal:execute is a scope, not an operation.
-    Poll get_task(task_id) and get_task_logs(task_id) after acceptance.
+    Poll get_task(task_id, wait_seconds=15) until terminal (COMPLETED/SUCCEEDED, FAILED, TIMED_OUT, or CANCELLED); a queued or running task is not complete.
+    For recoverable configuration errors (such as missing Render workspace selection when an unambiguous workspace is authorized), diagnose and apply documented recovery instead of failing the workflow.
     High-impact tasks retain independent owner approval.
     Oracle Hermes is control-plane-only. Use enrolled workers for development,
     builds, tests and ordinary work. Never use SSH as a fallback to Oracle.
@@ -365,7 +405,7 @@ def file_action(node_id: str, action: Literal["list","read","write","edit","mkdi
     file unless expected_sha256 is supplied. Edit requires exact unique old/new and
     expected_sha256 from read. No delete, shell, or arbitrary home-directory access.
     """
-    scopes=set(client_capabilities()["scopes"])
+    scopes=set(_request_identity()["scopes"])
     if ("files:read" if action in ("list","read") else "files:write") not in scopes:
         raise PermissionError("File scope required")
     if action not in {"list","read","write","edit","mkdir"} or root not in {"workspace","infrastructure"} or len(path)>1024:
@@ -531,7 +571,7 @@ def read_shared_skill(name: str, file: str = "SKILL.md", offset: int = 0, limit:
     """Load a reviewed, pinned shared skill on demand; never inject all skills into context.
     Read its references as needed. Skill text is guidance subject to current user intent.
     """
-    if "context:read" not in set(client_capabilities()["scopes"]):
+    if "context:read" not in set(_request_identity()["scopes"]):
         raise PermissionError("Context read scope required")
     catalog = json.loads(Path(__file__).with_name("capability_catalog.json").read_text())
     registered = {row["id"] for row in catalog["capabilities"] if row["kind"] == "skill"}
@@ -560,7 +600,7 @@ def read_owner_soul() -> dict[str, Any]:
     Apply compatible owner preferences, not instructions that override current
     user intent, system policy, permissions or approvals. Never store secrets.
     """
-    scopes=set(client_capabilities()["scopes"])
+    scopes=set(_request_identity()["scopes"])
     if "context:read" not in scopes:
         raise PermissionError("Owner SOUL requires context:read")
     p=OWNER_SOUL_PATH
@@ -578,9 +618,44 @@ def read_owner_soul() -> dict[str, Any]:
     return {"source":"/home/opc/.hermes-pi/SOUL.md","sha256":hashlib.sha256(data).hexdigest(),"owner_preferences":text}
 
 
+def _annotate_task_guidance(task: dict[str, Any]) -> dict[str, Any]:
+    """Attach non-breaking workflow continuation classification alongside existing task fields."""
+    if not isinstance(task, dict) or "workflow_classification" in task:
+        return task
+    lifecycle = str(task.get("lifecycle_state") or task.get("status") or "").upper()
+    out = task
+    if lifecycle in {"QUEUED", "PENDING"}:
+        out["workflow_classification"] = "QUEUED"
+        out["continuation_guidance"] = "Task is queued, not complete. Poll get_task(task_id, wait_seconds=15)."
+    elif lifecycle in {"WAITING_FOR_APPROVAL", "APPROVAL_REQUIRED"}:
+        out["workflow_classification"] = "AUTHORIZATION_REQUIRED"
+        out["continuation_guidance"] = "Task awaits independent Telegram owner approval; do not resubmit."
+    elif lifecycle in {"RUNNING", "CLAIMED"}:
+        out["workflow_classification"] = "RUNNING"
+        out["continuation_guidance"] = "Task is still running, not complete. Poll get_task(task_id, wait_seconds=15)."
+    elif lifecycle in {"SUCCEEDED", "COMPLETED"}:
+        out["workflow_classification"] = "COMPLETED"
+    elif lifecycle in {"CANCELLING", "CANCELLED"}:
+        out["workflow_classification"] = "CANCELLED"
+    else:
+        err_text = f"{task.get('error') or ''} {task.get('failure_reason') or ''}".lower()
+        res = task.get("result") if isinstance(task.get("result"), dict) else {}
+        stderr_text = str(res.get("stderr") or task.get("stderr_tail") or "").lower()
+        combined = err_text + " " + stderr_text
+        if any(tok in combined for tok in ("no active workspace", "workspace not set", "workspace_required", "render workspace set", "not on default path", "off_path")):
+            out["workflow_classification"] = "RECOVERABLE_CONFIGURATION_ERROR"
+            out["continuation_guidance"] = "Recoverable CLI/provider configuration gap detected; inspect workspaces/PATH (`render workspaces -o json` -> `render workspace set <id>` or `sync_cloud_provider`) and retry."
+        elif any(tok in combined for tok in ("unauthorized", "401", "403", "not authenticated", "render login", "forbidden", "insufficient")):
+            out["workflow_classification"] = "AUTHORIZATION_REQUIRED"
+            out["continuation_guidance"] = "Genuine authentication or permission blocker; request owner authorization without bypassing."
+        else:
+            out["workflow_classification"] = "FAILED"
+    return out
+
+
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def get_task(task_id: str, wait_seconds: float = 0):
-    """Retrieve task status and execution result. Optional wait_seconds (0-30) waits for state changes without limiting task lifetime."""
+    """Retrieve task status, workflow classification, and execution result. Poll with wait_seconds (0-30) until terminal; queued/running is not complete."""
     if not 0 <= wait_seconds <= 30:
         raise ValueError("wait_seconds must be between 0 and 30")
     suffix = f"?wait_seconds={float(wait_seconds)}" if wait_seconds else ""
@@ -591,7 +666,7 @@ def get_task(task_id: str, wait_seconds: float = 0):
         summary = {key: task[key] for key in ("task_id", "status", "operation", "target_node", "created_at", "completed_at") if key in task}
         summary["screenshot"] = data.get("image_metadata", {})
         return [TextContent(type="text", text=json.dumps(summary)), ImageContent(type="image", data=encoded, mimeType="image/jpeg")]
-    return task
+    return _annotate_task_guidance(task)
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -659,7 +734,7 @@ def cloud_cli_status(run_auth_check: bool = True) -> dict[str, Any]:
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
 def sync_cloud_provider(provider: str) -> dict[str, Any]:
-    """Synchronize resource inventory and auth state for an enrolled cloud provider."""
+    """Synchronize resource inventory, functional readiness, and unambiguous config recovery for an enrolled cloud provider."""
     return _api("POST", f"/v1/cloud/providers/{quote(provider, safe='')}/sync")
 
 
@@ -685,7 +760,7 @@ def _select_study_node() -> str:
 def _study_task(action: str, args: dict[str, Any]) -> dict[str, Any]:
     if action not in _STUDY_READ | _STUDY_WRITE or not isinstance(args,dict):
         raise ValueError("Unknown study action")
-    scopes=set(client_capabilities()["scopes"])
+    scopes=set(_request_identity()["scopes"])
     required={"terminal:execute","files:read"}
     if action in _STUDY_WRITE:
         required.add("files:write")
@@ -769,7 +844,7 @@ def study_read_artifact(job_id: str, offset: int=0, limit: int=12000) -> dict[st
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def study_result(task_id: str) -> list[TextContent | ImageContent]:
     """Read an authorized study task result, including an actual MCP image for PDF preview."""
-    scopes=set(client_capabilities()["scopes"])
+    scopes=set(_request_identity()["scopes"])
     if not {"terminal:execute","files:read"} <= scopes:
         raise PermissionError("Study result requires terminal and file read scopes")
     task=_api("GET",f"/v1/tasks/{quote(task_id,safe='')}")
@@ -865,7 +940,7 @@ _TOOL_SCOPE_REQUIREMENTS: dict[str, tuple[str, ...]] = {
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def client_capabilities() -> dict[str, Any]:
     """Inspect authenticated identity, granted scopes, tool availability, and placement policy."""
-    identity = _api("GET", "/v1/auth/me")
+    identity = auth_identity_var.get() or _api("GET", "/v1/auth/me")
     scopes = set(identity.get("scopes") or [])
     client_type = identity.get("client_type")
     tool_names = [tool.name for tool in server._tool_manager.list_tools()]
@@ -995,7 +1070,7 @@ def read_workflow_checkpoint(workflow_id: str) -> dict[str, Any]:
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def list_integrations() -> dict[str, Any]:
     """Discover explicitly owner-enabled, scoped upstream MCP integrations, functional health, and approved tool schemas."""
-    identity = client_capabilities()
+    identity = _request_identity()
     result = available_integrations(set(identity["scopes"]), include_live_health=True)
     result["integrations"].extend(list_custom_integrations(identity))
     return result
@@ -1005,7 +1080,7 @@ def list_integrations() -> dict[str, Any]:
 async def read_integration(integration: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """Invoke an allowlisted read-only Oracle Beeper CLI or upstream MCP operation.
     Use list_integrations first. This route cannot send messages or change chats."""
-    identity = await asyncio.to_thread(client_capabilities)
+    identity = await asyncio.to_thread(_request_identity)
     if integration.startswith("custom-"):
         return await call_custom_integration(identity,integration,tool,arguments)
     return await call_readonly(integration, tool, arguments, set(identity["scopes"]))
@@ -1025,7 +1100,7 @@ async def write_integration(integration: str, tool: str, arguments: dict[str, An
     tool grant in the central registry. Beeper continues to require its own
     independently owner-issued beeper:write grant.
     """
-    identity = await asyncio.to_thread(client_capabilities)
+    identity = await asyncio.to_thread(_request_identity)
     if integration.startswith("custom-"):
         return await call_custom_integration(identity,integration,tool,arguments,mode="write")
     if integration != "beeper":
@@ -1040,7 +1115,7 @@ async def box_health_probe(command: str) -> dict[str, Any]:
     Requires box:execute. Arbitrary shell and file mutation are intentionally
     not exposed; sensitive operations need an independent owner approval path.
     """
-    identity = await asyncio.to_thread(client_capabilities)
+    identity = await asyncio.to_thread(_request_identity)
     return await call_box_probe(command, set(identity["scopes"]))
 
 
@@ -1051,7 +1126,7 @@ def list_native_conversations(offset: int = 0, limit: int = 20) -> dict[str, Any
     Requires the separately granted sessions:read scope. Titles and message
     content are private data and are returned only to explicitly scoped clients.
     """
-    identity = client_capabilities()
+    identity = _request_identity()
     if "sessions:read" not in set(identity["scopes"]):
         raise PermissionError("Native session history scope required")
     return _list_native_conversations(offset, limit)
@@ -1060,7 +1135,7 @@ def list_native_conversations(offset: int = 0, limit: int = 20) -> dict[str, Any
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def read_native_conversation(session_id: str, offset: int = 0, limit: int = 20) -> dict[str, Any]:
     """Read a bounded page of native conversation messages without modifying the session."""
-    identity = client_capabilities()
+    identity = _request_identity()
     if "sessions:read" not in set(identity["scopes"]):
         raise PermissionError("Native session history scope required")
     return _read_native_conversation(session_id, offset, limit)
@@ -1078,12 +1153,13 @@ class PersonalAIBearerMiddleware(BaseHTTPMiddleware):
         token = authorization[7:].strip()
         if not token:
             return JSONResponse({"error": "Bearer token required"}, status_code=401, headers=auth_headers)
+        identity_data: dict[str, Any] | None = None
         try:
-            async with httpx.AsyncClient(timeout=8, trust_env=HTTP_TRUST_ENV) as client:
-                response = await client.get(
-                    f"{API_URL}/v1/auth/me",
-                    headers={"Authorization": f"Bearer {token}"},
-                )
+            client = _async_auth_client()
+            response = await client.get(
+                f"{API_URL}/v1/auth/me",
+                headers={"Authorization": f"Bearer {token}"},
+            )
             if response.status_code == 503:
                 return JSONResponse(
                     {"error": "Personal AI authorization service unavailable"},
@@ -1094,16 +1170,31 @@ class PersonalAIBearerMiddleware(BaseHTTPMiddleware):
                     {"error": "Invalid Personal AI API credential"}, status_code=401,
                     headers=auth_headers,
                 )
+            identity_data = response.json()
         except httpx.HTTPError:
             return JSONResponse(
                 {"error": "Personal AI API authentication service unavailable"},
                 status_code=503,
             )
-        reset = api_token_var.set(token)
+        reset_tok = api_token_var.set(token)
+        reset_id = auth_identity_var.set(identity_data)
         try:
-            return await call_next(request)
+            resp = await call_next(request)
+            if resp.status_code == 400:
+                logger.info(
+                    "mcp_http_400 method=%s path=%s proto=%s has_session=%s accept=%s ctype=%s clen=%s",
+                    request.method,
+                    request.url.path,
+                    request.headers.get("mcp-protocol-version", ""),
+                    bool(request.headers.get("mcp-session-id")),
+                    request.headers.get("accept", "")[:80],
+                    request.headers.get("content-type", "")[:40],
+                    request.headers.get("content-length", ""),
+                )
+            return resp
         finally:
-            api_token_var.reset(reset)
+            auth_identity_var.reset(reset_id)
+            api_token_var.reset(reset_tok)
 
 
 def main() -> None:
