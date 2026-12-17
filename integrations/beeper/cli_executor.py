@@ -110,7 +110,8 @@ def command(tool: str, args: dict[str, Any]) -> list[str]:
         _only(args, {"account"})
         return ["accounts", "show", _string(args.get("account"), "account", maximum=256), *common]
     if tool == "list_chats":
-        _only(args, {"limit", "account", "archived", "pinned", "muted", "unread", "low_priority"})
+        _only(args, {"limit", "account", "archived", "pinned", "muted", "unread", "low_priority",
+                     "cursor", "direction", "before_cursor", "after_cursor"})
         out = ["chats", "list", "--limit=" + str(_limit(args.get("limit"))), *common]
         if args.get("account") is not None:
             out.append("--account=" + _string(args["account"], "account", maximum=256))
@@ -121,6 +122,9 @@ def command(tool: str, args: dict[str, Any]) -> list[str]:
                 out.append(flag)
             elif args.get(key) is False:
                 out.append("--no-" + flag[2:])
+        c_dir, c_val = _resolve_cursor_args(args)
+        if c_val is not None:
+            out.append(("--before-cursor=" if c_dir == "before" else "--after-cursor=") + c_val)
         return out
     if tool == "get_chat":
         _only(args, {"chat_id"})
@@ -130,13 +134,12 @@ def command(tool: str, args: dict[str, Any]) -> list[str]:
         return ["chats", "search", *common, "--limit=" + str(_limit(args.get("limit"))),
                 "--", _string(args.get("query"), "query", maximum=300)]
     if tool == "list_messages":
-        _only(args, {"chat_id", "limit", "before_cursor", "after_cursor"})
+        _only(args, {"chat_id", "limit", "before_cursor", "after_cursor", "cursor", "direction"})
         out = ["messages", "list", "--chat=" + _string(args.get("chat_id"), "chat_id"),
                "--limit=" + str(_limit(args.get("limit"))), *common]
-        if args.get("before_cursor") is not None:
-            out.append("--before-cursor=" + _string(args["before_cursor"], "before_cursor"))
-        if args.get("after_cursor") is not None:
-            out.append("--after-cursor=" + _string(args["after_cursor"], "after_cursor"))
+        c_dir, c_val = _resolve_cursor_args(args)
+        if c_val is not None:
+            out.append(("--before-cursor=" if c_dir == "before" else "--after-cursor=") + c_val)
         return out
     if tool == "search_messages":
         _only(args, {"query", "limit", "chat_id", "account", "after", "before"})
@@ -472,6 +475,31 @@ def _chat_matches_query(chat: dict[str, Any], words: list[str]) -> bool:
     return all(w in haystack for w in words)
 
 
+def _resolve_cursor_args(args: dict[str, Any]) -> tuple[str, str | None]:
+    """Validate and normalize cursor/direction or before_cursor/after_cursor pagination."""
+    has_before = args.get("before_cursor") is not None
+    has_after = args.get("after_cursor") is not None
+    has_cursor = args.get("cursor") is not None
+    raw_dir = args.get("direction")
+    if has_before and has_after:
+        raise RequestError("invalid_argument", "Specify only one of before_cursor or after_cursor")
+    if has_cursor and (has_before or has_after):
+        raise RequestError("invalid_argument", "Specify cursor or before_cursor/after_cursor, not both")
+    if raw_dir is not None:
+        direction = _string(raw_dir, "direction", maximum=16).lower()
+        if direction not in {"before", "after"}:
+            raise RequestError("invalid_argument", "direction must be 'before' or 'after'")
+    else:
+        direction = "after" if has_after else "before"
+    if has_before:
+        return "before", _string(args["before_cursor"], "before_cursor")
+    if has_after:
+        return "after", _string(args["after_cursor"], "after_cursor")
+    if has_cursor:
+        return direction, _string(args["cursor"], "cursor")
+    return direction, None
+
+
 def _message_page_envelope(tool: str, page: dict[str, Any], requested_limit: int) -> dict[str, Any]:
     items = page.get("items") if isinstance(page, dict) else None
     if not isinstance(items, list):
@@ -482,11 +510,12 @@ def _message_page_envelope(tool: str, page: dict[str, Any], requested_limit: int
         newest = items[0].get("sortKey")
     if not isinstance(oldest, str) and items and isinstance(items[-1], dict):
         oldest = items[-1].get("sortKey")
+    has_more = bool(page.get("hasMore")) if isinstance(page, dict) else False
     out: dict[str, Any] = {
         "tool": tool,
         "result": {
             "data": items,
-            "hasMore": bool(page.get("hasMore")) if isinstance(page, dict) else False,
+            "hasMore": has_more,
             "oldestCursor": oldest,
             "newestCursor": newest,
         },
@@ -496,6 +525,7 @@ def _message_page_envelope(tool: str, page: dict[str, Any], requested_limit: int
             out["newest_cursor"] = newest
         if isinstance(oldest, str):
             out["oldest_cursor"] = oldest
+        out["has_more"] = has_more
         out["returned_count"] = len(items)
         out["requested_limit"] = requested_limit
     return out
@@ -525,6 +555,9 @@ def _execute_desktop_api(tool: str, args: dict[str, Any], base_url: str, token: 
         }
         fetch_limit = 100 if bool_filters else limit
         params.append(("limit", str(fetch_limit)))
+        c_dir, c_val = _resolve_cursor_args(args)
+        if c_val is not None:
+            params.extend([("direction", c_dir), ("cursor", c_val)])
         if args.get("account") is not None:
             for aid in _resolve_account_ids(base_url, token, _string(args["account"], "account", maximum=256)):
                 params.append(("accountIDs", aid))
@@ -549,14 +582,21 @@ def _execute_desktop_api(tool: str, args: dict[str, Any], base_url: str, token: 
                 if len(filtered) >= limit:
                     break
             items = filtered
+        has_more = bool(page.get("hasMore")) if isinstance(page, dict) else False
+        oldest = page.get("oldestCursor") if isinstance(page, dict) else None
+        newest = page.get("newestCursor") if isinstance(page, dict) else None
         return {
             "tool": tool,
             "result": {
                 "data": items[:limit],
-                "hasMore": bool(page.get("hasMore")) if isinstance(page, dict) else False,
-                "oldestCursor": page.get("oldestCursor") if isinstance(page, dict) else None,
-                "newestCursor": page.get("newestCursor") if isinstance(page, dict) else None,
+                "hasMore": has_more,
+                "oldestCursor": oldest,
+                "newestCursor": newest,
             },
+            "has_more": has_more,
+            "oldest_cursor": oldest,
+            "newest_cursor": newest,
+            "returned_count": len(items[:limit]),
         }
 
     if tool == "get_chat":
@@ -593,10 +633,9 @@ def _execute_desktop_api(tool: str, args: dict[str, Any], base_url: str, token: 
         cid = _string(args.get("chat_id"), "chat_id")
         limit = _limit(args.get("limit"))
         params = [("limit", str(limit))]
-        if args.get("before_cursor") is not None:
-            params.extend([("direction", "before"), ("cursor", _string(args["before_cursor"], "before_cursor"))])
-        elif args.get("after_cursor") is not None:
-            params.extend([("direction", "after"), ("cursor", _string(args["after_cursor"], "after_cursor"))])
+        c_dir, c_val = _resolve_cursor_args(args)
+        if c_val is not None:
+            params.extend([("direction", c_dir), ("cursor", c_val)])
         page = _desktop_http_get(
             base_url,
             token,

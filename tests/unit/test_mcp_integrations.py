@@ -126,3 +126,44 @@ def test_beeper_read_retries_transient_timeout_while_write_never_retries(monkeyp
     health = integrations.beeper_health_status(run_probe=False)
     assert health["state"] == "timed_out"
     assert health["recent_error_rate"] is not None
+
+
+def test_hot_path_avoids_redundant_probes_and_annotates_task_states(monkeypatch, tmp_path):
+    from pai_mcp import integrations, server as srv
+
+    key = tmp_path / "k"
+    kh = tmp_path / "kh"
+    key.write_text("k")
+    kh.write_text("kh")
+    monkeypatch.setattr(integrations, "_BEEPER_KEY", key)
+    monkeypatch.setattr(integrations, "_BEEPER_KNOWN_HOSTS", kh)
+
+    probe_calls = 0
+
+    def fake_ssh(tool, args, *, timeout_seconds):
+        nonlocal probe_calls
+        probe_calls += 1
+        return {"status": "connected_operational", "account_count": 2, "data": []}
+
+    monkeypatch.setattr(integrations, "_beeper_ssh_call", fake_ssh)
+    integrations.beeper_health_status(run_probe=True)
+    assert probe_calls == 1
+    # Warm available_integrations() uses cached health without forcing another SSH probe
+    res = integrations.available_integrations({"beeper:read"}, include_live_health=True)
+    assert probe_calls == 1
+    assert res["integrations"][0]["status"] == "connected_operational"
+
+    # Per-request auth_identity_var avoids extra client_capabilities HTTP fan-out
+    monkeypatch.setattr(srv, "client_capabilities", lambda: (_ for _ in ()).throw(AssertionError("should not call client_capabilities")))
+    tok = srv.auth_identity_var.set({"user": "owner", "client_id": "ext", "scopes": ["beeper:read"]})
+    try:
+        out = asyncio.run(srv.read_integration("beeper", "get_accounts", {}))
+        assert out["result"]["account_count"] == 2
+    finally:
+        srv.auth_identity_var.reset(tok)
+
+    assert srv._annotate_task_guidance({"status": "queued"})["workflow_classification"] == "QUEUED"
+    assert srv._annotate_task_guidance({"status": "running"})["workflow_classification"] == "RUNNING"
+    assert srv._annotate_task_guidance({"status": "completed"})["workflow_classification"] == "COMPLETED"
+    assert srv._annotate_task_guidance({"status": "failed", "error": "No active workspace selected"})["workflow_classification"] == "RECOVERABLE_CONFIGURATION_ERROR"
+    assert srv._annotate_task_guidance({"status": "failed", "error": "401 unauthorized"})["workflow_classification"] == "AUTHORIZATION_REQUIRED"

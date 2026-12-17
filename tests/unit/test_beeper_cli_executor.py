@@ -253,3 +253,59 @@ def test_desktop_rest_adapter_avoids_slow_chats_search_and_maps_errors(monkeypat
     with pytest.raises(m.RequestError) as err:
         m.execute("get_accounts", {})
     assert err.value.code == "rate_limited"
+
+
+def test_list_chats_and_messages_support_cursor_and_direction(monkeypatch):
+    import integrations.beeper.cli_executor as m
+
+    seen = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self, n=-1):
+            return json.dumps(self._payload).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(m, "_desktop_target_config", lambda: ("http://127.0.0.1:23374", "desktop-tok"))
+    monkeypatch.setattr(
+        m.urllib.request,
+        "urlopen",
+        lambda req, timeout=15: (
+            seen.append(req.full_url)
+            or FakeResp(
+                {
+                    "items": [{"id": "item-2", "sortKey": "99"}],
+                    "hasMore": False,
+                    "oldestCursor": "99",
+                    "newestCursor": "99",
+                }
+            )
+        ),
+    )
+
+    chat_page = m.execute("list_chats", {"limit": 2, "cursor": "cur-a", "direction": "before"})
+    assert chat_page["oldest_cursor"] == "99" and chat_page["has_more"] is False
+    assert any("/v1/chats?" in u and "direction=before" in u and "cursor=cur-a" in u for u in seen)
+
+    msg_page = m.execute(
+        "list_messages",
+        {"chat_id": "!c:beeper.local", "limit": 5, "cursor": "cur-b", "direction": "after"},
+    )
+    assert msg_page["has_more"] is False and msg_page["returned_count"] == 1
+    assert any("messages?" in u and "direction=after" in u and "cursor=cur-b" in u for u in seen)
+
+    # CLI fallback command preserves cursor flags too
+    assert "--before-cursor=cur-a" in m.command("list_chats", {"limit": 2, "cursor": "cur-a", "direction": "before"})
+    assert "--after-cursor=cur-b" in m.command("list_messages", {"chat_id": "!c", "cursor": "cur-b", "direction": "after"})
+
+    with pytest.raises(m.RequestError):
+        m.command("list_messages", {"chat_id": "!c", "cursor": "cur", "direction": "sideways"})
+    with pytest.raises(m.RequestError):
+        m.command("list_messages", {"chat_id": "!c", "cursor": "cur", "before_cursor": "b"})

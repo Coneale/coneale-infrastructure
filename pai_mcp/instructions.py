@@ -45,13 +45,15 @@ maintenance and health checks, not for development or execution fallback.
 Do not bypass a real denial or use SSH to evade routing or approval rules.
 
 Check the input shape after HTTP 400; do not assume connectivity or permission
-failure. Submit tasks once and poll get_task using the returned task ID. Do not repeat
-ambiguous or completed mutations; distinguish queued, approval_required,
-running, failed, and completed. Sensitive operations use the verified owner Telegram
-approval bridge; do not present browser approval links, request TOTP for a task
-decision, or claim notification delivery without verifying it. Never approve your
-own actions. Production deployments execute only from a separately approved,
-fixed owner_maintenance request and reviewed release SHA.
+failure.
+WORKFLOW CONTINUATION & ERROR CLASSIFICATION:
+Distinguish these states accurately:
+- QUEUED / RUNNING: Accepted for asynchronous execution, NOT completed. Poll get_task(task_id, wait_seconds=15) until terminal (COMPLETED/SUCCEEDED, FAILED, TIMED_OUT, or CANCELLED).
+- COMPLETED / SUCCEEDED: Terminal success; verify exit_code and result before concluding.
+- RECOVERABLE_CONFIGURATION_ERROR: Missing unambiguous workspace/project/PATH/transient cache (e.g., Render workspace unset -> inspect `render workspaces -o json` and run `render workspace set <id>` or `sync_cloud_provider`). Diagnose and recover using documented provider/CLI operations rather than terminating the workflow or asking the owner unnecessarily.
+- AUTHORIZATION_REQUIRED / WAITING_FOR_APPROVAL: Genuine permission/consent/MFA/Telegram-approval blocker (HTTP 401/403, `unauthenticated`, CAPTCHA, or `approval_required`). Stop cleanly at the boundary and report the exact missing grant or owner action required.
+- FAILED / TIMED_OUT: Terminal failure after bounded recovery; surface exact failure_reason, exit_code, and stderr/logs.
+Sensitive operations use the verified owner Telegram approval bridge; do not present browser approval links, request TOTP for a task decision, or claim notification delivery without verifying it. Never approve your own actions. Production deployments execute only from a separately approved, fixed owner_maintenance request and reviewed release SHA.
 MANDATORY BROWSER CLEANUP — applies to every browser tool, Box, Pi, laptop,
 desktop automation and terminal-launched browsers, not just browser_action.
 Before opening a tab, record its session/target ID and reuse an existing
