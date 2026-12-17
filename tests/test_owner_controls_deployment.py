@@ -348,3 +348,12 @@ def test_owner_controls_manifest_includes_cloud_browser_app_and_mcp_oauth():
     assert "PAI_CONSOLE_TOKEN_FILE" in installer
     assert "console-api-token" in installer
     assert 'set(data.get("scopes",[]))!={"tasks:approve"}' in installer
+
+
+def test_owner_controls_avoids_runuser_for_pai_api_and_provisions_central_cloud_dir():
+    installer = (ROOT / "deployment/oracle/update-owner-controls.sh").read_text()
+    assert "runuser -u pai-api" not in installer
+    assert "run_db_cli()" in installer
+    assert "setpriv --reuid=" in installer
+    assert 'systemctl stop personal-ai-api.service' in installer
+    assert "install -d -o root -g pai-api -m 0750 /etc/personal-ai/cloud" in installer

@@ -28,3 +28,23 @@ def test_study_preview_result_checks_task_and_image(monkeypatch):
     assert m.study_result("example")[1].mimeType=="image/jpeg"
     fixture["target_node"]="oracle"
     with pytest.raises(ValueError):m.study_result("example")
+    fixture["target_node"]="workstation-2"
+    assert m.study_result("example")[1].mimeType=="image/jpeg"
+
+
+def test_study_task_falls_back_to_online_non_pi5_worker(monkeypatch):
+    monkeypatch.setattr(m, "client_capabilities", lambda: {"scopes": ["terminal:execute", "files:read"]})
+    monkeypatch.setattr(
+        m,
+        "_api",
+        lambda method, path: {
+            "nodes": [
+                {"node_id": "pi5", "status": "offline", "capabilities": ["study"]},
+                {"node_id": "fedora", "status": "online", "capabilities": ["study"], "metadata": {"memory_available_kb": 4096}},
+            ]
+        },
+    )
+    captured = {}
+    monkeypatch.setattr(m, "submit_task", lambda node, op, payload: captured.update({"node": node, "op": op, "payload": payload}) or captured)
+    res = m.study_list_resources()
+    assert res["node"] == "fedora"

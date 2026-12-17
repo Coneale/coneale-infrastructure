@@ -67,7 +67,8 @@ def _ensure_provider_seeded(provider: str) -> dict[str, Any]:
     if existing and (existing.get("auth_state") == "revoked" or existing.get("last_synced_at")):
         return existing
     adapter = get_adapter(provider)
-    state, detail = adapter.detect_auth_state()
+    config = existing.get("config") if existing else None
+    state, detail = adapter.detect_auth_state(config)
     if state in ("not_connected", "not_configured", "authorization_required"):
         hint = _worker_provider_hint(provider, store)
         if hint and (state in ("not_connected", "not_configured") or hint[0] == "connected"):

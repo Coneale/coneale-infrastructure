@@ -48,12 +48,44 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _central_cloud_dir() -> Path:
+    return Path(os.environ.get("CONEALE_CLOUD_CREDENTIALS_DIR", "/etc/personal-ai/cloud"))
+
+
 def _read_secret_file(path: Path) -> str:
     try:
         if path.is_file() and not path.is_symlink():
             return path.read_text(encoding="utf-8").strip()
     except OSError:
         pass
+    return ""
+
+
+def _resolve_central_secret(
+    env_vars: tuple[str, ...],
+    central_filenames: tuple[str, ...],
+    config: dict[str, Any] | None = None,
+    user_paths: tuple[Path, ...] = (),
+) -> str:
+    """Resolve a provider secret cleanly, prioritizing env and Oracle central storage."""
+    for name in env_vars:
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    custom_path = (config or {}).get("credential_path")
+    if isinstance(custom_path, str) and custom_path.strip():
+        token = _read_secret_file(Path(custom_path).expanduser())
+        if token:
+            return token
+    central_dir = _central_cloud_dir()
+    for fname in central_filenames:
+        token = _read_secret_file(central_dir / fname)
+        if token:
+            return token
+    for candidate in user_paths:
+        token = _read_secret_file(candidate)
+        if token:
+            return token
     return ""
 
 
@@ -333,15 +365,12 @@ class CloudflareAdapter(CloudProviderAdapter):
     DEFAULT_TOKEN_PATH = Path("~/.config/coneale/cloudflare-api.token").expanduser()
 
     def _resolve_token(self, config: dict[str, Any] | None = None) -> str:
-        env_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
-        if env_token:
-            return env_token
-        custom_path = (config or {}).get("credential_path")
-        if isinstance(custom_path, str) and custom_path.strip():
-            token = _read_secret_file(Path(custom_path).expanduser())
-            if token:
-                return token
-        return _read_secret_file(self.DEFAULT_TOKEN_PATH)
+        return _resolve_central_secret(
+            ("CLOUDFLARE_API_TOKEN",),
+            ("cloudflare-api.token", "cloudflare.token"),
+            config=config,
+            user_paths=(self.DEFAULT_TOKEN_PATH, Path("~/.config/coneale/cloudflare-api.token").expanduser()),
+        )
 
     def detect_auth_state(self, config: dict[str, Any] | None = None) -> tuple[str, str]:
         if config and config.get("auth_state") == "revoked":
@@ -613,17 +642,25 @@ class GitHubAdapter(CloudProviderAdapter):
     supports_live_sync = True
     supported_operations = ("status", "discover", "repo_list", "workflow_runs")
 
+    def _resolve_token(self, config: dict[str, Any] | None = None) -> str:
+        return _resolve_central_secret(
+            ("GH_TOKEN", "GITHUB_TOKEN"),
+            ("github-token", "github.token"),
+            config=config,
+            user_paths=(Path("~/.config/coneale/github-token").expanduser(),),
+        )
+
     def detect_auth_state(self, config: dict[str, Any] | None = None, *, run_cli_probe: bool = False) -> tuple[str, str]:
         if config and config.get("auth_state") == "revoked":
             return "revoked", "GitHub connection revoked"
-        if os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"):
-            return "connected", "GitHub token environment variable configured"
+        if self._resolve_token(config):
+            return "connected", "GitHub API token configured"
         hosts_file = Path("~/.config/gh/hosts.yml").expanduser()
         if hosts_file.is_file():
             return "connected", f"GitHub CLI hosts configuration present at {hosts_file}"
         if not run_cli_probe:
             binary, _ = _find_cli_binary(CLI_SPECS["gh"])
-            return ("authorization_required", "GitHub CLI present; run sync or login check" if binary else "GitHub CLI not installed")
+            return ("authorization_required", "GitHub CLI present; configure central token or login check" if binary else "GitHub CLI not installed; configure central github-token")
         cli = check_cli_capability("gh")
         if cli["status"] == "operational":
             return "connected", cli["detail"]
@@ -631,7 +668,73 @@ class GitHubAdapter(CloudProviderAdapter):
             return "authorization_required", cli["detail"]
         return "insufficient_permissions", cli["detail"]
 
-    def sync(self, config: dict[str, Any] | None = None) -> CloudSyncResult:
+    def sync(
+        self,
+        config: dict[str, Any] | None = None,
+        http_client: httpx.Client | None = None,
+    ) -> CloudSyncResult:
+        if config and config.get("auth_state") == "revoked":
+            return CloudSyncResult(provider=self.provider, auth_state="revoked", error="Connection revoked")
+        token = self._resolve_token(config)
+        if token:
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+            owns_client = http_client is None
+            client = http_client or httpx.Client(
+                base_url="https://api.github.com",
+                timeout=httpx.Timeout(15.0, connect=5.0),
+                trust_env=False,
+            )
+            try:
+                user_resp = client.get("/user", headers=headers)
+                if user_resp.status_code in (401, 403):
+                    return CloudSyncResult(
+                        provider=self.provider,
+                        auth_state="expired" if user_resp.status_code == 401 else "insufficient_permissions",
+                        error=f"GitHub API returned HTTP {user_resp.status_code}",
+                    )
+                user_resp.raise_for_status()
+                account = str((user_resp.json() or {}).get("login") or "unknown")
+                repos_resp = client.get("/user/repos?per_page=30&sort=updated", headers=headers)
+                resources: list[dict[str, Any]] = []
+                if repos_resp.status_code == 200:
+                    for repo in repos_resp.json():
+                        name = repo.get("full_name") or repo.get("name")
+                        resources.append(
+                            {
+                                "resource_id": f"gh:repo:{name}",
+                                "provider": self.provider,
+                                "resource_type": "repository",
+                                "name": name,
+                                "region": "global",
+                                "health": "healthy",
+                                "metadata": {
+                                    "url": repo.get("html_url") or repo.get("url"),
+                                    "private": repo.get("private"),
+                                    "updated_at": repo.get("updated_at"),
+                                },
+                            }
+                        )
+                return CloudSyncResult(
+                    provider=self.provider,
+                    auth_state="connected",
+                    account_id=account,
+                    account_name=account,
+                    capabilities=["repo:read", "workflow:read"],
+                    resources=resources,
+                )
+            except httpx.HTTPError as exc:
+                return CloudSyncResult(
+                    provider=self.provider,
+                    auth_state="unavailable",
+                    error=f"GitHub API error: {type(exc).__name__}",
+                )
+            finally:
+                if owns_client:
+                    client.close()
         state, detail = self.detect_auth_state(config, run_cli_probe=True)
         if state != "connected":
             return CloudSyncResult(provider=self.provider, auth_state=state, error=detail)
@@ -640,7 +743,7 @@ class GitHubAdapter(CloudProviderAdapter):
         rc_repos, repos_out = _run_cli_probe(
             ["gh", "repo", "list", "--limit", "30", "--json", "name,url,isPrivate,updatedAt"]
         )
-        resources: list[dict[str, Any]] = []
+        resources = []
         if rc_repos == 0 and repos_out:
             try:
                 for repo in json.loads(repos_out):
@@ -679,10 +782,12 @@ class RenderAdapter(CloudProviderAdapter):
     supported_operations = ("status", "discover", "service_logs", "deploy", "rollback")
 
     def _api_key(self, config: dict[str, Any] | None = None) -> str:
-        if os.environ.get("RENDER_API_KEY", "").strip():
-            return os.environ["RENDER_API_KEY"].strip()
-        path = Path((config or {}).get("credential_path") or "~/.config/coneale/render-api.key").expanduser()
-        key = _read_secret_file(path)
+        key = _resolve_central_secret(
+            ("RENDER_API_KEY",),
+            ("render-api.key", "render.key"),
+            config=config,
+            user_paths=(Path("~/.config/coneale/render-api.key").expanduser(),),
+        )
         if key:
             return key
         cli_yaml = Path("~/.render/cli.yaml").expanduser()
@@ -838,15 +943,28 @@ class RenderAdapter(CloudProviderAdapter):
 
 
 class _CLIBackedProviderAdapter(CloudProviderAdapter):
-    def __init__(self, provider: str, display_name: str, cli_name: str, config_paths: tuple[str, ...]):
+    def __init__(
+        self,
+        provider: str,
+        display_name: str,
+        cli_name: str,
+        config_paths: tuple[str, ...],
+        *,
+        env_vars: tuple[str, ...] = (),
+        central_files: tuple[str, ...] = (),
+    ):
         self.provider = provider
         self.display_name = display_name
         self.cli_name = cli_name
         self.config_paths = config_paths
+        self.env_vars = env_vars
+        self.central_files = central_files
 
     def detect_auth_state(self, config: dict[str, Any] | None = None, *, run_cli_probe: bool = False) -> tuple[str, str]:
         if config and config.get("auth_state") == "revoked":
             return "revoked", f"{self.display_name} connection revoked"
+        if _resolve_central_secret(self.env_vars, self.central_files, config=config):
+            return "connected", f"{self.display_name} central credential configured"
         for raw_path in self.config_paths:
             p = Path(raw_path).expanduser()
             if p.exists():
@@ -868,27 +986,62 @@ class _CLIBackedProviderAdapter(CloudProviderAdapter):
 
 class OCIAdapter(_CLIBackedProviderAdapter):
     def __init__(self):
-        super().__init__("oci", "Oracle Cloud Infrastructure", "oci", ("~/.oci/config",))
+        super().__init__(
+            "oci",
+            "Oracle Cloud Infrastructure",
+            "oci",
+            ("~/.oci/config",),
+            env_vars=("OCI_CLI_CONFIG_FILE",),
+            central_files=("oci-config", "oci.conf"),
+        )
 
 
 class GCPAdapter(_CLIBackedProviderAdapter):
     def __init__(self):
-        super().__init__("gcp", "Google Cloud Platform", "gcloud", ("~/.config/gcloud/credentials.db",))
+        super().__init__(
+            "gcp",
+            "Google Cloud Platform",
+            "gcloud",
+            ("~/.config/gcloud/credentials.db",),
+            env_vars=("GOOGLE_APPLICATION_CREDENTIALS",),
+            central_files=("gcp-sa.json", "gcloud-credentials.json"),
+        )
 
 
 class VercelAdapter(_CLIBackedProviderAdapter):
     def __init__(self):
-        super().__init__("vercel", "Vercel", "vercel", ("~/.local/share/com.vercel.cli/auth.json", "~/.config/vercel/auth.json"))
+        super().__init__(
+            "vercel",
+            "Vercel",
+            "vercel",
+            ("~/.local/share/com.vercel.cli/auth.json", "~/.config/vercel/auth.json"),
+            env_vars=("VERCEL_TOKEN",),
+            central_files=("vercel-token", "vercel.token"),
+        )
 
 
 class TursoAdapter(_CLIBackedProviderAdapter):
     def __init__(self):
-        super().__init__("turso", "Turso", "turso", ("~/.config/turso/settings.json",))
+        super().__init__(
+            "turso",
+            "Turso",
+            "turso",
+            ("~/.config/turso/settings.json",),
+            env_vars=("TURSO_API_TOKEN",),
+            central_files=("turso-token", "turso.token"),
+        )
 
 
 class NeonAdapter(_CLIBackedProviderAdapter):
     def __init__(self):
-        super().__init__("neon", "Neon", "neonctl", ("~/.config/neonctl/credentials.json",))
+        super().__init__(
+            "neon",
+            "Neon",
+            "neonctl",
+            ("~/.config/neonctl/credentials.json",),
+            env_vars=("NEON_API_KEY",),
+            central_files=("neon-api.key", "neon.key"),
+        )
 
 
 _ADAPTERS: dict[str, CloudProviderAdapter] = {}
