@@ -16,6 +16,7 @@ from control_plane.authorization.scopes import (
     ScopeValidator,
     is_trusted_execution_client,
 )
+from control_plane.config import default_task_timeout_seconds, max_task_timeout_seconds
 from control_plane.storage import get_store
 from control_plane.approval_policy import approval_level
 from control_plane.owner_maintenance import OPERATION, APPROVED_STATUS, validate_request, owner_message
@@ -52,6 +53,12 @@ class TaskCreate(BaseModel):
     required_scope: str | None = None
     reason: str | None = Field(default=None, max_length=300)
     expected_consequences: str | None = Field(default=None, max_length=300)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    idempotent: bool = False
+    max_attempts: int = Field(default=1, ge=1, le=5)
+    retry_backoff_seconds: int = Field(default=5, ge=1, le=300)
+    allow_offline_queue: bool = False
 
     @model_validator(mode="after")
     def limit_payload(self):
@@ -124,7 +131,8 @@ def submit_task(
             raise HTTPException(403, PLACEMENT_ERROR)
         if not node:
             raise HTTPException(404, f"Target node '{body.target_node}' is not registered")
-        if node.get("status") != "online":
+        node_online = node.get("status") == "online"
+        if not node_online and not body.allow_offline_queue:
             eligible = online_execution_nodes(get_store().list_nodes())
             raise HTTPException(409, NO_WORKERS if not eligible else f"Execution node '{body.target_node}' is offline. Discover an online worker before submitting a task.")
         if body.operation in {"admin_exec","package_manage"}:
@@ -220,41 +228,99 @@ def submit_task(
                 consequences = "Applies the exact reviewed release to the Oracle control plane; service interruption is possible and health checks determine rollback."
             else:
                 consequences = f"Runs the requested {body.operation} operation on {body.target_node}; effects depend on the reviewed payload."
-    get_store().create_task(
-        {
-            "task_id": task_id,
-            "target_node": body.target_node,
-            "operation": body.operation,
-            "payload": body.payload,
-            "required_scope": required,
-            "client_id": client["client_id"],
-            "user_identity": client["user"],
-            "requires_approval": needs_approval,
-            # This is derived from the API's root-managed policy and authenticated
-            # OAuth identity, never copied from a caller-supplied field.
-            "trusted_execution": trusted_execution,
-            "approval_reason": reason,
-            "approval_consequences": consequences,
-        }
+    max_timeout = max_task_timeout_seconds()
+    payload_timeout = body.payload.get("timeout") if isinstance(body.payload, dict) else None
+    if payload_timeout is not None:
+        if type(payload_timeout) is not int or not 1 <= payload_timeout <= max_timeout:
+            raise HTTPException(400, f"payload.timeout must be an integer from 1 to {max_timeout} seconds")
+    effective_timeout = body.timeout_seconds if body.timeout_seconds is not None else (
+        payload_timeout if payload_timeout is not None else default_task_timeout_seconds()
     )
-    AuditLogger().log(
-        client["client_id"],
-        client["user"],
-        body.target_node,
-        f"tasks:submit:{body.operation}",
-        body.payload.get("resource", ""),
-        "required" if needs_approval else "not_required",
-        "approval_required" if needs_approval else "queued",
-        request.client.host if request.client else None,
-        {
-            "task_id": task_id,
-            "execution_policy": "owner_trusted" if trusted_execution else "standard",
-        },
+    if not 1 <= effective_timeout <= max_timeout:
+        raise HTTPException(400, f"timeout_seconds must be between 1 and {max_timeout}")
+    initial_status = (
+        "approval_required"
+        if needs_approval
+        else ("waiting_for_worker" if body.operation != OPERATION and not locals().get("node_online", True) else "queued")
     )
-    response = get_store().get_task(task_id)
+    try:
+        response, deduplicated = get_store().create_or_reuse_task(
+            {
+                "task_id": task_id,
+                "target_node": body.target_node,
+                "operation": body.operation,
+                "payload": body.payload,
+                "required_scope": required,
+                "client_id": client["client_id"],
+                "user_identity": client["user"],
+                "requires_approval": needs_approval,
+                # This is derived from the API's root-managed policy and authenticated
+                # OAuth identity, never copied from a caller-supplied field.
+                "trusted_execution": trusted_execution,
+                "approval_reason": reason,
+                "approval_consequences": consequences,
+                "timeout_seconds": effective_timeout,
+                "idempotency_key": body.idempotency_key,
+                "idempotent": body.idempotent,
+                "max_attempts": body.max_attempts,
+                "retry_backoff_seconds": body.retry_backoff_seconds,
+                "initial_status": initial_status,
+            }
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not deduplicated:
+        AuditLogger().log(
+            client["client_id"],
+            client["user"],
+            body.target_node,
+            f"tasks:submit:{body.operation}",
+            body.payload.get("resource", ""),
+            "required" if needs_approval else "not_required",
+            initial_status,
+            request.client.host if request.client else None,
+            {
+                "task_id": task_id,
+                "execution_policy": "owner_trusted" if trusted_execution else "standard",
+                "timeout_seconds": effective_timeout,
+                "idempotent": body.idempotent,
+            },
+        )
     if response:
         response.pop("trusted_execution", None)
+        if deduplicated:
+            response["deduplicated"] = True
     return _approval_metadata(response) if response else response
+
+
+@router.get("/tasks")
+def list_tasks(
+    status: str | None = None,
+    target_node: str | None = None,
+    operation: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    client: dict = Depends(get_current_client),
+):
+    """List task history scoped to the caller (or all clients for nodes:admin)."""
+    client_filter = None if "nodes:admin" in client["scopes"] else client["client_id"]
+    tasks = get_store().list_tasks(
+        client_id=client_filter,
+        status=status,
+        target_node=target_node,
+        operation=operation,
+        since=since,
+        until=until,
+        limit=limit,
+        offset=offset,
+    )
+    sanitized = []
+    for item in tasks:
+        item.pop("trusted_execution", None)
+        sanitized.append(_approval_metadata(item))
+    return {"tasks": sanitized, "count": len(sanitized), "limit": max(1, min(limit, 200)), "offset": max(0, offset)}
 
 
 @router.get("/tasks/pending-approval")
@@ -329,7 +395,7 @@ def get_task(
     if wait_seconds:
         initial_status = task.get("status")
         deadline = time.monotonic() + wait_seconds
-        terminal = {"completed", "failed", "rejected", "expired", "cancelled"}
+        terminal = {"completed", "failed", "rejected", "expired", "cancelled", "timed_out", "interrupted"}
         while time.monotonic() < deadline:
             if task.get("status") in terminal or task.get("status") != initial_status:
                 break
@@ -346,6 +412,34 @@ def get_task(
             task["wait_timed_out"] = True
     task.pop("trusted_execution", None)
     return _approval_metadata(task)
+
+
+@router.get("/tasks/{task_id}/logs")
+def get_task_logs(
+    task_id: str,
+    after_seq: int = 0,
+    limit: int = 100,
+    client: dict = Depends(get_current_client),
+):
+    """Retrieve bounded streaming log chunks and progress for an owned task."""
+    task = get_store().get_task(task_id)
+    if not task:
+        raise HTTPException(404, "Task not found")
+    if task["client_id"] != client["client_id"] and "nodes:admin" not in client["scopes"]:
+        raise HTTPException(403, "Task belongs to another client")
+    chunks = get_store().get_task_logs(task_id, after_seq=after_seq, limit=limit)
+    next_seq = chunks[-1]["seq"] if chunks else after_seq
+    return {
+        "task_id": task_id,
+        "status": task["status"],
+        "lifecycle_state": task.get("lifecycle_state"),
+        "progress_percent": task.get("progress_percent"),
+        "progress_message": task.get("progress_message", ""),
+        "stdout_tail": task.get("stdout_tail", ""),
+        "stderr_tail": task.get("stderr_tail", ""),
+        "chunks": chunks,
+        "next_seq": next_seq,
+    }
 
 
 @router.post("/tasks/{task_id}/approve")
@@ -420,24 +514,27 @@ def cancel_task(
     request: Request,
     client: dict = Depends(require_scope("tasks:approve")),
 ):
-    """Owner-only cancellation for work that has not started executing."""
+    """Owner-only cancellation for pending, queued, or running worker tasks."""
     if client["client_type"] == "external-brain":
         raise HTTPException(403, "External-brain clients cannot cancel owner tasks")
     task = get_store().get_task(task_id)
     if not task:
         raise HTTPException(404, "Task not found")
-    if task["status"] not in {"approval_required", "queued", APPROVED_STATUS}:
-        raise HTTPException(409, "Task has been claimed or is already terminal")
-    if not get_store().cancel_task(task_id):
-        raise HTTPException(409, "Task was claimed or changed before cancellation")
+    if task["status"] not in {"approval_required", "queued", "waiting_for_worker", "running", APPROVED_STATUS}:
+        raise HTTPException(409, "Task is already terminal or cancelling")
+    if task["status"] == "running" and task["operation"] == OPERATION:
+        raise HTTPException(409, "Active Oracle maintenance task cannot be aborted mid-rollback")
+    outcome = get_store().cancel_task(task_id)
+    if not outcome:
+        raise HTTPException(409, "Task state changed before cancellation")
     AuditLogger().log(
         client["client_id"],
         client["user"],
         task["target_node"],
-        "tasks:cancel",
+        "tasks:cancel" if outcome == "cancelled" else "tasks:cancel_requested",
         task_id,
-        "cancelled",
-        "cancelled",
+        outcome,
+        outcome,
         request.client.host if request.client else None,
     )
     cancelled = get_store().get_task(task_id)

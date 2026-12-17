@@ -10,6 +10,8 @@ from control_plane.authorization.scopes import ADMIN_SCOPES
 from control_plane.storage import get_store, utcnow
 
 from ..routes.auth import router as auth_router
+from ..routes.browser import router as browser_router
+from ..routes.cloud import router as cloud_router
 from ..routes.context import router as context_router
 from ..routes.health import router as health_router
 from ..routes.nodes import router as nodes_router
@@ -57,6 +59,8 @@ app.include_router(auth_router, prefix="/v1", tags=["Authentication"])
 app.include_router(nodes_router, prefix="/v1", tags=["Nodes"])
 app.include_router(tasks_router, prefix="/v1", tags=["Tasks"])
 app.include_router(context_router, prefix="/v1", tags=["Context"])
+app.include_router(cloud_router, prefix="/v1", tags=["Cloud"])
+app.include_router(browser_router, prefix="/v1", tags=["Browser"])
 
 
 @app.get("/")

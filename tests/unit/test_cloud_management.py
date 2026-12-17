@@ -1,0 +1,153 @@
+"""Unit and API tests for Phase 2 central cloud management."""
+
+from __future__ import annotations
+
+import httpx
+from fastapi.testclient import TestClient
+
+from control_plane.authorization.scopes import ADMIN_SCOPES
+from control_plane.cloud.registry import (
+    SUPPORTED_PROVIDERS,
+    CloudProviderAdapter,
+    CloudflareAdapter,
+    check_cli_capability,
+    register_adapter,
+)
+from control_plane.storage import get_store
+from personal_ai_api.auth import middleware
+from personal_ai_api.server.app import app
+
+
+def test_supported_cloud_providers_and_extensibility():
+    assert set(SUPPORTED_PROVIDERS) == {
+        "oci",
+        "gcp",
+        "cloudflare",
+        "render",
+        "vercel",
+        "github",
+        "turso",
+        "neon",
+    }
+
+    class CustomAdapter(CloudProviderAdapter):
+        provider = "flyio-test"
+        display_name = "Fly.io Test"
+
+    register_adapter(CustomAdapter())
+
+
+def test_cli_capability_states(monkeypatch, tmp_path):
+    import control_plane.cloud.registry as reg
+
+    # Missing CLI
+    monkeypatch.setattr(reg, "_find_cli_binary", lambda spec: (None, False))
+    res_missing = check_cli_capability("gcloud")
+    assert res_missing["status"] == "missing"
+
+    # Off-PATH CLI
+    fake_bin = tmp_path / "wrangler"
+    fake_bin.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(reg, "_find_cli_binary", lambda spec: (str(fake_bin), False))
+    monkeypatch.setattr(reg, "_run_cli_probe", lambda argv, env=None: (0, "4.171.0"))
+    res_off_path = check_cli_capability("wrangler")
+    assert res_off_path["status"] == "off_path"
+    assert res_off_path["version"] == "4.171.0"
+
+    # Unauthenticated CLI
+    monkeypatch.setattr(reg, "_find_cli_binary", lambda spec: ("/usr/local/bin/render", True))
+    monkeypatch.setattr(reg, "_run_cli_probe", lambda argv, env=None: (1, "run `render login` to authenticate"))
+    res_unauth = check_cli_capability("render")
+    assert res_unauth["status"] == "unauthenticated"
+
+    # Insufficient permissions CLI
+    monkeypatch.setattr(reg, "_run_cli_probe", lambda argv, env=None: (1, "403 Forbidden: insufficient permissions"))
+    res_perm = check_cli_capability("render")
+    assert res_perm["status"] == "insufficient_permissions"
+
+    # Operational CLI
+    monkeypatch.setattr(reg, "_run_cli_probe", lambda argv, env=None: (0, "Logged in as owner"))
+    res_ok = check_cli_capability("gh")
+    assert res_ok["status"] == "operational"
+
+
+def test_cloudflare_sync_distinguishes_dns_tunnels_and_missing_pages_scope(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-test-token")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/user/tokens/verify"):
+            return httpx.Response(200, json={"success": True, "result": {"status": "active"}})
+        if path.endswith("/zones"):
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "result": [{"id": "zone-1", "name": "bchbenjamin.in", "status": "active", "account": {"id": "acct-1"}}],
+                },
+            )
+        if path.endswith("/zones/zone-1/dns_records"):
+            return httpx.Response(
+                200,
+                json={"success": True, "result": [{"id": "dns-1", "name": "coneale.bchbenjamin.in", "type": "AAAA", "content": "100::", "proxied": True}]},
+            )
+        if path.endswith("/cfd_tunnel"):
+            return httpx.Response(
+                200,
+                json={"success": True, "result": [{"id": "tun-1", "name": "coneale-oracle-ingress", "status": "healthy"}]},
+            )
+        if path.endswith("/pages/projects"):
+            return httpx.Response(403, json={"success": False, "errors": [{"code": 10000, "message": "Authentication error"}]})
+        raise AssertionError(f"Unexpected path {path}")
+
+    client = httpx.Client(base_url="https://api.cloudflare.com/client/v4", transport=httpx.MockTransport(handler))
+    result = CloudflareAdapter().sync(http_client=client)
+    client.close()
+    assert result.auth_state == "insufficient_permissions"
+    assert "pages:read" in result.missing_permissions
+    assert len(result.resources) == 3
+
+
+def test_cloud_api_routes_permissions_and_persistence(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAI_DB_PATH", str(tmp_path / "cloud.sqlite3"))
+    store = get_store()
+    prev = middleware.token_manager.store
+    middleware.token_manager.store = store
+    admin_token = store.issue_token("admin-cloud", "admin", "owner", ADMIN_SCOPES)
+    ext_token = store.issue_token("ext-cloud", "external-brain", "owner", {"nodes:read"})
+    try:
+        with TestClient(app) as client:
+            h_admin = {"Authorization": f"Bearer {admin_token}"}
+            h_ext = {"Authorization": f"Bearer {ext_token}"}
+
+            providers = client.get("/v1/cloud/providers", headers=h_admin)
+            assert providers.status_code == 200
+            assert providers.json()["count"] >= 8
+
+            cli_res = client.get("/v1/cloud/cli-status?run_auth_check=false", headers=h_admin)
+            assert cli_res.status_code == 200
+            assert len(cli_res.json()["clis"]) == 8
+
+            # Sensitive cloud operations require confirmation and forbid external-brain
+            assert (
+                client.post(
+                    "/v1/cloud/operations",
+                    headers=h_admin,
+                    json={"provider": "cloudflare", "operation": "deploy_pages", "confirmed": False},
+                ).status_code
+                == 409
+            )
+            assert (
+                client.post(
+                    "/v1/cloud/operations",
+                    headers=h_ext,
+                    json={"provider": "cloudflare", "operation": "deploy_pages", "confirmed": True},
+                ).status_code
+                == 403
+            )
+            # Revocation persists and clears resources
+            rev = client.post("/v1/cloud/providers/render/revoke", headers=h_admin)
+            assert rev.status_code == 200
+            assert rev.json()["auth_state"] == "revoked"
+    finally:
+        middleware.token_manager.store = prev

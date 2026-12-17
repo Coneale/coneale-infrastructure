@@ -16,7 +16,7 @@ def test_exact_operations_exposed():
     ("exec", {"command":"hostname"}),
     ("exec", {"argv":[]}),
     ("exec", {"argv":["hostname",1]}),
-    ("exec", {"argv":["hostname"],"timeout":121}),
+    ("exec", {"argv":["hostname"],"timeout":3601}),
     ("shell", {"argv":["hostname"]}),
     ("shell", {"command":""}),
     ("service_status", {}),

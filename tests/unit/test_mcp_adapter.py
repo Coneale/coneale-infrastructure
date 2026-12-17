@@ -19,7 +19,7 @@ def test_adapter_forwards_scoped_bearer_and_maps_tool_calls():
     assert result["result"]["nodes"][0]["node_id"] == "pi5"
     assert seen[0].url.path == "/v1/nodes"
     assert seen[0].headers["authorization"] == "Bearer client-token"
-    assert len(AVAILABLE_TOOLS) == 10
+    assert len(AVAILABLE_TOOLS) == 13
 
 
 def test_unknown_mcp_tool_is_rejected_without_api_call():
@@ -67,6 +67,13 @@ def test_official_mcp_server_registers_expected_tools():
         "read_shared_skill",
         "read_owner_soul",
         "get_task",
+        "get_task_logs",
+        "list_tasks",
+        "cancel_task",
+        "list_cloud_providers",
+        "list_cloud_resources",
+        "cloud_cli_status",
+        "sync_cloud_provider",
         "query_context",
         "client_capabilities",
         "read_context_document",

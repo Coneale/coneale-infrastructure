@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,7 @@ class NodeAgent:
         api_url: str,
         node_token: str = "",
         poll_interval: float = 3.0,
+        progress_interval: float = 2.0,
         http_client: httpx.Client | None = None,
     ):
         if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -29,8 +32,11 @@ class NodeAgent:
         self.api_url = api_url.rstrip("/")
         self.node_token = node_token
         self.poll_interval = poll_interval
+        self.progress_interval = max(0.2, float(progress_interval))
         trust_env = os.environ.get("PAI_HTTP_TRUST_ENV", "false").lower() == "true"
-        self.http = http_client or httpx.Client(timeout=20, trust_env=trust_env)
+        self.http = http_client or httpx.Client(
+            timeout=httpx.Timeout(30.0, connect=10.0), trust_env=trust_env
+        )
         self.runner = TaskRunner()
         pending = os.environ.get("PAI_NODE_PENDING_DIR")
         self.pending_dir = Path(pending).expanduser() if pending else None
@@ -38,6 +44,8 @@ class NodeAgent:
             self.pending_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             os.chmod(self.pending_dir, 0o700)
         self._running = False
+        self._active_task_id: str | None = None
+        self._lock = threading.Lock()
 
     def _headers(self) -> dict[str, str]:
         if not self.node_token:
@@ -50,6 +58,59 @@ class NodeAgent:
             return int(float(Path("/proc/uptime").read_text().split()[0]))
         except Exception:
             return 0
+
+    @staticmethod
+    def _detect_environment_capabilities() -> dict[str, Any]:
+        """Inspect local desktop, browser, storage mounts, and installed CLIs without failing."""
+        capabilities = ["terminal", "systemd", "context"]
+        desktop_session = None
+        desktop_available = False
+        uid = os.getuid() if hasattr(os, "getuid") else 1000
+        for candidate_uid in (uid, 1000):
+            runtime_dir = Path(f"/run/user/{candidate_uid}")
+            if runtime_dir.is_dir():
+                if list(runtime_dir.glob("wayland-*")):
+                    desktop_available = True
+                    desktop_session = "wayland"
+                    capabilities.extend(["graphical", "wayland"])
+                    break
+        if not desktop_available and os.environ.get("DISPLAY"):
+            desktop_available = True
+            desktop_session = "x11"
+            capabilities.extend(["graphical", "x11"])
+        browser_path = None
+        for b in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"):
+            found = shutil.which(b)
+            if found:
+                browser_path = found
+                break
+        if browser_path:
+            capabilities.append("browser")
+        tools: dict[str, bool] = {}
+        for tool in ("gh", "wrangler", "render", "gcloud", "oci", "vercel", "turso", "neonctl", "cloudflared", "grim", "wtype", "node", "python3"):
+            tools[tool] = bool(shutil.which(tool) or (Path.home() / ".local/bin" / tool).is_file())
+        mounts: list[dict[str, Any]] = []
+        for mount_point in ("/", "/mnt/pi_data"):
+            mp = Path(mount_point)
+            if mp.exists() and (mount_point == "/" or os.path.ismount(mount_point)):
+                try:
+                    u = shutil.disk_usage(mount_point)
+                    mounts.append({
+                        "mount": mount_point,
+                        "total_mb": u.total // (1024 * 1024),
+                        "available_mb": u.free // (1024 * 1024),
+                    })
+                except OSError:
+                    pass
+        return {
+            "capabilities": sorted(set(capabilities)),
+            "desktop_available": desktop_available,
+            "desktop_session": desktop_session,
+            "browser_available": bool(browser_path),
+            "browser_binary": Path(browser_path).name if browser_path else None,
+            "installed_tools": tools,
+            "mounts": mounts,
+        }
 
     def get_node_status(self) -> dict[str, Any]:
         mem_total = mem_available = 0
@@ -70,6 +131,14 @@ class NodeAgent:
                 and bool(self.runner.execution_helper))
         except OSError:
             pass
+        storage_total_mb = storage_available_mb = 0
+        try:
+            usage = shutil.disk_usage("/")
+            storage_total_mb = usage.total // (1024 * 1024)
+            storage_available_mb = usage.free // (1024 * 1024)
+        except OSError:
+            pass
+        env_caps = self._detect_environment_capabilities()
         return {
             "worker_admin_ready":admin_ready,
             "node_id": self.node_id,
@@ -79,13 +148,24 @@ class NodeAgent:
             "cpu_count": os.cpu_count() or 1,
             "memory_total_kb": mem_total,
             "memory_available_kb": mem_available,
+            "storage_total_mb": storage_total_mb,
+            "storage_available_mb": storage_available_mb,
             "uptime_seconds": self._uptime(),
             "tailscale_ip": os.environ.get("PAI_TAILSCALE_IP") or None,
+            "active_task_id": self._active_task_id,
+            "worker_version": "0.2.0",
+            "desktop_available": env_caps["desktop_available"],
+            "desktop_session": env_caps["desktop_session"],
+            "browser_available": env_caps["browser_available"],
+            "browser_binary": env_caps["browser_binary"],
+            "installed_tools": env_caps["installed_tools"],
+            "mounts": env_caps["mounts"],
             "status": "healthy",
         }
 
     def register(self, enrollment_token: str, tailscale_ip: str | None = None) -> str:
         status = self.get_node_status()
+        env_caps = self._detect_environment_capabilities()
         tailscale_ip = tailscale_ip or os.environ.get("PAI_TAILSCALE_IP") or None
         response = self.http.post(
             f"{self.api_url}/v1/nodes/register",
@@ -96,7 +176,7 @@ class NodeAgent:
                 "architecture": status["architecture"],
                 "ram_mb": status["memory_total_kb"] // 1024,
                 "tier": os.environ.get("PAI_NODE_TIER", "primary_worker"),
-                "capabilities": ["terminal", "systemd", "context"],
+                "capabilities": env_caps["capabilities"],
                 "tailscale_ip": tailscale_ip,
                 "metadata": status,
             },
@@ -158,14 +238,108 @@ class NodeAgent:
                 # Keep the durable result and retry after the next API reconnect.
                 continue
 
-    def run_once(self) -> bool:
-        self.flush_pending_results()
+    def _send_heartbeat(self) -> None:
         status = self.get_node_status()
         self.http.post(
             f"{self.api_url}/v1/nodes/{self.node_id}/heartbeat",
             headers=self._headers(),
             json=status,
         ).raise_for_status()
+
+    def _send_task_progress(
+        self,
+        task_id: str,
+        logs: list[dict[str, str]],
+        progress_message: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"logs": logs}
+        if progress_message is not None:
+            body["progress_message"] = progress_message
+        try:
+            response = self.http.post(
+                f"{self.api_url}/v1/nodes/{self.node_id}/tasks/{task_id}/progress",
+                headers=self._headers(),
+                json=body,
+            )
+            if response.status_code == 404:
+                return {"cancel_requested": False}
+            if response.status_code == 409:
+                return {"cancel_requested": False}
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPError:
+            return {"cancel_requested": False}
+
+    def _execute_task_with_streaming(self, task: dict[str, Any]) -> dict[str, Any]:
+        task_id = task["task_id"]
+        log_lock = threading.Lock()
+        pending_logs: list[dict[str, str]] = []
+        cancel_event = threading.Event()
+        holder: dict[str, Any] = {}
+
+        def on_output(stream: str, chunk: str) -> None:
+            if not chunk:
+                return
+            with log_lock:
+                # Split large chunks to fit TaskLogChunk max_length=16384
+                for idx in range(0, len(chunk), 16000):
+                    pending_logs.append({"stream": stream, "chunk": chunk[idx : idx + 16000]})
+
+        def worker() -> None:
+            try:
+                holder["result"] = self.runner.execute(
+                    task, on_output=on_output, cancel_event=cancel_event
+                )
+            except Exception as exc:
+                holder["result"] = {"error": f"{type(exc).__name__}: {exc}", "returncode": 1}
+
+        with self._lock:
+            self._active_task_id = task_id
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        last_heartbeat = time.monotonic()
+        heartbeat_interval = max(10.0, self.poll_interval * 3)
+        streamed = False
+        try:
+            while thread.is_alive():
+                thread.join(timeout=self.progress_interval)
+                now = time.monotonic()
+                if not thread.is_alive() and not streamed:
+                    break
+                streamed = True
+                with log_lock:
+                    batch = pending_logs[:64]
+                    del pending_logs[:64]
+                if thread.is_alive() or batch:
+                    progress = self._send_task_progress(
+                        task_id,
+                        batch,
+                        progress_message="Running" if thread.is_alive() else "Completing",
+                    )
+                    if progress.get("cancel_requested"):
+                        cancel_event.set()
+                if thread.is_alive() and (now - last_heartbeat) >= heartbeat_interval:
+                    try:
+                        self._send_heartbeat()
+                    except httpx.HTTPError:
+                        pass
+                    last_heartbeat = now
+            # Drain any remaining logs emitted during a streamed long-running task
+            while streamed:
+                with log_lock:
+                    batch = pending_logs[:64]
+                    del pending_logs[:64]
+                if not batch:
+                    break
+                self._send_task_progress(task_id, batch, progress_message="Completing")
+        finally:
+            with self._lock:
+                self._active_task_id = None
+        return holder.get("result", {"error": "Task execution produced no result", "returncode": 1})
+
+    def run_once(self) -> bool:
+        self.flush_pending_results()
+        self._send_heartbeat()
         response = self.http.post(
             f"{self.api_url}/v1/nodes/{self.node_id}/tasks/next",
             headers=self._headers(),
@@ -174,7 +348,7 @@ class NodeAgent:
         task = response.json().get("task")
         if not task:
             return False
-        result = self.runner.execute(task)
+        result = self._execute_task_with_streaming(task)
         payload: dict[str, Any] = {"result": result}
         if result.get("error"):
             payload["error"] = str(result["error"])[:2048]

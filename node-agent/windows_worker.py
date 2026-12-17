@@ -66,7 +66,7 @@ class WindowsRunner:
             if elevated():
                 raise PermissionError("Refusing to execute as administrator")
             argv = command_for(task)
-            timeout = min(120, max(1, int((task.get("payload") or {}).get("timeout", 30))))
+            timeout = min(3600, max(1, int(task.get("timeout_seconds") or (task.get("payload") or {}).get("timeout", 300))))
             # No node bearer token is passed through the environment.
             env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PAI_")}
             p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

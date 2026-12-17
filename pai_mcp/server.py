@@ -21,7 +21,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
 from pai_mcp.instructions import BRAIN_INSTRUCTIONS
 from control_plane.execution_placement import is_control_plane_node_id, PLACEMENT_ERROR, PLACEMENT_POLICY, NO_WORKERS
-from control_plane.config import api_base_url
+from control_plane.config import api_base_url, max_task_timeout_seconds
 from pai_mcp.integrations import available_integrations, call_readonly, call_beeper_write
 from pai_mcp.integrations import call_box_probe, list_custom_integrations, call_custom_integration
 from pai_mcp.hermes_sessions import list_native_conversations as _list_native_conversations
@@ -118,7 +118,9 @@ def _api(
     method: str, path: str, payload: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {_token()}", "Accept": "application/json"}
-    with httpx.Client(timeout=30, trust_env=HTTP_TRUST_ENV) as client:
+    with httpx.Client(
+        timeout=httpx.Timeout(45.0, connect=10.0), trust_env=HTTP_TRUST_ENV
+    ) as client:
         response = client.request(
             method, f"{API_URL}{path}", headers=headers, json=payload
         )
@@ -162,10 +164,11 @@ def _validate_task_payload(operation: str, payload: dict[str, Any]) -> None:
         return
     if operation not in {"exec", "shell", "service_status", "service_restart"}:
         raise ValueError("operation must be exec, shell, service_status or service_restart")
+    max_timeout = max_task_timeout_seconds()
     if "timeout" in payload:
         timeout = payload["timeout"]
-        if type(timeout) is not int or not 1 <= timeout <= 120:
-            raise ValueError("payload.timeout must be an integer from 1 to 120 seconds")
+        if type(timeout) is not int or not 1 <= timeout <= max_timeout:
+            raise ValueError(f"payload.timeout must be an integer from 1 to {max_timeout} seconds")
     if operation == "exec":
         argv = payload.get("argv")
         if not (
@@ -193,6 +196,11 @@ def submit_task(
     payload: dict[str, Any],
     reason: str | None = None,
     expected_consequences: str | None = None,
+    timeout_seconds: int | None = None,
+    idempotency_key: str | None = None,
+    idempotent: bool = False,
+    max_attempts: int = 1,
+    allow_offline_queue: bool = False,
 ) -> dict[str, Any]:
     """Submit an authenticated task to a registered node (for example pi5).
 
@@ -201,30 +209,43 @@ def submit_task(
     service_status / service_restart: {"service": "example.service"}.
     admin_exec: {"argv":["/usr/bin/id","-u"],"timeout":10}; exact root command, independently approved and signed for a provisioned worker. Never include credentials.
     package_manage: {"action":"remove","packages":["firefox"]}; independent owner approval required; supported on provisioned Linux workers.
-    Timeout is seconds (1–120). Use exact operation names; terminal:execute
-    is a scope, not an operation. Poll get_task(task_id) after acceptance.
+    Execution timeout defaults to 300s (configurable up to 3600s via timeout_seconds
+    or payload.timeout), separate from synchronous wait_seconds on get_task.
+    Use exact operation names; terminal:execute is a scope, not an operation.
+    Poll get_task(task_id) and get_task_logs(task_id) after acceptance.
     High-impact tasks retain independent owner approval.
     Oracle Hermes is control-plane-only. Use enrolled workers for development,
     builds, tests and ordinary work. Never use SSH as a fallback to Oracle.
     Production maintenance: owner_maintenance, node_id="oracle". Control-plane upgrades use payload={"action":"deploy_hermes_control_plane","release":"full reviewed Git SHA"}. Coneale Tasks upgrades use exactly {"action":"deploy_coneale_tasks","repository":"bchbenjamin/coneale-tasks","revision":"full main SHA","workflow_run_id":"successful native-preview run ID","artifact":"coneale-tasks-native-preview-x64","artifact_sha256":"full SHA-256"}. Both require deploy:execute and the independent single-click Telegram owner approval. The executor verifies the exact release/artifact, backs up production state, performs health checks and rolls back on failure. It accepts no shell command.
     """
     _validate_task_payload(operation, payload)
+    if timeout_seconds is not None:
+        max_timeout = max_task_timeout_seconds()
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= max_timeout:
+            raise ValueError(f"timeout_seconds must be an integer from 1 to {max_timeout}")
     if operation == "owner_maintenance":
         from control_plane.owner_maintenance import validate_request
         validate_request(node_id, payload)
     elif is_control_plane_node_id(node_id):
         raise PermissionError(PLACEMENT_ERROR)
-    return _api(
-        "POST",
-        "/v1/tasks",
-        {
-            "target_node": node_id,
-            "operation": operation,
-            "payload": payload,
-            "reason": reason,
-            "expected_consequences": expected_consequences,
-        },
-    )
+    body: dict[str, Any] = {
+        "target_node": node_id,
+        "operation": operation,
+        "payload": payload,
+        "reason": reason,
+        "expected_consequences": expected_consequences,
+    }
+    if timeout_seconds is not None:
+        body["timeout_seconds"] = timeout_seconds
+    if idempotency_key is not None:
+        body["idempotency_key"] = idempotency_key
+    if idempotent:
+        body["idempotent"] = True
+    if max_attempts != 1:
+        body["max_attempts"] = max_attempts
+    if allow_offline_queue:
+        body["allow_offline_queue"] = True
+    return _api("POST", "/v1/tasks", body)
 
 
 def _browser_task(node_id: str, argv: list[str]) -> dict[str, Any]:
@@ -493,9 +514,12 @@ def read_owner_soul() -> dict[str, Any]:
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
-def get_task(task_id: str):
-    """Retrieve task status and execution result. Desktop screenshots return native MCP image content."""
-    task = _api("GET", f"/v1/tasks/{quote(task_id, safe='')}")
+def get_task(task_id: str, wait_seconds: float = 0):
+    """Retrieve task status and execution result. Optional wait_seconds (0-30) waits for state changes without limiting task lifetime."""
+    if not 0 <= wait_seconds <= 30:
+        raise ValueError("wait_seconds must be between 0 and 30")
+    suffix = f"?wait_seconds={float(wait_seconds)}" if wait_seconds else ""
+    task = _api("GET", f"/v1/tasks/{quote(task_id, safe='')}{suffix}")
     screenshot = _desktop_screenshot(task) or _browser_screenshot(task)
     if screenshot:
         data, encoded = screenshot
@@ -503,6 +527,69 @@ def get_task(task_id: str):
         summary["screenshot"] = data.get("image_metadata", {})
         return [TextContent(type="text", text=json.dumps(summary)), ImageContent(type="image", data=encoded, mimeType="image/jpeg")]
     return task
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def get_task_logs(task_id: str, after_seq: int = 0, limit: int = 100) -> dict[str, Any]:
+    """Retrieve bounded streaming log chunks and progress for an owned task."""
+    return _api(
+        "GET",
+        f"/v1/tasks/{quote(task_id, safe='')}/logs?after_seq={max(0, int(after_seq))}&limit={max(1, min(int(limit), 500))}",
+    )
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def list_tasks(
+    status: str | None = None,
+    target_node: str | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """List recent tasks and statuses visible to the authenticated client."""
+    params = [f"limit={max(1, min(int(limit), 200))}"]
+    if status:
+        params.append(f"status={quote(status, safe='')}")
+    if target_node:
+        params.append(f"target_node={quote(target_node, safe='')}")
+    return _api("GET", f"/v1/tasks?{'&'.join(params)}")
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
+def cancel_task(task_id: str) -> dict[str, Any]:
+    """Request cancellation of a pending, queued, or running task (requires tasks:approve)."""
+    return _api("POST", f"/v1/tasks/{quote(task_id, safe='')}/cancel")
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def list_cloud_providers() -> dict[str, Any]:
+    """List registered cloud providers, connection lifecycle states, and sync metadata."""
+    return _api("GET", "/v1/cloud/providers")
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def list_cloud_resources(
+    provider: str | None = None,
+    resource_type: str | None = None,
+) -> dict[str, Any]:
+    """Query the central Coneale cloud resource inventory across providers."""
+    params = []
+    if provider:
+        params.append(f"provider={quote(provider, safe='')}")
+    if resource_type:
+        params.append(f"resource_type={quote(resource_type, safe='')}")
+    suffix = f"?{'&'.join(params)}" if params else ""
+    return _api("GET", f"/v1/cloud/resources{suffix}")
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def cloud_cli_status(run_auth_check: bool = True) -> dict[str, Any]:
+    """Check installation, PATH availability, and auth state of cloud CLIs (wrangler, render, gh, gcloud, oci, vercel, turso, neonctl)."""
+    return _api("GET", f"/v1/cloud/cli-status?run_auth_check={'true' if run_auth_check else 'false'}")
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
+def sync_cloud_provider(provider: str) -> dict[str, Any]:
+    """Synchronize resource inventory and auth state for an enrolled cloud provider."""
+    return _api("POST", f"/v1/cloud/providers/{quote(provider, safe='')}/sync")
 
 
 
@@ -639,8 +726,11 @@ def query_context(query: str, limit: int = 10) -> dict[str, Any]:
 def client_capabilities() -> dict[str, Any]:
     """Inspect your authenticated identity and scopes. Discover available nodes separately."""
     identity = _api("GET", "/v1/auth/me")
+    tool_names = [tool.name for tool in server._tool_manager.list_tools()]
     return {
         **identity,
+        "server_tool_count": len(tool_names),
+        "server_tools": tool_names,
         "execution_placement": PLACEMENT_POLICY,
         "owner_policy": (
             "At the start of relevant work, use read_owner_soul if it is exposed by this client; "

@@ -48,4 +48,38 @@ PLACEMENT_POLICY = {
 def online_execution_nodes(nodes):
     return [n for n in nodes if n.get("status") == "online" and not is_control_plane_node(n)]
 
+
+def select_worker(
+    nodes: list[dict[str, Any]],
+    *,
+    required_capabilities: list[str] | None = None,
+    preferred_node: str | None = None,
+) -> dict[str, Any] | None:
+    """Select an online worker matching required capabilities and free capacity.
+
+    Never silently falls back to Oracle or substitutes an offline node.
+    """
+    required = {c.strip().lower() for c in (required_capabilities or []) if c}
+    candidates = []
+    for node in online_execution_nodes(nodes):
+        if preferred_node and node.get("node_id") != preferred_node:
+            continue
+        caps = {str(c).lower() for c in (node.get("capabilities") or [])}
+        meta = node.get("metadata") or {}
+        if meta.get("browser_available"):
+            caps.add("browser")
+        if meta.get("desktop_available"):
+            caps.add("graphical")
+            caps.add("desktop")
+        if not required <= caps:
+            continue
+        avail_mem = int(meta.get("memory_available_kb") or 0)
+        busy = 1 if meta.get("active_task_id") else 0
+        candidates.append((busy, -avail_mem, node))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2].get("node_id", "")))
+    return candidates[0][2]
+
+
 NO_WORKERS = "No execution nodes are online."

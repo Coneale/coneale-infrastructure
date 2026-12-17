@@ -46,3 +46,12 @@ test('provider authorization redirect is accepted only for the exact owner creat
  assert.equal((await handle(post('native-create'),async()=>new Response(null,{status:303,headers:{location:'https://provider.example/authorize'}}))).status,502);
  assert.equal((await handle(new Request(origin+'/pi/auth/connections'),fake)).status,502);
 });
+
+test('admin ingress allows redesigned console sections',async()=>{
+ const fake=async(url)=>new Response('ok:'+new URL(url).pathname,{status:200});
+ for(const path of ['/pi/auth/overview','/pi/auth/nodes','/pi/auth/cloud','/pi/auth/tasks','/pi/auth/browser','/pi/auth/gateway','/pi/auth/settings']){
+  const res=await handle(new Request(origin+path,{headers:{cookie:'__Host-hermes-grant-admin=fixture'}}),fake);
+  assert.equal(res.status,200);
+  assert.equal(await res.text(),'ok:'+path);
+ }
+});

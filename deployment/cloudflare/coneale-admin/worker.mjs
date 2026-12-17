@@ -5,8 +5,15 @@ const ORIGIN='https://coneale.bchbenjamin.in';
 // error 1033 instead of reaching the admin application.
 const UPSTREAM='https://coneale-origin.bchbenjamin.in';
 const ALLOWED_REDIRECT_ORIGINS=new Set([UPSTREAM,'https://relay-gcp.bchbenjamin.in']);
-const GET=new Set(['/pi/auth/sessions','/pi/auth/connections']);
-const POST=new Set(['/pi/auth/sessions/login','/pi/auth/sessions/change','/pi/auth/sessions/logout','/pi/auth/connections']);
+const GET=new Set([
+  '/pi/auth/sessions','/pi/auth/connections','/pi/auth/connections/oauth/callback',
+  '/pi/auth/overview','/pi/auth/nodes','/pi/auth/cloud','/pi/auth/tasks',
+  '/pi/auth/browser','/pi/auth/gateway','/pi/auth/settings','/pi/auth/skills','/pi/auth/approvals',
+]);
+const POST=new Set([
+  '/pi/auth/sessions/login','/pi/auth/sessions/change','/pi/auth/sessions/logout',
+  '/pi/auth/connections','/pi/auth/cloud','/pi/auth/tasks','/pi/auth/browser',
+]);
 const COOKIES=new Set(['__Host-hermes-grant-admin','__Host-hermes-grant-admin.sig','__Host-hermes-owner-csrf','__Host-hermes-owner-csrf.sig']);
 function error(status){return new Response('Request unavailable',{status,headers:{'cache-control':'no-store','content-type':'text/plain;charset=utf-8'}});}
 export async function handle(request,upstreamFetch=fetch){
@@ -45,14 +52,15 @@ export async function handle(request,upstreamFetch=fetch){
     operation=fields.getAll('operation').length===1?fields.get('operation'):null;
     headers.set('origin',ORIGIN);headers.set('content-type',request.headers.get('content-type'));
   }
-  const response=await upstreamFetch(UPSTREAM+url.pathname,{method:request.method,headers,body,redirect:'manual'});
+  const upstreamUrl=UPSTREAM+url.pathname+(url.pathname==='/pi/auth/connections/oauth/callback'?url.search:'');
+  const response=await upstreamFetch(upstreamUrl,{method:request.method,headers,body,redirect:'manual'});
   const out=new Headers();
   for(const key of ['content-type','content-security-policy','x-content-type-options','x-frame-options','referrer-policy'])if(response.headers.has(key))out.set(key,response.headers.get(key));
   out.set('cache-control','no-store');out.set('x-frame-options','DENY');out.set('referrer-policy','same-origin');
   const location=response.headers.get('location');
   if(location){
     const target=new URL(location,UPSTREAM);
-    if(isPost&&url.pathname==='/pi/auth/connections'&&operation==='native-create'&&response.status===303&&response.headers.get('X-Coneale-Provider-Authorization')==='1'){
+    if(isPost&&url.pathname==='/pi/auth/connections'&&(operation==='native-create'||operation==='oauth-start')&&response.status===303&&response.headers.get('X-Coneale-Provider-Authorization')==='1'){
       if(target.protocol!=='https:'||target.username||target.password||target.port||!target.hostname.includes('.')||target.hash||target.href.length>8192)return error(502);
       out.set('location',target.href);out.set('referrer-policy','no-referrer');
     }else{
