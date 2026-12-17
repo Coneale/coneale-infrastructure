@@ -11,8 +11,37 @@ const CSS = `
 .permission-check{display:flex;align-items:flex-start;gap:12px;margin:0}.permission-check input{width:20px;min-height:20px;height:20px;flex:0 0 20px;padding:0;accent-color:var(--accent);margin-top:3px}.permission-check span{display:grid;gap:4px}.permission-check small{color:var(--muted);font-weight:400}.approval-payload{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-height:65vh;overflow:auto;color:var(--white);background:var(--raised);padding:12px;border-radius:8px}
 :root{color-scheme:dark;--canvas:#000000;--card:#212121;--raised:#292929;--floating:#333333;--white:#ffffff;--muted:#999999;--border:rgba(229,231,235,.15);--accent:#0075ff;--font:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 *{box-sizing:border-box}html{min-height:100%;background:var(--canvas)}body{margin:0;color:var(--muted);font:400 14px/1.5 var(--font);letter-spacing:-.14px}main{max-width:520px;margin:0 auto;padding:40px 24px 32px}.brand{display:flex;gap:12px;align-items:center;color:var(--white);font-size:20px;font-weight:500;margin-bottom:32px}.mark{display:grid;place-items:center;width:32px;height:32px;border:1px solid var(--border);border-radius:10px;font-size:18px}.eyebrow{font-size:12px;text-transform:uppercase;letter-spacing:.08em;margin:0 0 12px}h1{font-size:40px;line-height:1.15;letter-spacing:-1.9px;font-weight:700;color:var(--white);margin:0 0 16px;overflow-wrap:anywhere}h1 span{display:block;color:var(--muted)}p{margin:0 0 16px}h2{font-size:20px;font-weight:500;line-height:1.33;color:var(--white);margin:0 0 12px}.panel{border:1px solid var(--border);border-radius:16px;background:var(--card);padding:20px;margin-top:24px}form{margin:0}label{display:block;color:var(--white);font-weight:500;margin:0 0 8px}input,select,button{font:inherit;letter-spacing:inherit}input,select{width:100%;min-width:0;min-height:48px;padding:12px;border:1px solid var(--border);border-radius:7px;background:var(--raised);color:var(--white);font-size:16px}input::placeholder{color:var(--muted)}.field{margin-bottom:16px}.hint{font-size:12px;margin:8px 0 0}button{min-height:44px;border:0;border-radius:7px;padding:12px 16px;font-weight:500;cursor:pointer;color:var(--white);background:var(--raised);width:100%}button.primary{background:var(--accent)}button.secondary{background:var(--raised);border:1px solid var(--border)}button:disabled{opacity:.65;cursor:wait}button:hover:not(:disabled){filter:brightness(1.1)}:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.actions{display:grid;gap:8px;margin-top:20px}.permissions{list-style:none;padding:0;margin:0}.permissions li{display:grid;gap:4px;padding:12px 0;border-bottom:1px solid var(--border)}.permissions li:last-child{border-bottom:0}.permissions strong{font-weight:500;color:var(--white)}.permissions code{font:400 12px/1.5 var(--font);overflow-wrap:anywhere}.notice{padding:12px;border:1px solid var(--border);border-radius:10px;margin:16px 0;background:var(--raised)}footer{margin-top:24px;font-size:12px;overflow-wrap:anywhere}.error{border-left:3px solid var(--white);padding:8px 12px;background:var(--raised);margin:0 0 16px;color:var(--white)}a{color:var(--white);text-underline-offset:3px}.status{min-height:20px;margin:8px 0 0;font-size:12px}[hidden]{display:none!important}@media(min-width:640px){main{padding-top:64px}}@media(max-width:360px){main{padding:24px 16px}h1{font-size:32px;letter-spacing:-1.2px}.panel{padding:16px}}@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
-/* Owner console: wider content area, keyboard-accessible navigation. */
-main:has(nav[aria-label="Administration"]){max-width:1160px}
+/* Owner console: wider content area, responsive sidebar navigation, and metric/data grids. */
+main:has(nav[aria-label="Administration"]){max-width:1280px}
+.console-shell{display:grid;gap:24px;align-items:start}
+@media(min-width:960px){
+ .console-shell{grid-template-columns:220px minmax(0,1fr);gap:28px}
+ nav[aria-label="Administration"]{flex-direction:column;align-items:stretch;border-bottom:0;border-right:1px solid var(--border);padding:4px 16px 12px 0;position:sticky;top:24px}
+ nav[aria-label="Administration"] a{width:100%;justify-content:flex-start;border-radius:10px;padding:9px 12px}
+}
+.console-main{min-width:0;display:grid;gap:20px}
+.metric-grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(175px,1fr))}
+.metric-card{border:1px solid var(--border);border-radius:12px;background:var(--card);padding:16px}
+.metric-card .metric-label{font-size:12px;color:var(--muted);margin:0 0 6px}
+.metric-card .metric-value{font-size:24px;font-weight:700;letter-spacing:-.03em;color:var(--white);margin:0}
+.metric-card .metric-sub{font-size:12px;color:var(--muted);margin:6px 0 0}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:100px;font-size:12px;font-weight:500;border:1px solid var(--border);background:var(--raised);color:var(--white)}
+.pill.is-ok{border-color:rgba(0,117,255,.55);background:rgba(0,117,255,.14);color:var(--white)}
+.pill.is-warn{border-color:rgba(245,158,11,.45);background:rgba(245,158,11,.12);color:var(--white)}
+.pill.is-err{border-color:rgba(239,68,68,.5);background:rgba(239,68,68,.14);color:var(--white)}
+.pill.is-muted{color:var(--muted)}
+.console-grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(290px,1fr))}
+.console-card{border:1px solid var(--border);border-radius:14px;background:var(--card);padding:18px;min-width:0}
+.console-card h2,.console-card h3{margin:0 0 10px;color:var(--white)}
+.console-card .actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.console-card .actions button{width:auto}
+.console-table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:12px;background:var(--card)}
+.console-table{width:100%;border-collapse:collapse;font-size:13px;text-align:left}
+.console-table th,.console-table td{padding:11px 14px;border-bottom:1px solid var(--border);vertical-align:top}
+.console-table th{font-weight:600;color:var(--white);background:var(--raised);white-space:nowrap}
+.console-table tr:last-child td{border-bottom:0}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px}
+.empty-state{padding:24px;border:1px dashed var(--border);border-radius:12px;color:var(--muted);text-align:center}
 #native-connectors{max-width:820px;margin:24px 0 32px;min-width:0}
 .native-add{padding:24px 0;border-top:1px solid var(--border);margin-top:24px}
 .native-add h2{font-size:24px;letter-spacing:-.04em}
@@ -185,7 +214,8 @@ if(adminNav){
   const hash=standalone?'#'+view:['#overview','#skills'].includes(location.hash)?location.hash:'';
   for(const link of links){
    const url=new URL(link.href,location.href);
-   const active=(standalone||url.pathname===location.pathname)&&url.hash===hash;
+   const active=(url.pathname===location.pathname&&url.hash===''&&!location.hash&&!new URL(location.href).searchParams.get('view'))
+    ||((standalone||url.pathname===location.pathname)&&url.hash===hash);
    if(active)link.setAttribute('aria-current',hash&&!standalone?'location':'page');
    else link.removeAttribute('aria-current');
    if(active&&hash&&!standalone){
@@ -312,5 +342,8 @@ export function renderInteraction({title,subtitle,body,csrf='',clientId=''}) {
   const callback = clientId === 'portfolio-admin' ? PORTFOLIO_REDIRECT : clientId === 'portfolio-agent' ? PORTFOLIO_AGENT_REDIRECT : 'https://chatgpt.com';
   const policy=`default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; form-action 'self' ${callback}; base-uri 'none'; frame-ancestors 'none'`;
   const owner=body.includes('nav aria-label="Administration"');
-  return {policy,html:`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)} · Coneale</title><style nonce="${nonce}">${CSS}</style></head><body><main${body.includes('form data-login')?' class="login-layout"':''}><header class="identity"><div class="brand"><span class="mark" aria-hidden="true">C</span>Coneale</div><p class="eyebrow">Private identity</p><h1>${escapeHtml(title)}${subtitle?'<span>'+escapeHtml(subtitle)+'</span>':''}</h1>${owner?'<button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false">Switch to light theme</button>':''}</header>${body.replaceAll('{{CSRF}}',escapeHtml(csrf))}</main><script nonce="${nonce}">${SCRIPT}</script></body></html>`};
+  const wrappedBody=owner&&!body.includes('class="console-shell"')&&body.includes('</nav>')
+    ? '<div class="console-shell">'+body.replace('</nav>','</nav><div class="console-main">')+'</div></div>'
+    : body;
+  return {policy,html:`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)} · Coneale</title><style nonce="${nonce}">${CSS}</style></head><body><main${body.includes('form data-login')?' class="login-layout"':''}><header class="identity"><div class="brand"><span class="mark" aria-hidden="true">C</span>Coneale</div><p class="eyebrow">Private identity</p><h1>${escapeHtml(title)}${subtitle?'<span>'+escapeHtml(subtitle)+'</span>':''}</h1>${owner?'<button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false">Switch to light theme</button>':''}</header>${wrappedBody.replaceAll('{{CSRF}}',escapeHtml(csrf))}</main><script nonce="${nonce}">${SCRIPT}</script></body></html>`};
 }

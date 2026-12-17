@@ -50,6 +50,40 @@ AVAILABLE_TOOLS = [
         },
     },
     {
+        "name": "get_task_logs",
+        "description": "Retrieve bounded streaming log chunks and progress for an owned task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "after_seq": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "list_tasks",
+        "description": "List recent tasks and statuses visible to the authenticated client.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string"},
+                "target_node": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+            },
+        },
+    },
+    {
+        "name": "cancel_task",
+        "description": "Request cancellation of a pending, queued, or running task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string"}},
+            "required": ["task_id"],
+        },
+    },
+    {
         "name": "query_context",
         "description": "Search explicitly indexed personal context.",
         "inputSchema": {
@@ -75,7 +109,9 @@ class MCPProtocolAdapter:
     ):
         self.api_base_url = api_base_url.rstrip("/")
         self.client_token = client_token
-        self.http = http_client or httpx.Client(timeout=30, trust_env=False)
+        self.http = http_client or httpx.Client(
+            timeout=httpx.Timeout(45.0, connect=10.0), trust_env=False
+        )
 
     def _request(
         self,
@@ -140,6 +176,30 @@ class MCPProtocolAdapter:
             "get_task": (
                 "GET",
                 f"/v1/tasks/{quote(str(arguments.get('task_id', '')), safe='')}?wait_seconds={float(arguments.get('wait_seconds', 0))}",
+                None,
+            ),
+            "get_task_logs": (
+                "GET",
+                f"/v1/tasks/{quote(str(arguments.get('task_id', '')), safe='')}/logs?after_seq={int(arguments.get('after_seq', 0))}&limit={int(arguments.get('limit', 100))}",
+                None,
+            ),
+            "list_tasks": (
+                "GET",
+                "/v1/tasks?"
+                + "&".join(
+                    p
+                    for p in [
+                        f"limit={int(arguments.get('limit', 20))}",
+                        f"status={quote(str(arguments['status']), safe='')}" if arguments.get("status") else "",
+                        f"target_node={quote(str(arguments['target_node']), safe='')}" if arguments.get("target_node") else "",
+                    ]
+                    if p
+                ),
+                None,
+            ),
+            "cancel_task": (
+                "POST",
+                f"/v1/tasks/{quote(str(arguments.get('task_id', '')), safe='')}/cancel",
                 None,
             ),
             "query_context": (

@@ -174,3 +174,61 @@ def read_context_document(
     if result is None:
         raise HTTPException(404, "Document not found")
     return result
+
+
+class WorkflowScheduleBody(BaseModel):
+    schedule_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
+    target_node: str = Field(min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9._-]+$")
+    operation: Literal["exec", "shell", "service_status"]
+    payload: dict = Field(default_factory=dict)
+    interval_seconds: int = Field(default=3600, ge=60, le=2_592_000)
+
+
+@router.get("/workflows/schedules")
+def list_schedules(client: dict = Depends(require_scope("context:read"))):
+    owner_filter = None if "nodes:admin" in client["scopes"] else client["client_id"]
+    rows = get_store().list_workflow_schedules(client_id=owner_filter)
+    return {"schedules": rows, "count": len(rows)}
+
+
+@router.post("/workflows/schedules", status_code=201)
+def create_schedule(
+    body: WorkflowScheduleBody,
+    client: dict = Depends(require_scope("terminal:execute")),
+):
+    from control_plane.execution_placement import is_control_plane_node_id, PLACEMENT_ERROR
+    if is_control_plane_node_id(body.target_node):
+        raise HTTPException(403, PLACEMENT_ERROR)
+    saved = get_store().upsert_workflow_schedule(
+        {
+            "schedule_id": body.schedule_id,
+            "client_id": client["client_id"],
+            "user_identity": client["user"],
+            "target_node": body.target_node,
+            "operation": body.operation,
+            "payload": body.payload,
+            "interval_seconds": body.interval_seconds,
+            "enabled": True,
+        }
+    )
+    AuditLogger().log(
+        client["client_id"], client["user"], body.target_node,
+        "workflow:schedule_create", body.schedule_id, "not_required", "enabled",
+    )
+    return saved
+
+
+@router.post("/workflows/schedules/{schedule_id}/cancel")
+def cancel_schedule(
+    schedule_id: str,
+    client: dict = Depends(require_scope("context:write")),
+):
+    owner_filter = None if "nodes:admin" in client["scopes"] else client["client_id"]
+    cancelled = get_store().cancel_workflow_schedule(schedule_id, client_id=owner_filter)
+    if not cancelled:
+        raise HTTPException(404, "Workflow schedule not found")
+    AuditLogger().log(
+        client["client_id"], client["user"], cancelled["target_node"],
+        "workflow:schedule_cancel", schedule_id, "not_required", "cancelled",
+    )
+    return cancelled

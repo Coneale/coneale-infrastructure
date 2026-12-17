@@ -8,15 +8,18 @@ import selectors
 import shlex
 import signal
 import subprocess
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from control_plane.authorization.scopes import ScopeValidator
+from control_plane.config import default_task_timeout_seconds, max_task_timeout_seconds
 
 
 class TaskRunner:
-    MAX_TIMEOUT = 120
-    MAX_OUTPUT = 32768
+    MAX_TIMEOUT = 3600
+    DEFAULT_TIMEOUT = 300
+    MAX_OUTPUT = 131072
     PRIVILEGE_ESCALATORS = {"sudo", "su", "pkexec", "doas", "runuser"}
 
     def __init__(self):
@@ -33,7 +36,35 @@ class TaskRunner:
         text = bytes(buffer).decode("utf-8", errors="replace")
         return text + ("\n...[output truncated]" if truncated else "")
 
-    def _run(self, argv: list[str], timeout: int, privileged: bool=False) -> dict[str, Any]:
+    @staticmethod
+    def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=2)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def _run(
+        self,
+        argv: list[str],
+        timeout: int,
+        privileged: bool = False,
+        *,
+        on_output: Callable[[str, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         if self.execution_helper:
             command = ["/usr/bin/sudo", "-n", self.execution_helper, *(argv if privileged else ["user-exec", "--", *argv])]
         elif self.require_user_helper or privileged:
@@ -44,11 +75,14 @@ class TaskRunner:
         else:
             command = argv
 
+        max_timeout = max(self.MAX_TIMEOUT, max_task_timeout_seconds())
+        effective_timeout = min(max(int(timeout), 1), max_timeout)
         process = None
         selector = selectors.DefaultSelector()
         buffers = {"stdout": bytearray(), "stderr": bytearray()}
         truncated = {"stdout": False, "stderr": False}
         timed_out = False
+        cancelled = False
         try:
             process = subprocess.Popen(
                 command,
@@ -61,9 +95,12 @@ class TaskRunner:
             )
             selector.register(process.stdout, selectors.EVENT_READ, "stdout")
             selector.register(process.stderr, selectors.EVENT_READ, "stderr")
-            deadline = time.monotonic() + min(max(int(timeout), 1), self.MAX_TIMEOUT)
+            deadline = time.monotonic() + effective_timeout
 
             while selector.get_map():
+                if cancel_event and cancel_event.is_set():
+                    cancelled = True
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
@@ -80,27 +117,47 @@ class TaskRunner:
                         buffers[name].extend(chunk[:room])
                     if len(chunk) > room:
                         truncated[name] = True
+                    if on_output:
+                        try:
+                            on_output(name, chunk.decode("utf-8", errors="replace"))
+                        except Exception:
+                            pass
 
-            remaining = max(0.01, deadline - time.monotonic())
-            if not timed_out:
-                try:
-                    process.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-            if timed_out:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait(timeout=5)
+            if not timed_out and not cancelled:
+                while process.poll() is None:
+                    if cancel_event and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    try:
+                        process.wait(timeout=min(remaining, 0.2))
+                    except subprocess.TimeoutExpired:
+                        continue
+            if cancelled:
+                self._terminate_process_group(process)
                 return {
+                    "status": "cancelled",
+                    "cancelled": True,
+                    "stdout": self._decode_output(buffers["stdout"], truncated["stdout"]),
+                    "stderr": self._decode_output(buffers["stderr"], truncated["stderr"]),
+                    "error": "Task cancelled during execution",
+                    "returncode": process.returncode if process.returncode is not None else -15,
+                }
+            if timed_out:
+                self._terminate_process_group(process)
+                return {
+                    "status": "timed_out",
+                    "timed_out": True,
                     "stdout": self._decode_output(
                         buffers["stdout"], truncated["stdout"]
                     ),
                     "stderr": self._decode_output(
                         buffers["stderr"], truncated["stderr"]
                     ),
-                    "error": "Execution timed out",
+                    "error": f"Execution timed out after {effective_timeout}s",
                     "returncode": 124,
                 }
             return {
@@ -112,11 +169,7 @@ class TaskRunner:
             return {"error": f"Executable not found: {command[0]}", "returncode": 127}
         except Exception as exc:
             if process and process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait(timeout=5)
+                self._terminate_process_group(process)
             return {"error": f"{type(exc).__name__}: {exc}", "returncode": 1}
         finally:
             selector.close()
@@ -128,9 +181,12 @@ class TaskRunner:
     def run_command(
         self,
         argv: list[str] | str,
-        timeout: int = 30,
+        timeout: int | None = None,
         approved: bool = False,
         trusted_execution: bool = False,
+        *,
+        on_output: Callable[[str, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         if isinstance(argv, str):
             try:
@@ -171,14 +227,18 @@ class TaskRunner:
                 "error": "Sensitive command rejected without explicit approval",
                 "returncode": 1,
             }
-        return self._run(argv, timeout)
+        effective = default_task_timeout_seconds() if timeout is None else timeout
+        return self._run(argv, effective, on_output=on_output, cancel_event=cancel_event)
 
     def run_shell(
         self,
         command: str,
         approved: bool,
-        timeout: int = 30,
+        timeout: int | None = None,
         trusted_execution: bool = False,
+        *,
+        on_output: Callable[[str, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         if not approved and not trusted_execution:
             return {
@@ -192,18 +252,27 @@ class TaskRunner:
                 "error": "Direct privilege escalation is blocked; use an approved Personal AI system operation",
                 "returncode": 1,
             }
-        return self._run(["/bin/bash", "-lc", command], timeout)
+        effective = default_task_timeout_seconds() if timeout is None else timeout
+        return self._run(["/bin/bash", "-lc", command], effective, on_output=on_output, cancel_event=cancel_event)
 
-    def execute(self, task: dict[str, Any]) -> dict[str, Any]:
+    def execute(
+        self,
+        task: dict[str, Any],
+        *,
+        on_output: Callable[[str, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         op = task.get("operation")
         payload = task.get("payload") or {}
-        timeout = payload.get("timeout", 30)
+        timeout = task.get("timeout_seconds") or payload.get("timeout") or default_task_timeout_seconds()
         if op == "exec":
             return self.run_command(
                 payload.get("argv"),
                 timeout,
                 bool(task.get("approved")),
                 bool(task.get("trusted_execution")),
+                on_output=on_output,
+                cancel_event=cancel_event,
             )
         if op == "shell":
             return self.run_shell(
@@ -211,6 +280,8 @@ class TaskRunner:
                 bool(task.get("approved")),
                 timeout,
                 bool(task.get("trusted_execution")),
+                on_output=on_output,
+                cancel_event=cancel_event,
             )
         if op in {"admin_exec","package_manage"}:
             from control_plane.worker_admin import validate_operation

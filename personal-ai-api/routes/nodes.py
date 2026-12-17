@@ -45,6 +45,17 @@ class TaskResultBody(BaseModel):
         return self
 
 
+class TaskLogChunk(BaseModel):
+    stream: str = Field(default="stdout", pattern=r"^(stdout|stderr)$")
+    chunk: str = Field(max_length=16384)
+
+
+class TaskProgressBody(BaseModel):
+    progress_percent: int | None = Field(default=None, ge=0, le=100)
+    progress_message: str | None = Field(default=None, max_length=500)
+    logs: list[TaskLogChunk] = Field(default_factory=list, max_length=64)
+
+
 def _node_token(node_id: str, authorization: str | None) -> str:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Node bearer token required")
@@ -155,6 +166,27 @@ def claim_node_task(node_id: str, authorization: str | None = Header(default=Non
     return {"task": task}
 
 
+@router.post("/nodes/{node_id}/tasks/{task_id}/progress")
+def report_task_progress(
+    node_id: str,
+    task_id: str,
+    body: TaskProgressBody,
+    authorization: str | None = Header(default=None),
+):
+    _node_token(node_id, authorization)
+    logs = [entry.model_dump() for entry in body.logs]
+    state = get_store().update_task_progress(
+        task_id,
+        node_id,
+        progress_percent=body.progress_percent,
+        progress_message=body.progress_message,
+        logs=logs,
+    )
+    if not state:
+        raise HTTPException(409, "Task is not active on this node")
+    return state
+
+
 @router.post("/nodes/{node_id}/tasks/{task_id}/result")
 def report_task_result(
     node_id: str,
@@ -167,7 +199,7 @@ def report_task_result(
     task = get_store().get_task(task_id)
     if not task or task["target_node"] != node_id:
         raise HTTPException(404, "Task not found for this node")
-    if task["status"] != "running":
+    if task["status"] not in ("running", "cancelling"):
         raise HTTPException(409, "Task is not running")
     result = body.result
     error = body.error

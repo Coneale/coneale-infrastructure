@@ -181,6 +181,12 @@ def test_api_node_task_approval_and_context_lifecycle(tmp_path, monkeypatch):
             ).json()
             assert claimed["status"] == "queued"
             assert store.claim_next_task("pi5")["task_id"] == claimed["task_id"]
+            cancelling = client.post(
+                f"/v1/tasks/{claimed['task_id']}/cancel", headers=admin
+            )
+            assert cancelling.status_code == 200
+            assert cancelling.json()["status"] == "cancelling"
+            assert store.finish_task(claimed["task_id"], {"returncode": -15, "cancelled": True})
             assert (
                 client.post(
                     f"/v1/tasks/{claimed['task_id']}/cancel", headers=admin

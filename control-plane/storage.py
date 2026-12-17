@@ -18,9 +18,26 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from control_plane.authorization.scopes import EXTERNAL_BRAIN_FORBIDDEN_SCOPES
+from control_plane.config import default_task_timeout_seconds, task_lease_seconds
 from control_plane.execution_placement import is_control_plane_node, is_control_plane_node_id
 
 ZERO_HASH = "0" * 64
+MAX_TASK_LOG_BYTES = 262_144
+LIFECYCLE_STATE_MAP = {
+    "queued": "QUEUED",
+    "approval_required": "WAITING_FOR_APPROVAL",
+    "owner_action_required": "WAITING_FOR_APPROVAL",
+    "waiting_for_worker": "WAITING_FOR_WORKER",
+    "running": "RUNNING",
+    "cancelling": "CANCELLING",
+    "cancelled": "CANCELLED",
+    "completed": "SUCCEEDED",
+    "failed": "FAILED",
+    "timed_out": "TIMED_OUT",
+    "interrupted": "INTERRUPTED",
+    "expired": "EXPIRED",
+    "rejected": "REJECTED",
+}
 
 
 def utcnow() -> str:
@@ -103,29 +120,109 @@ class SQLiteStore:
               document_id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
               source TEXT NOT NULL, updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS task_logs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              task_id TEXT NOT NULL,
+              stream TEXT NOT NULL,
+              seq INTEGER NOT NULL,
+              chunk TEXT NOT NULL,
+              created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_task_logs_task ON task_logs(task_id, seq);
+            CREATE TABLE IF NOT EXISTS cloud_providers (
+              provider TEXT PRIMARY KEY,
+              display_name TEXT NOT NULL,
+              auth_state TEXT NOT NULL,
+              account_id TEXT,
+              account_name TEXT,
+              capabilities_json TEXT NOT NULL DEFAULT '[]',
+              missing_permissions_json TEXT NOT NULL DEFAULT '[]',
+              quotas_json TEXT NOT NULL DEFAULT '{}',
+              expenditure_json TEXT NOT NULL DEFAULT '{}',
+              config_json TEXT NOT NULL DEFAULT '{}',
+              error TEXT,
+              last_synced_at TEXT,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cloud_resources (
+              resource_id TEXT PRIMARY KEY,
+              provider TEXT NOT NULL,
+              resource_type TEXT NOT NULL,
+              name TEXT NOT NULL,
+              region TEXT NOT NULL DEFAULT 'unknown',
+              health TEXT NOT NULL DEFAULT 'unknown',
+              metadata_json TEXT NOT NULL DEFAULT '{}',
+              synced_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_cloud_resources_provider ON cloud_resources(provider, resource_type);
+            CREATE TABLE IF NOT EXISTS browser_sessions (
+              session_id TEXT PRIMARY KEY,
+              node_id TEXT NOT NULL,
+              browser TEXT NOT NULL,
+              profile_label TEXT NOT NULL DEFAULT 'owner',
+              permissions_json TEXT NOT NULL DEFAULT '[]',
+              authorized_tabs_json TEXT NOT NULL DEFAULT '[]',
+              status TEXT NOT NULL DEFAULT 'active',
+              created_at TEXT NOT NULL,
+              expires_at TEXT NOT NULL,
+              last_heartbeat_at TEXT NOT NULL,
+              revoked_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS workflow_schedules (
+              schedule_id TEXT PRIMARY KEY,
+              client_id TEXT NOT NULL,
+              user_identity TEXT NOT NULL,
+              target_node TEXT NOT NULL,
+              operation TEXT NOT NULL,
+              payload_json TEXT NOT NULL,
+              interval_seconds INTEGER NOT NULL,
+              enabled INTEGER NOT NULL DEFAULT 1,
+              last_run_at TEXT,
+              next_run_at TEXT NOT NULL,
+              last_task_id TEXT,
+              last_status TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
             """)
             task_columns = {
                 row["name"] for row in db.execute("PRAGMA table_info(tasks)").fetchall()
             }
-            if "trusted_execution" not in task_columns:
-                try:
-                    db.execute(
-                        "ALTER TABLE tasks ADD COLUMN trusted_execution INTEGER NOT NULL DEFAULT 0"
-                    )
-                except sqlite3.OperationalError as exc:
-                    # Another service process may complete this additive migration
-                    # at the same time. Accept only that exact benign race.
-                    if "duplicate column name" not in str(exc).lower():
-                        raise
-            for column in ("approval_reason", "approval_consequences"):
+            additive_columns = [
+                ("trusted_execution", "INTEGER NOT NULL DEFAULT 0"),
+                ("approval_reason", "TEXT NOT NULL DEFAULT ''"),
+                ("approval_consequences", "TEXT NOT NULL DEFAULT ''"),
+                ("timeout_seconds", "INTEGER NOT NULL DEFAULT 300"),
+                ("idempotency_key", "TEXT"),
+                ("idempotent", "INTEGER NOT NULL DEFAULT 0"),
+                ("attempt", "INTEGER NOT NULL DEFAULT 1"),
+                ("max_attempts", "INTEGER NOT NULL DEFAULT 1"),
+                ("retry_backoff_seconds", "INTEGER NOT NULL DEFAULT 5"),
+                ("next_attempt_at", "TEXT"),
+                ("progress_percent", "INTEGER"),
+                ("progress_message", "TEXT NOT NULL DEFAULT ''"),
+                ("stdout_tail", "TEXT NOT NULL DEFAULT ''"),
+                ("stderr_tail", "TEXT NOT NULL DEFAULT ''"),
+                ("log_offset", "INTEGER NOT NULL DEFAULT 0"),
+                ("lease_expires_at", "TEXT"),
+                ("worker_heartbeat_at", "TEXT"),
+                ("cancel_requested_at", "TEXT"),
+                ("failure_reason", "TEXT"),
+                ("exit_code", "INTEGER"),
+            ]
+            for column, definition in additive_columns:
                 if column not in task_columns:
                     try:
-                        db.execute(
-                            f"ALTER TABLE tasks ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
-                        )
+                        db.execute(f"ALTER TABLE tasks ADD COLUMN {column} {definition}")
                     except sqlite3.OperationalError as exc:
+                        # Another service process may complete this additive migration
+                        # at the same time. Accept only that exact benign race.
                         if "duplicate column name" not in str(exc).lower():
                             raise
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idempotency "
+                "ON tasks(client_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
         if self.path != ":memory:" and os.path.exists(self.path):
             os.chmod(self.path, 0o600)
 
@@ -293,26 +390,119 @@ class SQLiteStore:
             )
         return out
 
+    def register_browser_session(
+        self,
+        *,
+        session_id: str,
+        node_id: str,
+        browser: str,
+        profile_label: str,
+        permissions: list[str],
+        authorized_tabs: list[dict[str, Any]],
+        ttl_seconds: int = 3600,
+    ) -> dict[str, Any]:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        bounded_ttl = max(60, min(int(ttl_seconds), 28800))
+        expires_at = (now_dt + timedelta(seconds=bounded_ttl)).isoformat()
+        with self._lock, self.connect() as db:
+            db.execute(
+                """INSERT INTO browser_sessions(
+                     session_id,node_id,browser,profile_label,permissions_json,
+                     authorized_tabs_json,status,created_at,expires_at,last_heartbeat_at,revoked_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,NULL)
+                   ON CONFLICT(session_id) DO UPDATE SET
+                     permissions_json=excluded.permissions_json,
+                     authorized_tabs_json=excluded.authorized_tabs_json,
+                     status='active',expires_at=excluded.expires_at,
+                     last_heartbeat_at=excluded.last_heartbeat_at,revoked_at=NULL""",
+                (
+                    session_id,
+                    node_id,
+                    browser,
+                    profile_label,
+                    canonical_json(permissions),
+                    canonical_json(authorized_tabs),
+                    "active",
+                    now,
+                    expires_at,
+                    now,
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM browser_sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+        return self._browser_session_dict(row)
+
+    @staticmethod
+    def _browser_session_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["permissions"] = json.loads(d.pop("permissions_json"))
+        d["authorized_tabs"] = json.loads(d.pop("authorized_tabs_json"))
+        return d
+
+    def list_browser_sessions(self, *, include_inactive: bool = False) -> list[dict[str, Any]]:
+        now = utcnow()
+        with self._lock, self.connect() as db:
+            db.execute(
+                "UPDATE browser_sessions SET status='expired' WHERE status='active' AND expires_at<=?",
+                (now,),
+            )
+            query = (
+                "SELECT * FROM browser_sessions ORDER BY created_at DESC"
+                if include_inactive
+                else "SELECT * FROM browser_sessions WHERE status='active' ORDER BY created_at DESC"
+            )
+            rows = db.execute(query).fetchall()
+        return [self._browser_session_dict(r) for r in rows]
+
+    def revoke_browser_session(self, session_id: str) -> dict[str, Any] | None:
+        now = utcnow()
+        with self._lock, self.connect() as db:
+            cur = db.execute(
+                "UPDATE browser_sessions SET status='revoked',revoked_at=? WHERE session_id=? AND status='active'",
+                (now, session_id),
+            )
+            if cur.rowcount == 0:
+                row = db.execute(
+                    "SELECT * FROM browser_sessions WHERE session_id=?", (session_id,)
+                ).fetchone()
+                return self._browser_session_dict(row) if row else None
+            row = db.execute(
+                "SELECT * FROM browser_sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+        return self._browser_session_dict(row) if row else None
+
     def get_node(self, node_id: str) -> dict[str, Any] | None:
         return next((n for n in self.list_nodes() if n["node_id"] == node_id), None)
 
     def create_task(self, task: dict[str, Any]) -> None:
         now = utcnow()
+        payload = task.get("payload", {})
+        timeout_seconds = int(
+            task.get("timeout_seconds")
+            or (payload.get("timeout") if isinstance(payload, dict) else None)
+            or default_task_timeout_seconds()
+        )
+        initial_status = task.get("initial_status") or (
+            "approval_required" if task.get("requires_approval") else "queued"
+        )
         with self.connect() as db:
             db.execute(
                 """INSERT INTO tasks(task_id,target_node,operation,payload_json,required_scope,client_id,
                    user_identity,status,requires_approval,approved,created_at,updated_at,trusted_execution,
-                   approval_reason,approval_consequences)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   approval_reason,approval_consequences,timeout_seconds,idempotency_key,idempotent,
+                   attempt,max_attempts,retry_backoff_seconds)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     task["task_id"],
                     task["target_node"],
                     task["operation"],
-                    canonical_json(task.get("payload", {})),
+                    canonical_json(payload),
                     task["required_scope"],
                     task["client_id"],
                     task["user_identity"],
-                    "approval_required" if task.get("requires_approval") else "queued",
+                    initial_status,
                     int(task.get("requires_approval", False)),
                     int(task.get("approved", False)),
                     now,
@@ -320,8 +510,127 @@ class SQLiteStore:
                     int(task.get("trusted_execution", False)),
                     str(task.get("approval_reason", ""))[:500],
                     str(task.get("approval_consequences", ""))[:500],
+                    timeout_seconds,
+                    task.get("idempotency_key"),
+                    int(bool(task.get("idempotent", False))),
+                    int(task.get("attempt", 1)),
+                    max(1, int(task.get("max_attempts", 1))),
+                    max(1, int(task.get("retry_backoff_seconds", 5))),
                 ),
             )
+
+    def create_or_reuse_task(self, task: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Atomically create a task or return an existing one for the same idempotency key."""
+        idempotency_key = task.get("idempotency_key")
+        if not idempotency_key:
+            self.create_task(task)
+            created = self.get_task(task["task_id"])
+            assert created is not None
+            return created, False
+        payload_json = canonical_json(task.get("payload", {}))
+        now = utcnow()
+        payload = task.get("payload", {})
+        timeout_seconds = int(
+            task.get("timeout_seconds")
+            or (payload.get("timeout") if isinstance(payload, dict) else None)
+            or default_task_timeout_seconds()
+        )
+        initial_status = task.get("initial_status") or (
+            "approval_required" if task.get("requires_approval") else "queued"
+        )
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT * FROM tasks WHERE client_id=? AND idempotency_key=?",
+                (task["client_id"], idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["target_node"] != task["target_node"]
+                    or existing["operation"] != task["operation"]
+                    or existing["payload_json"] != payload_json
+                ):
+                    db.rollback()
+                    raise ValueError("Idempotency key already used with different task parameters")
+                db.commit()
+                return self._task_dict(existing), True
+            db.execute(
+                """INSERT INTO tasks(task_id,target_node,operation,payload_json,required_scope,client_id,
+                   user_identity,status,requires_approval,approved,created_at,updated_at,trusted_execution,
+                   approval_reason,approval_consequences,timeout_seconds,idempotency_key,idempotent,
+                   attempt,max_attempts,retry_backoff_seconds)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    task["task_id"],
+                    task["target_node"],
+                    task["operation"],
+                    payload_json,
+                    task["required_scope"],
+                    task["client_id"],
+                    task["user_identity"],
+                    initial_status,
+                    int(task.get("requires_approval", False)),
+                    int(task.get("approved", False)),
+                    now,
+                    now,
+                    int(task.get("trusted_execution", False)),
+                    str(task.get("approval_reason", ""))[:500],
+                    str(task.get("approval_consequences", ""))[:500],
+                    timeout_seconds,
+                    idempotency_key,
+                    int(bool(task.get("idempotent", False))),
+                    int(task.get("attempt", 1)),
+                    max(1, int(task.get("max_attempts", 1))),
+                    max(1, int(task.get("retry_backoff_seconds", 5))),
+                ),
+            )
+            created_row = db.execute(
+                "SELECT * FROM tasks WHERE task_id=?", (task["task_id"],)
+            ).fetchone()
+            db.commit()
+            return self._task_dict(created_row), False
+
+    def list_tasks(
+        self,
+        *,
+        client_id: str | None = None,
+        status: str | None = None,
+        target_node: str | None = None,
+        operation: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if client_id:
+            clauses.append("client_id=?")
+            params.append(client_id)
+        if status:
+            clauses.append("status=?")
+            params.append(status)
+        if target_node:
+            clauses.append("target_node=?")
+            params.append(target_node)
+        if operation:
+            clauses.append("operation=?")
+            params.append(operation)
+        if since:
+            clauses.append("created_at>=?")
+            params.append(since)
+        if until:
+            clauses.append("created_at<=?")
+            params.append(until)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        bounded_limit = max(1, min(int(limit), 200))
+        bounded_offset = max(0, int(offset))
+        with self.connect() as db:
+            rows = db.execute(
+                f"SELECT * FROM tasks {where} ORDER BY created_at DESC, task_id DESC LIMIT ? OFFSET ?",
+                (*params, bounded_limit, bounded_offset),
+            ).fetchall()
+        return [self._task_dict(row) for row in rows]
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         with self.connect() as db:
@@ -364,6 +673,8 @@ class SQLiteStore:
         d["requires_approval"] = bool(d["requires_approval"])
         d["approved"] = bool(d["approved"])
         d["trusted_execution"] = bool(d.get("trusted_execution", False))
+        d["idempotent"] = bool(d.get("idempotent", False))
+        d["lifecycle_state"] = LIFECYCLE_STATE_MAP.get(d.get("status", ""), "UNKNOWN")
         return d
 
     def approve_task(self, task_id: str, expires_after: str | None = None) -> bool:
@@ -441,68 +752,267 @@ class SQLiteStore:
             db.commit()
         return [self._task_dict(row) for row in rows]
 
-    def cancel_task(self, task_id: str) -> bool:
-        """Cancel only work that has not been claimed by a node.
+    def cancel_task(self, task_id: str) -> str | None:
+        """Cancel queued/pending tasks immediately or signal running worker tasks to stop.
 
-        The conditional update shares SQLite's write lock with claim_next_task,
-        so either cancellation wins before execution or the node claim wins and
-        the caller must not assume the operation was stopped.
+        Oracle maintenance tasks running in the executor cannot be safely
+        aborted mid-rollback via this route.
         """
         now = utcnow()
         with self.connect() as db:
-            cur = db.execute(
-                "UPDATE tasks SET status='cancelled',error='Cancelled by authorized owner before execution',updated_at=?,completed_at=? "
-                "WHERE task_id=? AND status IN ('approval_required','queued','owner_action_required')",
-                (now, now, task_id),
-            )
-            return cur.rowcount > 0
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT status, operation FROM tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+            if row is None:
+                db.commit()
+                return None
+            if row["status"] in ("approval_required", "queued", "waiting_for_worker", "owner_action_required"):
+                cur = db.execute(
+                    "UPDATE tasks SET status='cancelled',error='Cancelled by authorized owner before execution',updated_at=?,completed_at=? "
+                    "WHERE task_id=? AND status IN ('approval_required','queued','waiting_for_worker','owner_action_required')",
+                    (now, now, task_id),
+                )
+                db.commit()
+                return "cancelled" if cur.rowcount > 0 else None
+            if row["status"] == "running" and row["operation"] != "owner_maintenance":
+                cur = db.execute(
+                    "UPDATE tasks SET status='cancelling',cancel_requested_at=?,updated_at=? "
+                    "WHERE task_id=? AND status='running'",
+                    (now, now, task_id),
+                )
+                db.commit()
+                return "cancelling" if cur.rowcount > 0 else None
+            db.commit()
+            return None
 
     def claim_next_task(self, node_id: str) -> dict[str, Any] | None:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_seconds = task_lease_seconds()
+        lease_expires = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             node = db.execute("SELECT node_id,hostname,tier,tailscale_ip FROM nodes WHERE node_id=?", (node_id,)).fetchone()
             if is_control_plane_node_id(node_id) or (node and is_control_plane_node(dict(node))):
                 db.commit()
                 return None
-            # Recover work abandoned by a crashed/rebooted node. The runner's
-            # hard execution timeout is 120s; a 5-minute lease leaves margin.
-            lease_cutoff = (
-                datetime.now(timezone.utc) - timedelta(minutes=5)
-            ).isoformat()
+            # Promote any tasks waiting for this worker to come online.
             db.execute(
-                "UPDATE tasks SET status='queued',claimed_at=NULL,updated_at=? "
-                "WHERE target_node=? AND status='running' AND claimed_at < ?",
-                (utcnow(), node_id, lease_cutoff),
+                "UPDATE tasks SET status='queued',updated_at=? "
+                "WHERE target_node=? AND status='waiting_for_worker' AND (requires_approval=0 OR approved=1)",
+                (now, node_id),
             )
-            row = db.execute(
-                "SELECT * FROM tasks WHERE target_node=? AND status='queued' AND operation<>'owner_maintenance' AND (requires_approval=0 OR approved=1) "
-                "ORDER BY created_at LIMIT 1",
+            # Check active tasks whose worker heartbeat lease has expired.
+            # Never auto-replay non-idempotent tasks: mark them interrupted.
+            active_rows = db.execute(
+                "SELECT task_id,status,claimed_at,lease_expires_at,idempotent,attempt,max_attempts,retry_backoff_seconds "
+                "FROM tasks WHERE target_node=? AND operation<>'owner_maintenance' AND status IN ('running','cancelling')",
                 (node_id,),
+            ).fetchall()
+            for active in active_rows:
+                deadline_iso = active["lease_expires_at"]
+                if not deadline_iso and active["claimed_at"]:
+                    try:
+                        claimed_dt = datetime.fromisoformat(active["claimed_at"])
+                        if claimed_dt.tzinfo is None:
+                            claimed_dt = claimed_dt.replace(tzinfo=timezone.utc)
+                        deadline_iso = (claimed_dt + timedelta(minutes=5)).isoformat()
+                    except ValueError:
+                        deadline_iso = None
+                if not deadline_iso or deadline_iso >= now:
+                    continue
+                if active["status"] == "cancelling":
+                    db.execute(
+                        "UPDATE tasks SET status='cancelled',error='Cancelled while worker lease expired',failure_reason='cancelled_lease_expired',updated_at=?,completed_at=? "
+                        "WHERE task_id=? AND status='cancelling'",
+                        (now, now, active["task_id"]),
+                    )
+                elif active["idempotent"] and active["attempt"] < active["max_attempts"]:
+                    backoff = max(1, int(active["retry_backoff_seconds"] or 5)) * (2 ** max(0, int(active["attempt"]) - 1))
+                    next_attempt_at = (now_dt + timedelta(seconds=backoff)).isoformat()
+                    db.execute(
+                        "UPDATE tasks SET status='queued',attempt=attempt+1,next_attempt_at=?,claimed_at=NULL,lease_expires_at=NULL,updated_at=? "
+                        "WHERE task_id=? AND status='running'",
+                        (next_attempt_at, now, active["task_id"]),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE tasks SET status='interrupted',error='Worker lease expired before task completion; non-idempotent task was not automatically retried',failure_reason='worker_lease_expired',updated_at=?,completed_at=? "
+                        "WHERE task_id=? AND status='running'",
+                        (now, now, active["task_id"]),
+                    )
+            row = db.execute(
+                "SELECT * FROM tasks WHERE target_node=? AND status='queued' AND operation<>'owner_maintenance' "
+                "AND (requires_approval=0 OR approved=1) AND (next_attempt_at IS NULL OR next_attempt_at<=?) "
+                "ORDER BY created_at LIMIT 1",
+                (node_id, now),
             ).fetchone()
             if not row:
                 db.commit()
                 return None
             db.execute(
-                "UPDATE tasks SET status='running',claimed_at=?,updated_at=? WHERE task_id=?",
-                (utcnow(), utcnow(), row["task_id"]),
+                "UPDATE tasks SET status='running',claimed_at=?,worker_heartbeat_at=?,lease_expires_at=?,updated_at=? WHERE task_id=?",
+                (now, now, lease_expires, now, row["task_id"]),
             )
             db.commit()
             return self.get_task(row["task_id"])
 
+    def update_task_progress(
+        self,
+        task_id: str,
+        node_id: str,
+        *,
+        progress_percent: int | None = None,
+        progress_message: str | None = None,
+        logs: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Renew worker lease, append bounded log chunks, and report cancel state."""
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_expires = (now_dt + timedelta(seconds=task_lease_seconds())).isoformat()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT task_id,target_node,status,stdout_tail,stderr_tail,log_offset,progress_percent,progress_message "
+                "FROM tasks WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            if row is None or row["target_node"] != node_id or row["status"] not in ("running", "cancelling"):
+                db.commit()
+                return None
+            stdout_tail = row["stdout_tail"] or ""
+            stderr_tail = row["stderr_tail"] or ""
+            log_offset = int(row["log_offset"] or 0)
+            if logs:
+                current_bytes_row = db.execute(
+                    "SELECT COALESCE(SUM(length(chunk)), 0) AS total_bytes FROM task_logs WHERE task_id=?",
+                    (task_id,),
+                ).fetchone()
+                total_bytes = int(current_bytes_row["total_bytes"]) if current_bytes_row else 0
+                for entry in logs:
+                    stream = "stderr" if entry.get("stream") == "stderr" else "stdout"
+                    chunk = str(entry.get("chunk", ""))
+                    if not chunk:
+                        continue
+                    if stream == "stdout":
+                        stdout_tail = (stdout_tail + chunk)[-4096:]
+                    else:
+                        stderr_tail = (stderr_tail + chunk)[-4096:]
+                    room = MAX_TASK_LOG_BYTES - total_bytes
+                    if room > 0:
+                        bounded_chunk = chunk[:room]
+                        log_offset += 1
+                        db.execute(
+                            "INSERT INTO task_logs(task_id,stream,seq,chunk,created_at) VALUES(?,?,?,?,?)",
+                            (task_id, stream, log_offset, bounded_chunk, now),
+                        )
+                        total_bytes += len(bounded_chunk)
+            new_progress = row["progress_percent"] if progress_percent is None else max(0, min(100, int(progress_percent)))
+            new_message = row["progress_message"] if progress_message is None else str(progress_message)[:500]
+            db.execute(
+                "UPDATE tasks SET worker_heartbeat_at=?,lease_expires_at=?,progress_percent=?,progress_message=?,stdout_tail=?,stderr_tail=?,log_offset=?,updated_at=? "
+                "WHERE task_id=?",
+                (now, lease_expires, new_progress, new_message, stdout_tail, stderr_tail, log_offset, now, task_id),
+            )
+            db.commit()
+            return {
+                "task_id": task_id,
+                "status": row["status"],
+                "cancel_requested": row["status"] == "cancelling",
+                "lease_expires_at": lease_expires,
+                "log_offset": log_offset,
+            }
+
+    def get_task_logs(self, task_id: str, after_seq: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        bounded_limit = max(1, min(int(limit), 500))
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT seq,stream,chunk,created_at FROM task_logs WHERE task_id=? AND seq>? ORDER BY seq ASC LIMIT ?",
+                (task_id, max(0, int(after_seq)), bounded_limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def finish_task(
         self, task_id: str, result: dict[str, Any], error: str | None = None
     ) -> bool:
-        status = (
-            "failed"
-            if error or result.get("returncode", 0) not in (0, None)
-            else "completed"
-        )
+        now = utcnow()
         with self.connect() as db:
-            cur = db.execute(
-                "UPDATE tasks SET status=?,result_json=?,error=?,updated_at=?,completed_at=? WHERE task_id=? AND status='running'",
-                (status, canonical_json(result), error, utcnow(), utcnow(), task_id),
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT status, stdout_tail, stderr_tail FROM tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+            if row is None or row["status"] not in ("running", "cancelling"):
+                db.commit()
+                return False
+            returncode = result.get("returncode") if isinstance(result, dict) else None
+            timed_out = bool(isinstance(result, dict) and (result.get("timed_out") or result.get("status") == "timed_out"))
+            cancelled = row["status"] == "cancelling" or bool(
+                isinstance(result, dict) and (result.get("cancelled") or result.get("status") == "cancelled")
             )
+            if cancelled:
+                status = "cancelled"
+                failure_reason = (result.get("failure_reason") if isinstance(result, dict) else None) or "cancelled"
+                if not error:
+                    error = (result.get("error") if isinstance(result, dict) else None) or "Cancelled during execution"
+            elif timed_out:
+                status = "timed_out"
+                failure_reason = "execution_timeout"
+                if not error and isinstance(result, dict):
+                    error = result.get("error") or "Execution timed out"
+            elif error or returncode not in (0, None):
+                status = "failed"
+                failure_reason = (result.get("failure_reason") if isinstance(result, dict) else None) or "nonzero_exit"
+            else:
+                status = "completed"
+                failure_reason = None
+            stdout_tail = str(result.get("stdout", ""))[-4096:] if isinstance(result, dict) and "stdout" in result else (row["stdout_tail"] or "")
+            stderr_tail = str(result.get("stderr", ""))[-4096:] if isinstance(result, dict) and "stderr" in result else (row["stderr_tail"] or "")
+            cur = db.execute(
+                "UPDATE tasks SET status=?,result_json=?,error=?,failure_reason=?,exit_code=?,stdout_tail=?,stderr_tail=?,progress_percent=CASE WHEN ?='completed' THEN 100 ELSE progress_percent END,updated_at=?,completed_at=? "
+                "WHERE task_id=? AND status IN ('running','cancelling')",
+                (
+                    status,
+                    canonical_json(result),
+                    error,
+                    failure_reason,
+                    returncode if isinstance(returncode, int) else None,
+                    stdout_tail,
+                    stderr_tail,
+                    status,
+                    now,
+                    now,
+                    task_id,
+                ),
+            )
+            db.commit()
             return cur.rowcount > 0
+
+    def prune_task_history(self, retention_days: int = 30) -> dict[str, int]:
+        """Delete terminal tasks and task logs older than retention_days."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retention_days)))).isoformat()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            stale_ids = [
+                r["task_id"]
+                for r in db.execute(
+                    "SELECT task_id FROM tasks WHERE status IN ('completed','failed','cancelled','timed_out','interrupted','expired','rejected') "
+                    "AND COALESCE(completed_at, updated_at) < ?",
+                    (cutoff,),
+                ).fetchall()
+            ]
+            logs_deleted = 0
+            tasks_deleted = 0
+            if stale_ids:
+                placeholders = ",".join("?" for _ in stale_ids)
+                logs_deleted = db.execute(
+                    f"DELETE FROM task_logs WHERE task_id IN ({placeholders})", stale_ids
+                ).rowcount
+                tasks_deleted = db.execute(
+                    f"DELETE FROM tasks WHERE task_id IN ({placeholders})", stale_ids
+                ).rowcount
+            db.commit()
+        return {"tasks_deleted": tasks_deleted, "logs_deleted": logs_deleted}
 
     def append_audit(self, event: dict[str, Any]) -> dict[str, Any]:
         with self.connect() as db:
@@ -745,7 +1255,333 @@ class SQLiteStore:
                     ORDER BY relevance DESC,updated_at DESC,document_id LIMIT ?""",
                 (*params,max(1,min(limit,6))),
             ).fetchall()
-        return [{k:r[k] for k in ("document_id","title","snippet","source","updated_at")} for r in rows]
+        out = []
+        now_ts = datetime.now(timezone.utc).timestamp()
+        for r in rows:
+            item = {k: r[k] for k in ("document_id", "title", "snippet", "source", "updated_at")}
+            try:
+                age = max(0, int(now_ts - datetime.fromisoformat(r["updated_at"]).timestamp()))
+            except ValueError:
+                age = None
+            item["age_seconds"] = age
+            item["freshness"] = "fresh" if (age is not None and age <= 86400) else ("recent" if (age is not None and age <= 604800) else "stale")
+            out.append(item)
+        return out
+
+    def upsert_workflow_schedule(self, record: dict[str, Any]) -> dict[str, Any]:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        interval = max(60, min(int(record["interval_seconds"]), 2_592_000))
+        next_run = record.get("next_run_at") or (now_dt + timedelta(seconds=interval)).isoformat()
+        with self._lock, self.connect() as db:
+            db.execute(
+                """INSERT INTO workflow_schedules(
+                     schedule_id,client_id,user_identity,target_node,operation,payload_json,
+                     interval_seconds,enabled,next_run_at,created_at,updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(schedule_id) DO UPDATE SET
+                     target_node=excluded.target_node,operation=excluded.operation,
+                     payload_json=excluded.payload_json,interval_seconds=excluded.interval_seconds,
+                     enabled=excluded.enabled,next_run_at=excluded.next_run_at,updated_at=excluded.updated_at""",
+                (
+                    record["schedule_id"],
+                    record["client_id"],
+                    record["user_identity"],
+                    record["target_node"],
+                    record["operation"],
+                    canonical_json(record.get("payload", {})),
+                    interval,
+                    int(bool(record.get("enabled", True))),
+                    next_run,
+                    now,
+                    now,
+                ),
+            )
+            row = db.execute("SELECT * FROM workflow_schedules WHERE schedule_id=?", (record["schedule_id"],)).fetchone()
+        return self._schedule_dict(row)
+
+    @staticmethod
+    def _schedule_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["payload"] = json.loads(d.pop("payload_json"))
+        d["enabled"] = bool(d["enabled"])
+        return d
+
+    def list_workflow_schedules(self, *, client_id: str | None = None) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            if client_id:
+                rows = db.execute("SELECT * FROM workflow_schedules WHERE client_id=? ORDER BY created_at DESC", (client_id,)).fetchall()
+            else:
+                rows = db.execute("SELECT * FROM workflow_schedules ORDER BY created_at DESC").fetchall()
+        return [self._schedule_dict(r) for r in rows]
+
+    def cancel_workflow_schedule(self, schedule_id: str, client_id: str | None = None) -> dict[str, Any] | None:
+        now = utcnow()
+        with self._lock, self.connect() as db:
+            if client_id:
+                cur = db.execute("UPDATE workflow_schedules SET enabled=0,updated_at=? WHERE schedule_id=? AND client_id=?", (now, schedule_id, client_id))
+            else:
+                cur = db.execute("UPDATE workflow_schedules SET enabled=0,updated_at=? WHERE schedule_id=?", (now, schedule_id))
+            if cur.rowcount == 0:
+                return None
+            row = db.execute("SELECT * FROM workflow_schedules WHERE schedule_id=?", (schedule_id,)).fetchone()
+        return self._schedule_dict(row) if row else None
+
+    def dispatch_due_schedules(self) -> list[dict[str, Any]]:
+        """Trigger enabled schedules whose next_run_at has arrived using idempotency keys."""
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        dispatched: list[dict[str, Any]] = []
+        with self._lock, self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM workflow_schedules WHERE enabled=1 AND next_run_at<=?",
+                (now,),
+            ).fetchall()
+        for row in rows:
+            sched = self._schedule_dict(row)
+            window = sched["next_run_at"][:19]
+            idem_key = f"sched:{sched['schedule_id']}:{window}"
+            task_id = "task_" + secrets.token_hex(12)
+            # Scheduled automation preserves existing approval gates: shell/destructive ops require approval.
+            from control_plane.authorization.scopes import ScopeValidator
+            needs_approval = ScopeValidator.requires_explicit_approval(sched["operation"]) or ScopeValidator.requires_payload_approval(sched["operation"], sched["payload"])
+            created, _ = self.create_or_reuse_task(
+                {
+                    "task_id": task_id,
+                    "target_node": sched["target_node"],
+                    "operation": sched["operation"],
+                    "payload": sched["payload"],
+                    "required_scope": "terminal:execute",
+                    "client_id": sched["client_id"],
+                    "user_identity": sched["user_identity"],
+                    "requires_approval": needs_approval,
+                    "idempotency_key": idem_key,
+                    "idempotent": not needs_approval,
+                }
+            )
+            next_run = (now_dt + timedelta(seconds=sched["interval_seconds"])).isoformat()
+            with self._lock, self.connect() as db:
+                db.execute(
+                    "UPDATE workflow_schedules SET last_run_at=?,next_run_at=?,last_task_id=?,last_status=?,updated_at=? WHERE schedule_id=?",
+                    (now, next_run, created["task_id"], created["status"], now, sched["schedule_id"]),
+                )
+            dispatched.append({"schedule_id": sched["schedule_id"], "task_id": created["task_id"], "status": created["status"]})
+        return dispatched
+
+    def upsert_cloud_provider(self, record: dict[str, Any]) -> dict[str, Any]:
+        now = utcnow()
+        with self._lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT config_json FROM cloud_providers WHERE provider=?",
+                (record["provider"],),
+            ).fetchone()
+            merged_config = json.loads(existing["config_json"]) if existing else {}
+            if isinstance(record.get("config"), dict):
+                # Never persist raw tokens or secrets in config_json; only references/labels.
+                for k, v in record["config"].items():
+                    if any(s in str(k).lower() for s in ("secret", "token", "password", "key")):
+                        continue
+                    merged_config[k] = v
+            db.execute(
+                """INSERT INTO cloud_providers(
+                     provider,display_name,auth_state,account_id,account_name,
+                     capabilities_json,missing_permissions_json,quotas_json,
+                     expenditure_json,config_json,error,last_synced_at,updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(provider) DO UPDATE SET
+                     display_name=excluded.display_name,
+                     auth_state=excluded.auth_state,
+                     account_id=COALESCE(excluded.account_id, cloud_providers.account_id),
+                     account_name=COALESCE(excluded.account_name, cloud_providers.account_name),
+                     capabilities_json=excluded.capabilities_json,
+                     missing_permissions_json=excluded.missing_permissions_json,
+                     quotas_json=excluded.quotas_json,
+                     expenditure_json=excluded.expenditure_json,
+                     config_json=excluded.config_json,
+                     error=excluded.error,
+                     last_synced_at=COALESCE(excluded.last_synced_at, cloud_providers.last_synced_at),
+                     updated_at=excluded.updated_at""",
+                (
+                    record["provider"],
+                    record.get("display_name", record["provider"]),
+                    record.get("auth_state", "not_connected"),
+                    record.get("account_id"),
+                    record.get("account_name"),
+                    canonical_json(record.get("capabilities", [])),
+                    canonical_json(record.get("missing_permissions", [])),
+                    canonical_json(record.get("quotas", {})),
+                    canonical_json(record.get("expenditure", {})),
+                    canonical_json(merged_config),
+                    record.get("error"),
+                    record.get("last_synced_at"),
+                    now,
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM cloud_providers WHERE provider=?", (record["provider"],)
+            ).fetchone()
+            db.commit()
+        return self._cloud_provider_dict(row)
+
+    def get_cloud_provider(self, provider: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM cloud_providers WHERE provider=?", (provider,)
+            ).fetchone()
+        return self._cloud_provider_dict(row) if row else None
+
+    def list_cloud_providers(self) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM cloud_providers ORDER BY provider").fetchall()
+        return [self._cloud_provider_dict(r) for r in rows]
+
+    @staticmethod
+    def _cloud_provider_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["capabilities"] = json.loads(d.pop("capabilities_json"))
+        d["missing_permissions"] = json.loads(d.pop("missing_permissions_json"))
+        d["quotas"] = json.loads(d.pop("quotas_json"))
+        d["expenditure"] = json.loads(d.pop("expenditure_json"))
+        d["config"] = json.loads(d.pop("config_json"))
+        return d
+
+    def replace_cloud_resources(self, provider: str, resources: list[dict[str, Any]], synced_at: str) -> int:
+        with self._lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM cloud_resources WHERE provider=?", (provider,))
+            for res in resources:
+                db.execute(
+                    """INSERT INTO cloud_resources(resource_id,provider,resource_type,name,region,health,metadata_json,synced_at)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    (
+                        res["resource_id"],
+                        provider,
+                        res["resource_type"],
+                        res["name"],
+                        res.get("region") or "unknown",
+                        res.get("health") or "unknown",
+                        canonical_json(res.get("metadata", {})),
+                        synced_at,
+                    ),
+                )
+            db.commit()
+        return len(resources)
+
+    def list_cloud_resources(
+        self,
+        *,
+        provider: str | None = None,
+        resource_type: str | None = None,
+        health: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if provider:
+            clauses.append("provider=?")
+            params.append(provider)
+        if resource_type:
+            clauses.append("resource_type=?")
+            params.append(resource_type)
+        if health:
+            clauses.append("health=?")
+            params.append(health)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as db:
+            rows = db.execute(
+                f"SELECT * FROM cloud_resources {where} ORDER BY provider, resource_type, name LIMIT ?",
+                (*params, max(1, min(int(limit), 500))),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["metadata"] = json.loads(d.pop("metadata_json"))
+            out.append(d)
+        return out
+
+    def register_browser_session(
+        self,
+        *,
+        session_id: str,
+        node_id: str,
+        browser: str,
+        profile_label: str,
+        permissions: list[str],
+        authorized_tabs: list[dict[str, Any]],
+        ttl_seconds: int = 3600,
+    ) -> dict[str, Any]:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        bounded_ttl = max(60, min(int(ttl_seconds), 28800))
+        expires_at = (now_dt + timedelta(seconds=bounded_ttl)).isoformat()
+        with self._lock, self.connect() as db:
+            db.execute(
+                """INSERT INTO browser_sessions(
+                     session_id,node_id,browser,profile_label,permissions_json,
+                     authorized_tabs_json,status,created_at,expires_at,last_heartbeat_at,revoked_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,NULL)
+                   ON CONFLICT(session_id) DO UPDATE SET
+                     permissions_json=excluded.permissions_json,
+                     authorized_tabs_json=excluded.authorized_tabs_json,
+                     status='active',expires_at=excluded.expires_at,
+                     last_heartbeat_at=excluded.last_heartbeat_at,revoked_at=NULL""",
+                (
+                    session_id,
+                    node_id,
+                    browser,
+                    profile_label,
+                    canonical_json(permissions),
+                    canonical_json(authorized_tabs),
+                    "active",
+                    now,
+                    expires_at,
+                    now,
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM browser_sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+        return self._browser_session_dict(row)
+
+    @staticmethod
+    def _browser_session_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["permissions"] = json.loads(d.pop("permissions_json"))
+        d["authorized_tabs"] = json.loads(d.pop("authorized_tabs_json"))
+        return d
+
+    def list_browser_sessions(self, *, include_inactive: bool = False) -> list[dict[str, Any]]:
+        now = utcnow()
+        with self._lock, self.connect() as db:
+            db.execute(
+                "UPDATE browser_sessions SET status='expired' WHERE status='active' AND expires_at<=?",
+                (now,),
+            )
+            query = (
+                "SELECT * FROM browser_sessions ORDER BY created_at DESC"
+                if include_inactive
+                else "SELECT * FROM browser_sessions WHERE status='active' ORDER BY created_at DESC"
+            )
+            rows = db.execute(query).fetchall()
+        return [self._browser_session_dict(r) for r in rows]
+
+    def revoke_browser_session(self, session_id: str) -> dict[str, Any] | None:
+        now = utcnow()
+        with self._lock, self.connect() as db:
+            cur = db.execute(
+                "UPDATE browser_sessions SET status='revoked',revoked_at=? WHERE session_id=? AND status='active'",
+                (now, session_id),
+            )
+            if cur.rowcount == 0:
+                row = db.execute(
+                    "SELECT * FROM browser_sessions WHERE session_id=?", (session_id,)
+                ).fetchone()
+                return self._browser_session_dict(row) if row else None
+            row = db.execute(
+                "SELECT * FROM browser_sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+        return self._browser_session_dict(row) if row else None
 
 
 

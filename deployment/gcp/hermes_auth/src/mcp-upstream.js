@@ -33,7 +33,14 @@ function request(url,ip,token,method,message,session,version,expected) {
       const status=res.statusCode;
       const sid=res.headers['mcp-session-id'];
       if(sid!==undefined&&(typeof sid!=='string'||sid.length>256||/[^\x21-\x7e]/.test(sid))){res.destroy();return finish(Error('Invalid upstream session'));}
-      if(status<200||status>=300){res.destroy();return finish(Error('Upstream HTTP '+status));}
+      if(status<200||status>=300){
+        const wwwAuth = res.headers['www-authenticate'];
+        res.destroy();
+        const err = Error('Upstream HTTP '+status);
+        err.statusCode = status;
+        if (typeof wwwAuth === 'string') err.wwwAuthenticate = wwwAuth;
+        return finish(err);
+      }
       if(expected===undefined){res.resume();res.once('end',()=>finish(null,{session:sid}));return;}
       let bytes=0,buffer='';
       const sse=String(res.headers['content-type']||'').includes('text/event-stream');
