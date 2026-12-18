@@ -121,6 +121,7 @@ class SQLiteStore:
               approval_consequences TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_queue ON tasks(target_node, status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_tasks_client_updated ON tasks(client_id, user_identity, updated_at DESC, task_id DESC);
             CREATE TABLE IF NOT EXISTS audit_events (
               seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL,
               timestamp TEXT NOT NULL, client_id TEXT NOT NULL, user_identity TEXT NOT NULL,
@@ -1420,20 +1421,19 @@ class SQLiteStore:
             "updated_at": row["updated_at"],
         }
 
-    def list_workflows(
-        self, client_id: str, user_identity: str, limit: int = 12
+    def _list_workflows_with_db(
+        self, db: sqlite3.Connection, client_id: str, user_identity: str, limit: int = 12
     ) -> list[dict[str, Any]]:
         canon_owner = canonical_owner_identity(user_identity)
-        with self.connect() as db:
-            rows = db.execute(
-                """SELECT document_id,title,body,updated_at,origin_client_id,visibility
-                   FROM context_documents
-                   WHERE document_id LIKE 'workflow_%'
-                     AND owner_identity=?
-                     AND (visibility='workflow_shared' OR (visibility='client_private' AND origin_client_id=?))
-                   ORDER BY updated_at DESC LIMIT ?""",
-                (canon_owner, client_id, max(1, min(limit, 50))),
-            ).fetchall()
+        rows = db.execute(
+            """SELECT document_id,title,body,updated_at,origin_client_id,visibility
+               FROM context_documents
+               WHERE document_id LIKE 'workflow_%'
+                 AND owner_identity=?
+                 AND (visibility='workflow_shared' OR (visibility='client_private' AND origin_client_id=?))
+               ORDER BY updated_at DESC LIMIT ?""",
+            (canon_owner, client_id, max(1, min(limit, 50))),
+        ).fetchall()
         out = []
         for r in rows:
             rec = json.loads(r["body"])
@@ -1449,6 +1449,12 @@ class SQLiteStore:
                 "updated_at": r["updated_at"],
             })
         return out
+
+    def list_workflows(
+        self, client_id: str, user_identity: str, limit: int = 12
+    ) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            return self._list_workflows_with_db(db, client_id, user_identity, limit=limit)
 
     def delete_workflow(self, client_id: str, user_identity: str, workflow_id: str) -> bool:
         canon_owner = canonical_owner_identity(user_identity)
@@ -1469,8 +1475,9 @@ class SQLiteStore:
             )
             return cur.rowcount > 0
 
-    def query_context(
+    def _query_context_with_db(
         self,
+        db: sqlite3.Connection,
         query: str,
         limit: int = 10,
         *,
@@ -1518,15 +1525,14 @@ class SQLiteStore:
         if project:
             where_parts.append("project=?")
             params.append(project)
-        with self.connect() as db:
-            rows = db.execute(
-                f"""SELECT document_id,title,substr(body,1,600) AS snippet,source,updated_at,
-                    owner_identity,origin_client_id,visibility,project,
-                    ({scores}) AS relevance FROM context_documents
-                    WHERE {' AND '.join(where_parts)}
-                    ORDER BY relevance DESC,updated_at DESC,document_id LIMIT ?""",
-                (*params,max(1,min(limit,6))),
-            ).fetchall()
+        rows = db.execute(
+            f"""SELECT document_id,title,substr(body,1,600) AS snippet,source,updated_at,
+                owner_identity,origin_client_id,visibility,project,
+                ({scores}) AS relevance FROM context_documents
+                WHERE {' AND '.join(where_parts)}
+                ORDER BY relevance DESC,updated_at DESC,document_id LIMIT ?""",
+            (*params,max(1,min(limit,6))),
+        ).fetchall()
         out = []
         now_ts = datetime.now(timezone.utc).timestamp()
         for r in rows:
@@ -1545,6 +1551,63 @@ class SQLiteStore:
             item["freshness"] = "fresh" if (age is not None and age <= 86400) else ("recent" if (age is not None and age <= 604800) else "stale")
             out.append(item)
         return out
+
+    def query_context(
+        self,
+        query: str,
+        limit: int = 10,
+        *,
+        client_id: str | None = None,
+        user_identity: str | None = None,
+        is_admin: bool = False,
+        project: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            return self._query_context_with_db(
+                db,
+                query,
+                limit,
+                client_id=client_id,
+                user_identity=user_identity,
+                is_admin=is_admin,
+                project=project,
+            )
+
+    def query_context_bundle(
+        self,
+        query: str,
+        limit: int = 10,
+        *,
+        client_id: str,
+        user_identity: str,
+        is_admin: bool = False,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute context search, workflow discovery, and task checkpoints on one SQLite connection."""
+        with self.connect() as db:
+            results = self._query_context_with_db(
+                db,
+                query,
+                limit,
+                client_id=client_id,
+                user_identity=user_identity,
+                is_admin=is_admin,
+                project=project,
+            )
+            workflows = self._list_workflows_with_db(db, client_id, user_identity, limit=10)
+            checkpoints = db.execute(
+                """SELECT task_id,target_node,operation,status,requires_approval,approved,
+                          created_at,updated_at,completed_at
+                   FROM tasks WHERE client_id=? AND user_identity=?
+                   ORDER BY updated_at DESC,task_id DESC LIMIT 12""",
+                (client_id, user_identity),
+            ).fetchall()
+        return {
+            "query": query,
+            "results": results,
+            "workflow_checkpoints": workflows,
+            "execution_checkpoints": [dict(r) for r in checkpoints],
+        }
 
     def upsert_workflow_schedule(self, record: dict[str, Any]) -> dict[str, Any]:
         now_dt = datetime.now(timezone.utc)

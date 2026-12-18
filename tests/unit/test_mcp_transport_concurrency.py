@@ -17,12 +17,17 @@ def test_mixed_transport_calls_overlap_and_keep_request_identity(monkeypatch):
     class Auth:
         async def get(self, url, *, headers):
             client_id = headers["Authorization"].removeprefix("Bearer ")
+            if client_id == "bad-token":
+                return httpx.Response(401, json={"detail": "Invalid"})
             return httpx.Response(200, json={
-                "client_id": client_id, "scopes": ["context:read", "beeper:read"],
+                "client_id": client_id, "scopes": ["context:read", "beeper:read", "terminal:execute"],
             })
 
     def fake_api(method, path, payload=None):
         nonlocal active, peak
+        if path.startswith("/v1/tasks/") and "wait_seconds=" in path:
+            time.sleep(0.15)
+            return {"task_id": "task_wait", "status": "completed", "operation": "exec"}
         assert path == "/v1/context/query"
         token = mcp.api_token_var.get()
         assert token == mcp.auth_identity_var.get()["client_id"]
@@ -40,6 +45,7 @@ def test_mixed_transport_calls_overlap_and_keep_request_identity(monkeypatch):
 
     monkeypatch.setattr(mcp, "_async_auth_client", Auth)
     monkeypatch.setattr(mcp, "_api", fake_api)
+    monkeypatch.setattr(mcp, "_SYNC_TOOL_QUEUE_TIMEOUT", 0.05)
     monkeypatch.setattr(mcp, "list_custom_integrations", lambda identity: [])
     monkeypatch.setattr(mcp, "available_integrations", lambda scopes, **kwargs: {"integrations": []})
 
@@ -51,18 +57,30 @@ def test_mixed_transport_calls_overlap_and_keep_request_identity(monkeypatch):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://localhost:8765",
             ) as client:
-                async def call(index, name):
-                    token = f"test-client-{index}"
+                missing = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+                assert missing.status_code == 401
+                assert "resource_metadata=" in missing.headers.get("www-authenticate", "")
+
+                rejected = await client.post(
+                    "/mcp",
+                    headers={"Authorization": "Bearer bad-token"},
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                )
+                assert rejected.status_code == 401
+
+                async def call(index, name, args=None, token=None):
+                    tok = token or f"test-client-{index}"
+                    call_args = args if args is not None else ({"query": tok} if name == "query_context" else {})
                     response = await client.post(
                         "/mcp", headers={
-                            "Authorization": f"Bearer {token}",
+                            "Authorization": f"Bearer {tok}",
                             "Accept": "application/json, text/event-stream",
                         },
                         json={
                             "jsonrpc": "2.0", "id": index, "method": "tools/call",
                             "params": {
                                 "name": name,
-                                "arguments": {"query": token} if name == "query_context" else {},
+                                "arguments": call_args,
                             },
                         },
                     )
@@ -72,9 +90,10 @@ def test_mixed_transport_calls_overlap_and_keep_request_identity(monkeypatch):
                         if line.startswith("data: ")
                     )
                     assert message["id"] == index
+                    assert "error" not in message
                     assert not message["result"].get("isError"), message
                     if name == "client_capabilities":
-                        assert message["result"]["structuredContent"]["client_id"] == token
+                        assert message["result"]["structuredContent"]["client_id"] == tok
 
                 names = ("query_context", "client_capabilities", "list_integrations", "query_context")
                 for concurrency in (1, 2, 4, 8):
@@ -84,6 +103,15 @@ def test_mixed_transport_calls_overlap_and_keep_request_identity(monkeypatch):
                             for i in range(concurrency)
                         ))
                 await asyncio.gather(*(call(i, "query_context") for i in range(16)))
+
+                # 10 concurrent blocking get_task(wait_seconds=1) calls exceed _SYNC_TOOL_CONCURRENCY (8)
+                # and exceed _SYNC_TOOL_QUEUE_TIMEOUT (0.05s) yet must not starve fast tools.
+                waits = [call(200 + i, "get_task", {"task_id": f"task_{i}", "wait_seconds": 1}) for i in range(10)]
+                fast = [
+                    call(300, "client_capabilities", {}),
+                    call(301, "query_context", {"query": "test-client-301"}, token="test-client-301"),
+                ]
+                await asyncio.gather(*waits, *fast)
 
     asyncio.run(run())
     assert peak == 8

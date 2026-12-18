@@ -27,7 +27,6 @@ from fastapi.responses import JSONResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.streamable_http import SUPPORTED_PROTOCOL_VERSIONS
 from mcp.server.transport_security import TransportSecuritySettings
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Route
 from pai_mcp.instructions import BRAIN_INSTRUCTIONS
 from control_plane.execution_placement import is_control_plane_node_id, PLACEMENT_ERROR, PLACEMENT_POLICY, NO_WORKERS, select_worker
@@ -105,6 +104,8 @@ request_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 _SYNC_TOOL_CONCURRENCY = anyio.CapacityLimiter(8)
 _SYNC_TOOL_QUEUE_TIMEOUT = 2.0
+_WAIT_TOOL_CONCURRENCY = anyio.CapacityLimiter(16)
+_WAIT_TOOL_QUEUE_TIMEOUT = 2.0
 
 
 class ConealeFastMCP(FastMCP):
@@ -122,9 +123,12 @@ class ConealeFastMCP(FastMCP):
             client_ref = hashlib.sha256(str(identity.get("client_id", "")).encode()).hexdigest()[:16]
             category = "ok"
             admitted = None
+            is_blocking_wait = fn.__name__ == "get_task" and bool(arguments.get("wait_seconds"))
+            limiter = _WAIT_TOOL_CONCURRENCY if is_blocking_wait else _SYNC_TOOL_CONCURRENCY
+            queue_timeout = _WAIT_TOOL_QUEUE_TIMEOUT if is_blocking_wait else _SYNC_TOOL_QUEUE_TIMEOUT
             try:
-                with anyio.move_on_after(_SYNC_TOOL_QUEUE_TIMEOUT) as deadline:
-                    await _SYNC_TOOL_CONCURRENCY.acquire()
+                with anyio.move_on_after(queue_timeout) as deadline:
+                    await limiter.acquire()
                 if deadline.cancelled_caught:
                     category = "OPERATION_TIMEOUT"
                     raise RuntimeError("OPERATION_TIMEOUT: Tool queue is busy")
@@ -132,7 +136,7 @@ class ConealeFastMCP(FastMCP):
                 try:
                     return await anyio.to_thread.run_sync(lambda: fn(**arguments))
                 finally:
-                    _SYNC_TOOL_CONCURRENCY.release()
+                    limiter.release()
             except httpx.TimeoutException:
                 category = "DEPENDENCY_TIMEOUT"
                 raise RuntimeError("DEPENDENCY_TIMEOUT: Personal AI API request timed out") from None
@@ -160,7 +164,7 @@ class ConealeFastMCP(FastMCP):
 
 API_URL = api_base_url()
 HTTP_TRUST_ENV = os.environ.get("PAI_HTTP_TRUST_ENV", "false").lower() == "true"
-_AUTH_CLIENT_CACHE: dict[tuple[str, bool], httpx.AsyncClient] = {}
+_AUTH_CLIENT_CACHE: dict[tuple[str, bool, int], httpx.AsyncClient] = {}
 _SYNC_CLIENT_CACHE: dict[tuple[str, bool], httpx.Client] = {}
 _SYNC_CLIENT_LOCK = Lock()
 
@@ -180,9 +184,15 @@ def _sync_api_client() -> httpx.Client:
 
 
 def _async_auth_client() -> httpx.AsyncClient:
-    key = (API_URL, HTTP_TRUST_ENV)
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
+    key = (API_URL, HTTP_TRUST_ENV, loop_id)
     client = _AUTH_CLIENT_CACHE.get(key)
     if client is None or client.is_closed:
+        if len(_AUTH_CLIENT_CACHE) >= 16:
+            _AUTH_CLIENT_CACHE.clear()
         client = httpx.AsyncClient(
             timeout=8.0,
             trust_env=HTTP_TRUST_ENV,
@@ -1251,18 +1261,35 @@ def read_native_conversation(session_id: str, offset: int = 0, limit: int = 20) 
     return _read_native_conversation(session_id, offset, limit)
 
 
-class PersonalAIBearerMiddleware(BaseHTTPMiddleware):
-    """Authenticate incoming Streamable HTTP MCP clients with API-issued tokens."""
+class PersonalAIBearerMiddleware:
+    """Authenticate incoming Streamable HTTP MCP clients with API-issued tokens (pure ASGI)."""
 
-    async def dispatch(self, request, call_next):
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
         challenge = 'Bearer resource_metadata="https://relay-gcp.bchbenjamin.in/.well-known/oauth-protected-resource/pi/mcp/mcp"'
         auth_headers = {"WWW-Authenticate": challenge}
-        authorization = request.headers.get("authorization", "")
+        authorization = ""
+        has_session = False
+        for key, val in scope.get("headers") or ():
+            lower = key.lower()
+            if lower == b"authorization" and not authorization:
+                authorization = val.decode("latin-1")
+            elif lower == b"mcp-session-id":
+                has_session = True
         if not authorization.startswith("Bearer "):
-            return JSONResponse({"error": "Bearer token required"}, status_code=401, headers=auth_headers)
+            resp = JSONResponse({"error": "Bearer token required"}, status_code=401, headers=auth_headers)
+            await resp(scope, receive, send)
+            return
         token = authorization[7:].strip()
         if not token:
-            return JSONResponse({"error": "Bearer token required"}, status_code=401, headers=auth_headers)
+            resp = JSONResponse({"error": "Bearer token required"}, status_code=401, headers=auth_headers)
+            await resp(scope, receive, send)
+            return
         identity_data: dict[str, Any] | None = None
         request_id = uuid.uuid4().hex
         auth_start = time.monotonic()
@@ -1275,39 +1302,53 @@ class PersonalAIBearerMiddleware(BaseHTTPMiddleware):
             )
             auth_status = response.status_code
             if response.status_code == 503:
-                return JSONResponse(
+                resp = JSONResponse(
                     {"error": "Personal AI authorization service unavailable"},
                     status_code=503,
                 )
+                await resp(scope, receive, send)
+                return
             if response.status_code != 200:
-                return JSONResponse(
-                    {"error": "Invalid Personal AI API credential"}, status_code=401,
+                resp = JSONResponse(
+                    {"error": "Invalid Personal AI API credential"},
+                    status_code=401,
                     headers=auth_headers,
                 )
+                await resp(scope, receive, send)
+                return
             identity_data = response.json()
         except httpx.HTTPError:
-            return JSONResponse(
+            resp = JSONResponse(
                 {"error": "Personal AI API authentication service unavailable"},
                 status_code=503,
             )
+            await resp(scope, receive, send)
+            return
         finally:
             logger.info(
                 "mcp_auth request_id=%s auth_ms=%.1f upstream_status=%s",
                 request_id, (time.monotonic() - auth_start) * 1000, auth_status,
             )
+
+        response_status: int | None = None
+
+        async def _tracking_send(message):
+            nonlocal response_status
+            if message.get("type") == "http.response.start":
+                response_status = message.get("status")
+                if response_status == 400:
+                    protocol = protocol_compat_var.get() or {}
+                    logger.info(
+                        "mcp_http_400 request_id=%s protocol=%s has_session=%s",
+                        request_id, protocol.get("client_header"), has_session,
+                    )
+            await send(message)
+
         reset_request_id = request_id_var.set(request_id)
         reset_tok = api_token_var.set(token)
         reset_id = auth_identity_var.set(identity_data)
         try:
-            resp = await call_next(request)
-            if resp.status_code == 400:
-                protocol = protocol_compat_var.get() or {}
-                logger.info(
-                    "mcp_http_400 request_id=%s protocol=%s has_session=%s",
-                    request_id, protocol.get("client_header"),
-                    bool(request.headers.get("mcp-session-id")),
-                )
-            return resp
+            await self.app(scope, receive, _tracking_send)
         finally:
             auth_identity_var.reset(reset_id)
             api_token_var.reset(reset_tok)

@@ -83,8 +83,7 @@ def index_context(
 def query_context(
     body: ContextQuery, client: dict = Depends(require_scope("context:read"))
 ):
-    store = get_store()
-    results = store.query_context(
+    return get_store().query_context_bundle(
         body.query,
         body.limit,
         client_id=client["client_id"],
@@ -92,23 +91,6 @@ def query_context(
         is_admin=_is_context_admin(client),
         project=body.project,
     )
-    workflows = store.list_workflows(client["client_id"], client["user"], limit=10)
-    # The existing durable tasks table is the checkpoint ledger. Never duplicate
-    # commands, raw output, errors, source contents or other clients' tasks.
-    with store.connect() as db:
-        checkpoints = db.execute(
-            """SELECT task_id,target_node,operation,status,requires_approval,approved,
-                      created_at,updated_at,completed_at
-               FROM tasks WHERE client_id=? AND user_identity=?
-               ORDER BY updated_at DESC,task_id DESC LIMIT 12""",
-            (client["client_id"],client["user"]),
-        ).fetchall()
-    return {
-        "query": body.query,
-        "results": results,
-        "workflow_checkpoints": workflows,
-        "execution_checkpoints": [dict(r) for r in checkpoints],
-    }
 
 
 
