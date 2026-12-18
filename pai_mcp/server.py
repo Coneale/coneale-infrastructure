@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import contextvars
 import base64
-from functools import wraps
+from datetime import date
+from functools import lru_cache, wraps
 import inspect
 import json
 import logging
@@ -1021,6 +1022,18 @@ _TOOL_SCOPE_REQUIREMENTS: dict[str, tuple[str, ...]] = {
 }
 
 
+@lru_cache(maxsize=1)
+def _server_schema_version() -> str:
+    tools = sorted(server._tool_manager.list_tools(), key=lambda tool: tool.name)
+    manifest = [{
+        "name": tool.name,
+        "description": tool.description,
+        "input": tool.parameters,
+        "scopes": _TOOL_SCOPE_REQUIREMENTS[tool.name],
+    } for tool in tools]
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+
+
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def client_capabilities() -> dict[str, Any]:
     """Inspect authenticated identity, granted scopes, tool availability, and placement policy."""
@@ -1074,6 +1087,9 @@ def client_capabilities() -> dict[str, Any]:
         **identity,
         "server_tool_count": len(tool_names),
         "server_tools": tool_names,
+        "server_schema_version": _server_schema_version(),
+        "advertised_tools": tool_names,
+        "external_manifest_status": "unknown",
         "permitted_tool_count": len(permitted_tools),
         "permitted_tools": permitted_tools,
         "requires_additional_authorization": requires_auth,
@@ -1285,15 +1301,11 @@ class PersonalAIBearerMiddleware(BaseHTTPMiddleware):
         try:
             resp = await call_next(request)
             if resp.status_code == 400:
+                protocol = protocol_compat_var.get() or {}
                 logger.info(
-                    "mcp_http_400 method=%s path=%s proto=%s has_session=%s accept=%s ctype=%s clen=%s",
-                    request.method,
-                    request.url.path,
-                    request.headers.get("mcp-protocol-version", ""),
+                    "mcp_http_400 request_id=%s protocol=%s has_session=%s",
+                    request_id, protocol.get("client_header"),
                     bool(request.headers.get("mcp-session-id")),
-                    request.headers.get("accept", "")[:80],
-                    request.headers.get("content-type", "")[:40],
-                    request.headers.get("content-length", ""),
                 )
             return resp
         finally:
@@ -1332,10 +1344,9 @@ class _ServerDiscoverMiddleware:
             except Exception:
                 parsed = None
             if isinstance(parsed, dict) and parsed.get("method") == "server/discover":
-                ident = auth_identity_var.get() or {}
                 logger.info(
-                    "mcp_unsupported_method method=server/discover client_id=%s",
-                    ident.get("client_id", "unknown"),
+                    "mcp_unsupported_method method=server/discover request_id=%s",
+                    request_id_var.get(),
                 )
                 resp = JSONResponse(
                     {
@@ -1378,13 +1389,22 @@ class _ProtocolCompatMiddleware:
             for k, v in scope.get("headers") or ():
                 if k.lower() == b"mcp-protocol-version":
                     ver = v.decode("latin-1").strip()
-                    raw_ver = ver
-                    if ver not in self._supported and re.fullmatch(r"\d{4}-\d{2}-\d{2}", ver) and ver > self._latest:
-                        headers.append((k, self._fallback))
-                        mapped_ver = self._latest
-                        changed = True
-                        continue
-                    mapped_ver = ver
+                    raw_ver = "invalid"
+                    mapped_ver = None
+                    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", ver):
+                        try:
+                            date.fromisoformat(ver)
+                        except ValueError:
+                            pass
+                        else:
+                            raw_ver = ver
+                            if ver in self._supported:
+                                mapped_ver = ver
+                            elif ver > self._latest:
+                                headers.append((k, self._fallback))
+                                mapped_ver = self._latest
+                                changed = True
+                                continue
                 headers.append((k, v))
             if changed:
                 scope = {**scope, "headers": headers}
