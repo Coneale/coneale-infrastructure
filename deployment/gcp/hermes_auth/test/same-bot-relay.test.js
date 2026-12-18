@@ -56,6 +56,28 @@ test('owner callback is acknowledged immediately, recorded once, and edits origi
  }finally{await rm(dir,{recursive:true,force:true});}
 });
 
+test('advanceOutcomes stops polling tasks whose terminal status has already been displayed',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-approval-terminal-'));
+ try{
+  const task=newTask();let status='approval_required',statusCalls=0;
+  const bridge={token:key,botToken:bot,chatId:owner,origin:'https://example.test',pending:async()=>status==='approval_required'?[task]:[],
+   resolve:async(id)=>{status='queued';return {task_id:id,approved:true,status};},
+   status:async()=>{statusCalls++;return {task_id:task.task_id,status,operation:task.operation,exit_code:0};}};
+  const fetcher=async(url)=>{const method=url.split('/').at(-1);
+   const result=method==='getMe'?{id:botId,is_bot:true}:method==='getWebhookInfo'?{url:''}:method==='getChat'?{id:123,type:'private'}:method==='sendMessage'?{message_id:7,chat:{id:123}}:true;
+   return {status:200,ok:true,json:async()=>({ok:true,result})};};
+  const relay=new SameBotRelay({bridge,stateFile:join(dir,'state.json'),fetcher});await relay.init();await relay.poll({timeout:0});await relay.notify();
+  assert.equal(statusCalls,1);
+  await relay.decision(callback(task));
+  status='completed';
+  await relay.notify();
+  assert.equal(statusCalls,2);
+  await relay.notify();
+  await relay.notify();
+  assert.equal(statusCalls,2,'terminal displayed tasks must not be polled repeatedly');
+ }finally{await rm(dir,{recursive:true,force:true});}
+});
+
 test('reject edits the same message and never starts execution; duplicate callback is inert',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'coneale-approval-reject-flow-'));
  try{

@@ -290,6 +290,10 @@ export class SameBotRelay {
   async advanceOutcomes(){
     for(const [id,record] of this.sent){
       if(!['pending','deciding','executing','completed','failed','cancelled','expired'].includes(record.status)||!record.messageId)continue;
+      if(terminal.has(record.status)){
+        const targetDisplay=record.status==='cancelled'?'rejected':record.status;
+        if(record.displayedStatus===targetDisplay&&record.version>=2)continue;
+      }
       let status;try{status=await this.bridge.status(id);}catch{continue;}
       if(status.status==='approval_required'){
         if(record.status==='deciding'){record.status='pending';await this.persist();}

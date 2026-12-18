@@ -1,6 +1,8 @@
 # Sprint 5 worktree audit
 
-Baseline `e7a3753e232d45edf0e27243ab0b6a29611c2144`. Implementation uses `sprint5/recovery-mcp` in the dedicated `coneale-sprint5` worktree.
+Baseline `e7a3753e232d45edf0e27243ab0b6a29611c2144`; Phase 0 verified on `main` (`92b17b958ad425130f880417ead98e2ebd99910c`), active branch `sprint5/mcp-reliability` in `/home/bchbenjamin/projects/coneale-sprint5`.
+
+Dirty worktrees re-verified on 2026-12-18: `personal-ai-infrastructure` (`rollback-selinux-policy.sh`, preserved), `coneale-beeper-handoff.YqwrYC` (5 files + `PROGRESS.md`, recovered/superseded by `main`), `coneale-context-budget` (`control-plane/storage.py`, already merged), `coneale-ui-handoff.6rZdMM` (`tests/unit/test_context_budget.py`, recovered), plus untracked artifact worktrees (`coneale-admin-ops`, `hermes-owner-permissions`, `coneale-login-motion`, `coneale-native-admin-acceptance`). All preserved untouched.
 
 | Worktree | Disposition | Review |
 |---|---|---|
