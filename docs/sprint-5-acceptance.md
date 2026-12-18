@@ -9,6 +9,19 @@
 - GitHub `CI Verification` (`50329188681`: `test`, `oauth-handoff`, `study-worker`, `windows-worker`) and `Secret Scanning` (`50329188860`) passed on `main` `6c26b86`.
 - Note: local Pi tokens (`hermes-pai.token`, `external-brain/chatgpt.token`, `external-brain/claude.token`) lack `deploy:execute`; deployment submission awaits an authorized `deploy:execute` client + Telegram owner approval.
 
+### Oracle production verification of `4638ae99a1b7427fbd525a7ee0303b44a83d75a1` (`task_d6082fc3c29634431899f275`, 2026-12-18)
+
+- **Deployment task**: `task_d6082fc3c29634431899f275` (`deploy_hermes_control_plane`, `4638ae99a1b7427fbd525a7ee0303b44a83d75a1`) completed `SUCCEEDED` at `2026-12-18T18:11:26Z` with backup `/var/backups/hermes-owner-controls.vs1l31`.
+- **Installed file hashes & service health on `oci-hermes`**: matched git `4638ae99` SHA-256 on `control-plane/remote_ssh.py` (`b71929ed...`), `worker_admin.py` (`a9307b05...`), `storage.py` (`fb9778cb...`), `pai_mcp/server.py` (`71585f65...`), `routes/tasks.py` (`367e6c1a...`), and `oauth_introspection.py` (`b93ddaeb...`). All 6 services (`personal-ai-api`, `personal-ai-mcp`, `hermes-auth`, `coneale-maintenance-executor`, `coneale-cloudflared`, `coneale-origin-proxy`) active; `/health` returned `200 {"status":"ok","service":"personal-ai-api","version":"0.2.0"}`; `uvicorn` CPU dropped from ~14% to `2.1%` with `0` `approval-status` terminal polls in recent journal windows.
+- **External MCP & capability verification**: `verify-external-brain-mcp.py` verified 51 tools (`server_schema_version` `74c0f0a6735d8563f4521ab333ca53a098471f2e9d30f38c7a01e6bdbe5d50a6`); `submit_task` advertises `remote_ssh_admin`; `external-brain` (`chatgpt.token`, `claude.token`) no longer lists `admin_exec/package_manage` in `policy_excluded_tools` (`hermes-pai.token` with `services:manage` + `terminal:execute` is eligible directly); `POST /pi/mcp/mcp` initialize returned `HTTP/2 200` `text/event-stream`.
+- **Live external MCP concurrency benchmark (`chatgpt.token` -> Cloudflare -> Oracle, 192 total calls)**:
+  - `conc=1` (8 calls): `0` errors, `p50=311 ms`, `p95=315 ms`, `max=315 ms`
+  - `conc=2` (8 calls): `0` errors, `p50=308 ms`, `p95=370 ms`, `max=370 ms`
+  - `conc=4` (16 calls): `0` errors, `p50=495 ms`, `p95=732 ms`, `max=732 ms`
+  - `conc=8` (32 calls): `0` errors, `p50=1044 ms`, `p95=1766 ms`, `max=1836 ms`
+  - `conc=8` (128 calls): `0` errors, `p50=1119 ms`, `p95=1416 ms`, `max=5347 ms`
+- **Pi 5 worker helper reconciliation**: `/usr/local/libexec/pai-worker-admin` matches old `1592ca1c` (`cf639b6a71df65c63768343576e3b257633293c728fe3bc723aff37b9d91a0e1`), NOT PR #67 `4638ae99` (`a58c93180360961b62e2c994d5477db4d82363a8febf5ad7025d7ae0f65a1ad8`); `/opt/personal-ai/control-plane/remote_ssh.py` and `/etc/personal-ai/remote-ssh-targets.json` are absent (`ssh-keygen -F 129.225.123.226` confirmed pinned in `0600` `/home/bchbenjamin/.ssh/known_hosts`; `awarespan_oci_training` is `0600`; dry-run `resolve_target` passed locally).
+
 ### PR #66 & Privileged SSH/worker-admin regression verification (2026-12-18)
 
 - **PR #66 merged (`afe8c1de58c0c774b85b19a435bad7d92b23cd29`)**: `CI Verification` (`50332288488`) and `Secret Scanning` (`50332288447`) passed; **not yet deployed on `oci-hermes`**.
