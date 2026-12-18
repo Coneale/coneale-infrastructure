@@ -20,6 +20,9 @@ let testIntrospectionSecret;
 const portfolioAdminSecret=randomBytes(32).toString("base64url"),portfolioAgentSecret=randomBytes(32).toString("base64url"),portfolioIntrospectionSecret=randomBytes(32).toString("base64url");
 const portfolioResource="https://admin.bchbenjamin.in/mcp",portfolioCallback="https://admin.bchbenjamin.in/oauth/callback",agentCallback="http://127.0.0.1:53682/callback";
 let approvalApi;
+let invalidateApi;
+let invalidateCalls=0;
+let invalidateFailRemaining=0;
 const approvalExpiry=new Date(Date.now()+15*60*1000).toISOString();
 const approvalTask={task_id:'task_'+'1'.repeat(24),target_node:'pi5',operation:'exec',client_id:'oauth-fixture',user_identity:'owner-fixture',required_scope:'terminal:execute',approval_reason:'Run the requested task.',approval_consequences:'Executes the exact argv on pi5.',created_at:new Date().toISOString(),approval_expires_at:approvalExpiry,status:'approval_required',requires_approval:true,approved:false,approval_level:'routine',payload:{argv:['echo','<script>fixture</script>']}};
 const criticalTask={...approvalTask,task_id:'task_'+'2'.repeat(24),approval_level:'critical',payload:{argv:['rm','fixture']}};
@@ -80,10 +83,21 @@ before(async () => {
   await new Promise(resolve=>approvalApi.listen(0,'127.0.0.1',resolve));
   const approvalTokenPath=join(temp,'approval-token');
   await writeFile(approvalTokenPath,'approval-test-only',{mode:0o600});
+  const testIntrospectionIdVal = 'pai-resource-server-test';
+  const testIntrospectionSecretVal = randomBytes(32).toString('base64url');
+  const expectedBasic = 'Basic ' + Buffer.from(testIntrospectionIdVal + ':' + testIntrospectionSecretVal).toString('base64');
+  invalidateApi=createHttpServer((req,res)=>{
+    invalidateCalls+=1;
+    if(req.headers.authorization!==expectedBasic){res.statusCode=403;res.end('{}');return;}
+    if(invalidateFailRemaining>0){invalidateFailRemaining-=1;res.statusCode=503;res.end('{}');return;}
+    res.statusCode=200;res.end('{"cleared":true}');
+  });
+  await new Promise(resolve=>invalidateApi.listen(0,'127.0.0.1',resolve));
   const env = {
     ...process.env,
     PAI_APPROVAL_TOKEN_FILE:approvalTokenPath,
     PAI_TEST_APPROVAL_API_BASE:'http://127.0.0.1:'+approvalApi.address().port,
+    PAI_TEST_INVALIDATE_URL:'http://127.0.0.1:'+invalidateApi.address().port,
     PAI_APPROVAL_TELEGRAM_BOT_TOKEN:'',
     PAI_APPROVAL_TELEGRAM_OWNER_CHAT:'',
     NODE_ENV: 'test',
@@ -96,8 +110,8 @@ before(async () => {
     OIDC_LOCAL_BIND: '127.0.0.1',
     OIDC_PRIVATE_PORT: String(privatePort),
     OIDC_TAILNET_BIND: '127.0.0.1',
-    PAI_OAUTH_INTROSPECTION_ID: 'pai-resource-server-test',
-    PAI_OAUTH_INTROSPECTION_SECRET: randomBytes(32).toString('base64url'),
+    PAI_OAUTH_INTROSPECTION_ID: testIntrospectionIdVal,
+    PAI_OAUTH_INTROSPECTION_SECRET: testIntrospectionSecretVal,
     HERMES_AUTH_DATABASE_URL: 'postgres://test:test@127.0.0.1:1/test',
     HERMES_OWNER_USER_ID: 'owner-fixture',
     HERMES_OWNER_EMAIL: 'owner@example.test',
@@ -118,6 +132,7 @@ after(async () => {
     await new Promise((resolve) => child.once('exit', resolve));
   }
   if(approvalApi) await new Promise(resolve=>approvalApi.close(resolve));
+  if(invalidateApi) await new Promise(resolve=>invalidateApi.close(resolve));
   if (temp) await rm(temp, { recursive: true, force: true });
 });
 
@@ -382,13 +397,33 @@ test('authorization code exchange validates PKCE, rotates refresh tokens, and re
   },'https://chatgpt.com');
   assert.equal(replay.status,400,'refresh token replay must be rejected');
 
+  const callsBeforeRevoke = invalidateCalls;
   const revoked = await call(`${base}/pi/token/revocation`,{
     token:rotated.access_token, token_type_hint:'access_token', client_id:'oauth-test-client',
   },'https://chatgpt.com');
   assert.equal(revoked.status,200,await revoked.clone().text());
+  assert.ok(invalidateCalls >= callsBeforeRevoke + 1);
   const inactive=await introspect(rotated.access_token);
   assert.equal(inactive.status,200);
   assert.equal((await inactive.json()).active,false);
+
+  // Cache invalidation recovers from transient 503s via retries and logs structured error if exhausted.
+  const transientAuth = await begin();
+  const transientTok = await (await exchange(transientAuth, transientAuth.verifier)).json();
+  invalidateFailRemaining = 2;
+  const callsBeforeTransient = invalidateCalls;
+  assert.equal((await call(`${base}/pi/token/revocation`,{token:transientTok.access_token,token_type_hint:'access_token',client_id:'oauth-test-client'},'https://chatgpt.com')).status, 200);
+  assert.ok(invalidateCalls >= callsBeforeTransient + 3);
+  assert.ok(!output.includes('"event":"oauth_cache_invalidate_failed"'));
+
+  const hardFailAuth = await begin();
+  const hardFailTok = await (await exchange(hardFailAuth, hardFailAuth.verifier)).json();
+  invalidateFailRemaining = 20;
+  const callsBeforeHardFail = invalidateCalls;
+  assert.equal((await call(`${base}/pi/token/revocation`,{token:hardFailTok.access_token,token_type_hint:'access_token',client_id:'oauth-test-client'},'https://chatgpt.com')).status, 200);
+  invalidateFailRemaining = 0;
+  assert.ok(invalidateCalls >= callsBeforeHardFail + 3);
+  assert.ok(output.includes('"event":"oauth_cache_invalidate_failed"'));
 });
 
 test('owner session manager requires authenticated cookie and CSRF', async () => {

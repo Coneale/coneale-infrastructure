@@ -337,3 +337,45 @@ def test_render_functional_readiness_states_and_single_workspace_recovery(monkey
     )
     res_svc_fail = reg.check_cli_capability("render")
     assert res_svc_fail["status"] == "service_inventory_unavailable"
+
+
+def test_cloud_summary_skips_redundant_writes_on_unchanged_reads(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAI_DB_PATH", str(tmp_path / "cloud-summary-cache.sqlite3"))
+    store = get_store()
+    prev = middleware.token_manager.store
+    middleware.token_manager.store = store
+    token = store.issue_token("cli-cloud-read", "cli", "owner", {"nodes:read"})
+    upsert_calls = 0
+    list_node_calls = 0
+    orig_upsert = store.upsert_cloud_provider
+    orig_list_nodes = store.list_nodes
+
+    def counted_upsert(*args, **kwargs):
+        nonlocal upsert_calls
+        upsert_calls += 1
+        return orig_upsert(*args, **kwargs)
+
+    def counted_list_nodes(*args, **kwargs):
+        nonlocal list_node_calls
+        list_node_calls += 1
+        return orig_list_nodes(*args, **kwargs)
+
+    monkeypatch.setattr(store, "upsert_cloud_provider", counted_upsert)
+    monkeypatch.setattr(store, "list_nodes", counted_list_nodes)
+    try:
+        with TestClient(app) as client:
+            headers = {"Authorization": f"Bearer {token}"}
+            r1 = client.get("/v1/cloud/summary", headers=headers)
+            assert r1.status_code == 200
+            first_upserts = upsert_calls
+            assert first_upserts == r1.json()["providers_total"]
+            assert list_node_calls == 1
+
+            upsert_calls = 0
+            list_node_calls = 0
+            r2 = client.get("/v1/cloud/summary", headers=headers)
+            assert r2.status_code == 200
+            assert upsert_calls == 0
+            assert list_node_calls == 1
+    finally:
+        middleware.token_manager.store = prev

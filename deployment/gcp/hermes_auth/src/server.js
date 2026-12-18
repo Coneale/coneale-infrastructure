@@ -129,17 +129,40 @@ const provider = new Provider(issuer, {
 
 async function invalidateApiIntrospectionCache() {
   const url = testMode ? process.env.PAI_TEST_INVALIDATE_URL : 'http://127.0.0.1:8000/v1/auth/internal/cache-invalidate';
-  if (!url || !internalClientId || !internalClientSecret) return;
-  try {
-    await fetch(url, {
-      method: 'POST',
-      headers: {
-        authorization: 'Basic ' + Buffer.from(internalClientId + ':' + internalClientSecret).toString('base64'),
-      },
-      redirect: 'error',
-      signal: AbortSignal.timeout(1500),
-    });
-  } catch {}
+  if (!url || !internalClientId || !internalClientSecret) return { ok: true, skipped: true, attempts: 0 };
+  const retryDelaysMs = [0, 150, 400];
+  let lastStatus = null;
+  let lastError = null;
+  for (let attempt = 0; attempt < retryDelaysMs.length; attempt += 1) {
+    if (retryDelaysMs[attempt] > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+    }
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          authorization: 'Basic ' + Buffer.from(internalClientId + ':' + internalClientSecret).toString('base64'),
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(1500),
+      });
+      if (res.ok) {
+        return { ok: true, status: res.status, attempts: attempt + 1 };
+      }
+      lastStatus = res.status;
+      lastError = 'http_' + res.status;
+    } catch (err) {
+      lastStatus = null;
+      lastError = err?.name || 'Error';
+    }
+  }
+  console.error(JSON.stringify({
+    event: 'oauth_cache_invalidate_failed',
+    status: lastStatus,
+    error: lastError,
+    attempts: retryDelaysMs.length,
+  }));
+  return { ok: false, status: lastStatus, error: lastError, attempts: retryDelaysMs.length };
 }
 provider.on('authorization.success', async (ctx) => {
   const clientId = ctx.oidc.client?.clientId;
