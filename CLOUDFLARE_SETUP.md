@@ -1,0 +1,7 @@
+# Cloudflare setup
+
+Open [Cloudflare Dashboard](https://dash.cloudflare.com/), select the account that owns `bchbenjamin.in), then choose **Workers & Pages**. The existing token could read zone DNS and Worker routes. **Worker Custom Domains** and **Pages projects** inventory returned HTTP 403. Cloudflare must authorize those resources before the remaining bindings can be inventoried or updated through this credential.
+
+For the public preview use **Workers & Pages → Create application → Pages**. Choose the Coneale infrastructure repository and a dedicated project. Select no framework preset, leave **Build command** empty and set **Build output directory** to `apps/coneale-showcase` with repository root selected. Validate the provider-generated preview and store its actual domain before changing the existing DNS record.
+
+Once the preview is accepted, open that Pages project, choose **Custom domains → Set up a custom domain**, and enter `coneale.bchbenjamin.in`. Confirm the generated record and wait for the certificate to become active. Keep the original record and route binding for rollback. The private administration hostname requires its separately accepted Worker and OAuth release before a Custom Domain can be attached. [Cloudflare Pages custom domains](https://developers.cloudflare.com/pages/configuration/custom-domains/) · [Cloudflare Workers Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/).

@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="Coneale connects authorized AI clients to shared memory, workflows, integrations, and independently enrolled devices.">
+  <title>Coneale — Personal AI infrastructure</title>
+  <link rel="stylesheet" href="./showcase.css">
+  <script defer src="./showcase.js"></script>
+</head>
+<body>
+  <header class="site-header wrap">
+    <a class="wordmark" href="#top">Coneale</a>
+    <nav aria-label="Main navigation">
+      <a href="#architecture">Architecture</a>
+      <a href="#demo">Demo</a>
+      <a href="#status">Status</a>
+    </nav>
+  </header>
+  <main id="top" class="wrap">
+    <section class="hero">
+      <p>Cognitive Orchestration Network for Execution, Automation, Learning and Expansion</p>
+      <h1>One place to pick up<br><span>where you left off.</span></h1>
+      <p>Connect authorized AI clients to shared context, workflows, and devices you control.</p>
+      <a class="action" href="#architecture">Explore the architecture</a>
+    </section>
+    <section id="architecture">
+      <h2>Central coordination.<br><span>Independent devices.</span></h2>
+      <div class="architecture panel" aria-label="Explore Coneale's architecture">
+        <div class="architecture-controls" role="group" aria-label="Architecture components">
+          <button type="button" aria-pressed="true" data-layer="clients">AI clients</button>
+          <button type="button" aria-pressed="false" data-layer="control">Control plane</button>
+          <button type="button" aria-pressed="false" data-layer="workers">Execution devices</button>
+          <button type="button" aria-pressed="false" data-layer="integrations">Integrations</button>
+        </div>
+        <div id="layer" class="detail" aria-live="polite">
+          <h3>AI clients</h3>
+          <p>ChatGPT, native Hermes, and other authorized clients use MCP. Each client has its own grant and accesses tools within that grant.</p>
+        </div>
+      </div>
+    </section>
+    <section id="demo">
+      <h2>A workflow handoff.<br><span>From one client to another.</span></h2>
+      <div class="panel demo">
+        <p>Illustrative demo using synthetic data</p>
+        <ol class="timeline">
+          <li>Save an approved project decision</li>
+          <li>Open the workflow in a different client</li>
+          <li>Continue from the saved revision</li>
+        </ol>
+        <p id="demo-result" aria-live="polite">A client records a decision for a sample research report.</p>
+        <button type="button" id="advance">Next step</button>
+      </div>
+    </section>
+    <section id="status">
+      <h2>Development status.</h2>
+      <div class="features">
+        <article class="panel">
+          <h3>Available</h3>
+          <p>Scoped MCP access, indexed memory, workflow checkpoints, device orchestration, and read access to authorized messaging integrations.</p>
+        </article>
+        <article class="panel">
+          <h3>In development</h3>
+          <p>Private history import, broader temporary enrollment, connector diagnostics, and large messaging attachments.</p>
+        </article>
+        <article class="panel">
+          <h3>Browser and desktop</h3>
+          <p>Control depends on the enrolled device and its available sessions. Device capabilities and owner permissions determine which actions are available.</p>
+        </article>
+        <article class="panel">
+          <h3>Coneale Tasks</h3>
+          <p>A separate product for organizing tasks and coordinating their execution.</p>
+          <a href="https://tasks.bchbenjamin.in/">Open Coneale Tasks</a>
+        </article>
+      </div>
+    </section>
+    <section aria-labelledby="privacy">
+      <h2 id="privacy">Owner control.</h2>
+      <p>Separate client grants, explicit sharing, and independent approvals govern access to workflows, messaging, device execution, and cloud operations.</p>
+      <a href="https://github.com/bchbenjamin/coneale-infrastructure">Read the technical documentation</a>
+    </section>
+  </main>
+  <footer class="wrap">Coneale</footer>
+</body>
+</html>
