@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Coneale browser and desktop fixture</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.45 system-ui; }
+    body { max-width: 52rem; margin: 1rem auto; padding: 0 1rem; }
+    section { margin: 1rem 0; padding: 1rem; border: 1px solid GrayText; }
+    label { display: block; margin-block: .5rem; }
+    .outer { height: 12rem; overflow: auto; border: 1px solid GrayText; }
+    .inner { margin: 2rem 1rem 12rem; height: 6rem; overflow: auto; border: 1px dashed GrayText; }
+    .inner p { min-width: 54rem; margin-bottom: 9rem; }
+    #drag, #drop, canvas { border: 1px solid GrayText; padding: .5rem; touch-action: none; }
+    canvas { display: block; max-width: 100%; height: auto; }
+  </style>
+</head>
+<body>
+  <h1>Browser and desktop fixture</h1>
+  <section aria-labelledby="controls">
+    <h2 id="controls">Form controls</h2>
+    <form id="form">
+      <label>Label <input id="label" autocomplete="off" required></label>
+      <label>Choice <select id="choice"><option>Alpha</option><option>Beta</option></select></label>
+      <label><input id="confirm" type="checkbox"> Confirm selection</label>
+      <button>Save</button>
+      <output id="saved" aria-live="polite">Pending</output>
+    </form>
+    <label>Synthetic file <input id="file" type="file"></label>
+    <output id="file-status" aria-live="polite">No file selected</output>
+    <a download="coneale-fixture.txt" href="data:text/plain,Coneale%20fixture%0A">Download sample</a>
+  </section>
+  <section aria-labelledby="scrolling">
+    <h2 id="scrolling">Nested scrolling</h2>
+    <div class="outer" tabindex="0" aria-label="Outer scroll area">
+      <div class="inner" tabindex="0" aria-label="Inner scroll area">
+        <p>Scroll horizontally to inspect the end of the top row.</p>
+        <p>Inner bottom marker</p>
+      </div>
+      <p>Outer bottom marker</p>
+    </div>
+  </section>
+  <section aria-labelledby="gestures">
+    <h2 id="gestures">Dragging and gestures</h2>
+    <p id="drag" draggable="true">Drag this sample</p>
+    <p id="drop" aria-live="polite">Drop here</p>
+    <canvas id="surface" width="480" height="160" aria-label="Gesture and zoom surface"></canvas>
+    <label>Canvas zoom <input id="scale" type="range" min="1" max="3" step=".1" value="1"></label>
+    <output id="event" aria-live="polite">Waiting for an input event</output>
+  </section>
+  <section aria-labelledby="windows">
+    <h2 id="windows">Tabs and windows</h2>
+    <a href="?surface=tab" target="_blank" rel="noopener">Open test tab</a>
+    <button id="window">Open test window</button>
+    <button id="dynamic">Update content</button>
+    <output id="counter" aria-live="polite">0</output>
+  </section>
+  <script>
+    const byId = id => document.getElementById(id);
+    byId("form").addEventListener("submit", event => {
+      event.preventDefault();
+      byId("saved").value = [
+        byId("label").value, byId("choice").value,
+        byId("confirm").checked ? "confirmed" : "unconfirmed",
+      ].join(" / ");
+    });
+    byId("file").addEventListener("change", event => {
+      const file = event.target.files[0];
+      byId("file-status").value = file ? `${file.name} (${file.size} bytes)` : "No file selected";
+    });
+    byId("drag").addEventListener("dragstart", event => {
+      event.dataTransfer.setData("text/plain", "coneale-fixture");
+    });
+    byId("drop").addEventListener("dragover", event => event.preventDefault());
+    byId("drop").addEventListener("drop", event => {
+      event.preventDefault();
+      if (event.dataTransfer.getData("text/plain") === "coneale-fixture") {
+        byId("drop").textContent = "Sample received";
+      }
+    });
+    const canvas = byId("surface");
+    const context = canvas.getContext("2d");
+    function render() {
+      const scale = Number(byId("scale").value);
+      context.fillStyle = "#212121";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = "#fff";
+      context.font = `${14 * scale}px system-ui`;
+      context.fillText(`Zoom ${scale.toFixed(1)}×`, 12, 50);
+    }
+    for (const type of ["pointerdown", "pointerup", "touchstart", "touchmove", "touchend", "wheel"]) {
+      canvas.addEventListener(type, event => {
+        const input = event.touches ? `${event.touches.length} touches` : (event.pointerType || "wheel");
+        byId("event").value = `${type} / ${input}`;
+      }, { passive: true });
+    }
+    byId("scale").addEventListener("input", render);
+    render();
+    const mode = new URLSearchParams(location.search).get("surface");
+    if (mode === "tab" || mode === "window") document.title += " / " + mode;
+    byId("window").addEventListener("click", () => window.open("?surface=window", "_blank", "popup,noopener,width=560,height=440"));
+    byId("dynamic").addEventListener("click", () => {
+      byId("counter").value = String(Number(byId("counter").value) + 1);
+    });
+  </script>
+</body>
+</html>

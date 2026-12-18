@@ -76,7 +76,6 @@ def register_browser_session(
             get_store().list_nodes(),
             target_node="auto",
             require_browser=True,
-            preferred_node="pi5",
         )
         if not decision["selected_node"]:
             raise HTTPException(409, decision["explanation"])

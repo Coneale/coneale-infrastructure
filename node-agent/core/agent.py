@@ -163,7 +163,8 @@ class NodeAgent:
             "      status, detail = 'unavailable', f'{name} auth probe timed out'\n"
             "  cli_caps.append({'cli':name,'provider':prov,'status':status,'installation_scope':scope,'on_path':True,'path':b,'version':ver,'architecture':platform.machine(),'detail':detail})\n"
             "ssd = any(Path(d).exists() for d in ('/dev/nvme0n1','/dev/sda'))\n"
-            "print(json.dumps({'wayland':bool(wayland),'tools':tools,'browser':browser,'cli_capabilities':cli_caps,'ssd_present':ssd,'cf_token_file':(home/'.config/coneale/cloudflare-api.token').is_file()}))\n"
+            "study = os.access(home/'.local/share/coneale-study/venv/bin/python', os.X_OK) and (home/'.hermes-pi/skills/study-notes/scripts/study.py').is_file()\n"
+            "print(json.dumps({'wayland':bool(wayland),'tools':tools,'browser':browser,'study':study,'cli_capabilities':cli_caps,'ssd_present':ssd,'cf_token_file':(home/'.config/coneale/cloudflare-api.token').is_file()}))\n"
         )
         try:
             proc = subprocess.run(
@@ -230,6 +231,12 @@ class NodeAgent:
             for k, v in (helper_data.get("tools") or {}).items():
                 if v:
                     tools[k] = True
+        home = Path.home()
+        if helper_data.get("study") or (
+            os.access(home / ".local/share/coneale-study/venv/bin/python", os.X_OK)
+            and (home / ".hermes-pi/skills/study-notes/scripts/study.py").is_file()
+        ):
+            capabilities.append("study")
         mounts: list[dict[str, Any]] = []
         low_disk_warning = False
         for mount_point in ("/", "/mnt/pi_data"):
