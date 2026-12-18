@@ -489,15 +489,68 @@ def _custom_registry_request(identity, action, payload=None):
     except httpx.HTTPError:
         raise RuntimeError("Private custom registry broker unavailable") from None
 
-def list_custom_integrations(identity):
-    if not set(identity.get("scopes",[])).intersection({"integrations:read","context:read"}) or not Path("/etc/personal-ai/mcp-registry-broker-token").is_file():
-        return []
+def custom_integrations_snapshot(identity):
+    """Return this client's visible MCP connections and non-secret broker health."""
+    scopes = set(identity.get("scopes", []))
+    if not scopes.intersection({"integrations:read", "context:read"}):
+        return [], {
+            "status": "not_authorized",
+            "configured": None,
+            "visible_count": 0,
+            "error_code": "read_scope_missing",
+        }
+
+    token_path = Path("/etc/personal-ai/mcp-registry-broker-token")
+    if not token_path.is_file():
+        return [], {
+            "status": "not_configured",
+            "configured": False,
+            "visible_count": 0,
+            "error_code": "broker_token_missing",
+        }
+
     try:
-        result=_custom_registry_request(identity,"list")
-        if not isinstance(result,list):raise ValueError("Invalid custom registry inventory")
-        return result
-    except (RuntimeError,ValueError):
-        return []
+        result = _custom_registry_request(identity, "list")
+    except PermissionError:
+        return [], {
+            "status": "not_authorized",
+            "configured": True,
+            "visible_count": 0,
+            "error_code": "read_scope_missing",
+        }
+    except RuntimeError:
+        return [], {
+            "status": "unavailable",
+            "configured": True,
+            "visible_count": 0,
+            "error_code": "broker_unavailable",
+        }
+    except ValueError:
+        return [], {
+            "status": "invalid_response",
+            "configured": True,
+            "visible_count": 0,
+            "error_code": "invalid_broker_response",
+        }
+
+    if not isinstance(result, list):
+        return [], {
+            "status": "invalid_response",
+            "configured": True,
+            "visible_count": 0,
+            "error_code": "invalid_broker_response",
+        }
+    return result, {
+        "status": "ready" if result else "ready_empty",
+        "configured": True,
+        "visible_count": len(result),
+        "error_code": None,
+    }
+
+
+def list_custom_integrations(identity):
+    rows, _status = custom_integrations_snapshot(identity)
+    return rows
 
 async def call_custom_integration(identity,name,tool,arguments,mode="read"):
     if mode not in {"read","write"}:

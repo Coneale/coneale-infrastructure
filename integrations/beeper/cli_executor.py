@@ -137,9 +137,12 @@ def command(tool: str, args: dict[str, Any]) -> list[str]:
         _only(args, {"chat_id"})
         return ["chats", "show", "--chat=" + _string(args.get("chat_id"), "chat_id"), *common]
     if tool == "search_chats":
-        _only(args, {"query", "limit"})
-        return ["chats", "search", *common, "--limit=" + str(_limit(args.get("limit"))),
-                "--", _string(args.get("query"), "query", maximum=300)]
+        _only(args, {"query", "limit", "account"})
+        out = ["chats", "search", *common, "--limit=" + str(_limit(args.get("limit")))]
+        if args.get("account") is not None:
+            out.append("--account=" + _string(args["account"], "account", maximum=256))
+        out.extend(["--", _string(args.get("query"), "query", maximum=300)])
+        return out
     if tool == "list_messages":
         _only(args, {"chat_id", "limit", "before_cursor", "after_cursor", "cursor", "direction"})
         out = ["messages", "list", "--chat=" + _string(args.get("chat_id"), "chat_id"),
@@ -1046,8 +1049,10 @@ def _execute_desktop_api(tool: str, args: dict[str, Any], base_url: str, token: 
             for k in ("archived", "pinned", "muted", "unread", "low_priority")
             if args.get(k) is not None
         }
-        fetch_limit = 100 if bool_filters else limit
-        params.append(("limit", str(fetch_limit)))
+        # Filters are applied locally because /v1/chats has no filter parameters.
+        # Request only one caller-sized page; large speculative pages made normal
+        # filtered inbox reads take several seconds. The cursor marks partial pages.
+        params.append(("limit", str(limit)))
         c_dir, c_val = _resolve_cursor_args(args)
         if c_val is not None:
             params.extend([("direction", c_dir), ("cursor", c_val)])
@@ -1078,18 +1083,24 @@ def _execute_desktop_api(tool: str, args: dict[str, Any], base_url: str, token: 
         has_more = bool(page.get("hasMore")) if isinstance(page, dict) else False
         oldest = page.get("oldestCursor") if isinstance(page, dict) else None
         newest = page.get("newestCursor") if isinstance(page, dict) else None
+        returned = items[:limit]
+        filtered_page = bool(bool_filters and has_more and len(returned) < limit)
         return {
             "tool": tool,
             "result": {
-                "data": items[:limit],
+                "data": returned,
                 "hasMore": has_more,
                 "oldestCursor": oldest,
                 "newestCursor": newest,
+                "partial": filtered_page,
+                "partialReason": "filtered_page" if filtered_page else None,
             },
             "has_more": has_more,
             "oldest_cursor": oldest,
             "newest_cursor": newest,
-            "returned_count": len(items[:limit]),
+            "returned_count": len(returned),
+            "partial": filtered_page,
+            "partial_reason": "filtered_page" if filtered_page else None,
         }
 
     if tool == "get_chat":
@@ -1098,10 +1109,15 @@ def _execute_desktop_api(tool: str, args: dict[str, Any], base_url: str, token: 
         return {"tool": tool, "result": chat}
 
     if tool == "search_chats":
-        # Avoid /v1/chats/search (stalls >20s in beeper-server 4.3.386); scan recent
-        # paginated /v1/chats?limit=100 slices safely with a strict time/page budget.
+        # Avoid /v1/chats/search (stalls >20s in beeper-server 4.3.386); scan
+        # recent /v1/chats pages with a strict time/page budget. If requested,
+        # scope the scan at the Desktop API to the selected account.
         query = _string(args.get("query"), "query", maximum=300)
         limit = _limit(args.get("limit"))
+        account_ids = (
+            _resolve_account_ids(base_url, token, _string(args["account"], "account", maximum=256))
+            if args.get("account") is not None else []
+        )
         words = [w for w in query.lower().split() if w]
         matches: list[dict[str, Any]] = []
         seen_chats: set[tuple[str, str]] = set()
@@ -1115,6 +1131,7 @@ def _execute_desktop_api(tool: str, args: dict[str, Any], base_url: str, token: 
                 partial_reason = "timeout"
                 break
             qparams = [("limit", "100")]
+            qparams.extend(("accountIDs", account_id) for account_id in account_ids)
             if cursor:
                 qparams.extend([("direction", "before"), ("cursor", cursor)])
             try:

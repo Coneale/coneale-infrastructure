@@ -34,6 +34,12 @@ def test_write_arguments_have_a_single_private_file_placeholder():
     assert actual[0] == "send"  # _run adds the executable exactly once.
 
 
+def test_search_chats_cli_fallback_accepts_account_filter():
+    argv = m.command("search_chats", {"query": "Beeper", "limit": 5, "account": "matrix"})
+    assert "--account=matrix" in argv
+    assert argv[-2:] == ["--", "Beeper"]
+
+
 def test_manifest_backed_read_surface_and_group_message_targeting():
     assert {"list_chats", "show_account", "list_contacts", "get_contact",
             "get_message", "message_context", "download_attachment"} <= m.READ_TOOLS
@@ -253,6 +259,67 @@ def test_desktop_rest_adapter_avoids_slow_chats_search_and_maps_errors(monkeypat
     with pytest.raises(m.RequestError) as err:
         m.execute("get_accounts", {})
     assert err.value.code == "rate_limited"
+
+
+def test_filtered_list_chats_uses_requested_page_size_and_exposes_partial_cursor(monkeypatch):
+    calls = []
+
+    def fetch(base_url, token, path, *, timeout):
+        calls.append((path, timeout))
+        return {
+            "items": [
+                {"id": "low-1", "isLowPriority": True},
+                {"id": "main-1", "isLowPriority": False},
+            ],
+            "hasMore": True,
+            "oldestCursor": "cursor-page-1",
+            "newestCursor": "cursor-newest",
+        }
+
+    monkeypatch.setattr(m, "_desktop_http_get", fetch)
+    result = m._execute_desktop_api(
+        "list_chats",
+        {"limit": 2, "low_priority": False},
+        "http://localhost",
+        "test",
+    )
+    assert "limit=2" in calls[0][0]
+    assert len(result["result"]["data"]) == 1
+    assert result["result"]["data"][0]["id"] == "main-1"
+    assert result["has_more"] is True
+    assert result["oldest_cursor"] == "cursor-page-1"
+    assert result["partial"] is True
+    assert result["partial_reason"] == "filtered_page"
+
+
+def test_rest_search_scopes_chat_scan_to_requested_account(monkeypatch):
+    calls = []
+
+    def resolve(_base_url, _token, account):
+        assert account == "matrix"
+        return ["matrix.owner"]
+
+    def fetch(base_url, token, path, *, timeout):
+        calls.append((path, timeout))
+        return {
+            "items": [
+                {"id": "self", "accountID": "matrix.owner", "title": "Note to self"},
+            ],
+            "hasMore": False,
+            "oldestCursor": "old",
+            "newestCursor": "new",
+        }
+
+    monkeypatch.setattr(m, "_resolve_account_ids", resolve)
+    monkeypatch.setattr(m, "_desktop_http_get", fetch)
+    result = m._execute_desktop_api(
+        "search_chats",
+        {"query": "Note to self", "limit": 5, "account": "matrix"},
+        "http://localhost",
+        "test",
+    )
+    assert len(result["result"]["data"]) == 1
+    assert "accountIDs=matrix.owner" in calls[0][0]
 
 
 def test_list_chats_and_messages_support_cursor_and_direction(monkeypatch):

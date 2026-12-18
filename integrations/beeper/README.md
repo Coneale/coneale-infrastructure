@@ -9,7 +9,7 @@ Oracle Beeper is the authoritative messaging source. Coneale calls the installed
 - Beeper Server: 4.3.386. Beeper CLI: official 0.6.4.
 - `beeper auth status --json` reported authenticated for this target; `accounts list --json` returned eight accounts.
 - A read-only `chats list` and `messages list` call succeeded against the existing profile. No sign-in, logout, account removal, or profile reset was performed.
-- The production external MCP still reported `configured=false` when last checked. The new restricted CLI adapter is staged in source and must not be described as deployed until the approved release passes live tests.
+- Live Coneale list_integrations on 2026-12-18T19:08Z reported Beeper connected_operational, 0 recent errors across 20 health samples, current latency 1.28s (average 5.37s). A Matrix Note to self text send/read round trip and a 109-byte synthetic file upload/download with exact content match were verified on 2026-12-19. The filtered-list/account-scoped-search optimization in the current feature branch is not deployed until its PR is merged and the approved release passes live tests.
 
 ## Authorization model
 
@@ -22,7 +22,7 @@ Oracle Beeper is the authoritative messaging source. Coneale calls the installed
 
 ## CLI operations
 
-The supported command inventory was inspected with `beeper man --json` and command-specific `--help` on the installed 0.6.4 CLI. Global flags follow the command path, for example `beeper accounts list --target=coneale-tasks --json --read-only`; placing `--target` before `accounts list` is invalid and caused the observed timeout. The adapter maps structured requests to fixed argv and never invokes a shell. Group chat IDs are valid targets for reading, replying, and attachments. The shared skill at `pai_mcp/shared_skills/beeper-cli/SKILL.md` documents client-facing routes and recipient disambiguation.
+The supported command inventory was inspected with `beeper man --json` and command-specific `--help` on the installed 0.6.4 CLI. Global flags follow the command path, for example `beeper accounts list --target=coneale-tasks --json --read-only`; placing `--target` before `accounts list` is invalid and caused the observed timeout. The adapter maps structured requests to fixed argv and never invokes a shell. Group chat IDs are valid targets for reading, replying, and attachments. The shared skill at `pai_mcp/shared_skills/beeper-cli/SKILL.md` documents client-facing routes and recipient disambiguation. search_chats accepts an optional account filter (resolved to Desktop API accountIDs) so a lookup does not scan every messaging account. list_chats applies boolean inbox filters locally to one caller-sized page; when the page has more provider results but fewer than the requested number of matches, the response marks partial=true and returns cursors. Continue pagination rather than assuming the filtered result is complete.
 
 Read operations use a bounded 75-second Beeper CLI timeout, 80-second CLI-process ceiling, and 90-second controller SSH ceiling. Writes retain their existing 55/60/70-second limits and idempotency behavior. This accommodates observed slow authenticated reads without leaving requests unbounded. A timeout is reported as incomplete; it must not be treated as a successful retrieval or used to automatically replay a write.
 

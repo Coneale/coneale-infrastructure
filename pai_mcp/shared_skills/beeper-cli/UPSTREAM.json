@@ -1,10 +1,10 @@
 {
   "kind": "coneale-authored-adapter",
   "name": "beeper-cli",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "upstream": "https://github.com/beeper/cli",
   "upstream_version": "0.6.4",
   "license": "MIT",
-  "sha256": "94b26e2d2a2652ded4452d49ed2efe9492ab9007dbe4fdc27bb5ac8da6fa3175",
-  "review": "Command names and bounded read/write operations checked against installed `beeper man --json` and official CLI docs; no upstream scripts copied."
+  "sha256": "24c2567d1413e084e0f732d9d38782962e62b0ebdf2b51de1eaa5c5cee2f8577",
+  "review": "Coneale-authored Beeper adapter guidance updated for account-scoped chat search, partial filtered pagination, and verified attachment round trips; upstream Beeper CLI 0.6.4 command surface remains unchanged."
 }

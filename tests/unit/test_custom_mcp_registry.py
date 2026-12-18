@@ -23,6 +23,50 @@ def test_mcp_integration_discovery_works_without_optional_broker(monkeypatch, tm
     })
     result=server.list_integrations()
     assert any(row["name"] == "beeper" for row in result["integrations"])
+    assert result["custom_registry"]["status"] == "not_configured"
+    assert result["custom_registry"]["error_code"] == "broker_token_missing"
+
+def test_custom_registry_snapshot_distinguishes_missing_broker_token(monkeypatch, tmp_path):
+    monkeypatch.setattr(m, "Path", lambda _path: tmp_path / "missing-broker-token")
+    identity = {"client_id": "fixture", "scopes": ["integrations:read"]}
+    rows, status = m.custom_integrations_snapshot(identity)
+    assert rows == []
+    assert status == {
+        "status": "not_configured",
+        "configured": False,
+        "visible_count": 0,
+        "error_code": "broker_token_missing",
+    }
+
+
+def test_custom_registry_snapshot_distinguishes_unavailable_broker(monkeypatch, tmp_path):
+    token = tmp_path / "broker-token"
+    token.write_text("fixture-token-not-used")
+    monkeypatch.setattr(m, "Path", lambda _path: token)
+    monkeypatch.setattr(m, "_custom_registry_request", lambda *args: (_ for _ in ()).throw(RuntimeError("offline")))
+    identity = {"client_id": "fixture", "scopes": ["integrations:read"]}
+    rows, status = m.custom_integrations_snapshot(identity)
+    assert rows == []
+    assert status["status"] == "unavailable"
+    assert status["configured"] is True
+    assert status["error_code"] == "broker_unavailable"
+
+
+def test_custom_registry_snapshot_reports_ready_empty_for_this_client(monkeypatch, tmp_path):
+    token = tmp_path / "broker-token"
+    token.write_text("fixture-token-not-used")
+    monkeypatch.setattr(m, "Path", lambda _path: token)
+    monkeypatch.setattr(m, "_custom_registry_request", lambda *args: [])
+    identity = {"client_id": "fixture", "scopes": ["integrations:read"]}
+    rows, status = m.custom_integrations_snapshot(identity)
+    assert rows == []
+    assert status == {
+        "status": "ready_empty",
+        "configured": True,
+        "visible_count": 0,
+        "error_code": None,
+    }
+
 
 def test_custom_invocation_bound_to_authenticated_identity(monkeypatch):
     seen=[]
