@@ -51,7 +51,7 @@ Do not grant the ordinary execution identity passwordless unrestricted root.
       "known_hosts_file": "/home/bchbenjamin/.ssh/known_hosts",
       "connect_timeout": 10,
       "allow_privileged": true,
-      "allowed_commands": ["wipefs", "blkid", "fdisk", "lsblk", "df", "findmnt", "stat", "uname", "hostname", "systemctl"]
+      "allowed_commands": ["wipefs", "blkid", "fdisk", "lsblk", "hostname", "uname"]
     }
   }
 }
