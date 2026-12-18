@@ -12,7 +12,9 @@ def test_context_search_is_bounded(tmp_path):
     s=SQLiteStore(str(tmp_path/"context.db"))
     for i in range(20):s.add_document("Study "+str(i),"study "*3000,"test")
     rows=s.query_context("study",50)
-    assert len(rows)<=6
+    assert len(rows) == 6
+    assert s.query_context("study", 2) == rows[:2]
+    assert all("body" not in row for row in rows)
     assert all(len(r["snippet"])<=600 for r in rows)
 
 def test_workflow_revision_and_isolation(tmp_path):

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import contextvars
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from functools import wraps
+import inspect
 import json
 import logging
 import re
@@ -12,9 +13,13 @@ import os
 import stat
 import hashlib
 import grp
+from threading import Lock
+import time
+import uuid
 from typing import Any, Literal
 from pathlib import Path
 
+import anyio
 import httpx
 import uvicorn
 from fastapi.responses import JSONResponse
@@ -94,23 +99,83 @@ protocol_compat_var: contextvars.ContextVar[dict[str, Any] | None] = contextvars
     "pai_mcp_protocol_compat", default=None
 )
 logger = logging.getLogger(__name__)
+request_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "pai_mcp_request_id", default=None
+)
+_SYNC_TOOL_CONCURRENCY = anyio.CapacityLimiter(8)
+_SYNC_TOOL_QUEUE_TIMEOUT = 2.0
+
+
+class ConealeFastMCP(FastMCP):
+    """Keep synchronous tools from blocking the MCP transport event loop."""
+
+    def add_tool(self, fn, **metadata):
+        if inspect.iscoroutinefunction(fn):
+            return super().add_tool(fn, **metadata)
+
+        @wraps(fn)
+        async def run(**arguments):
+            start = time.monotonic()
+            request_id = request_id_var.get() or uuid.uuid4().hex
+            identity = auth_identity_var.get() or {}
+            client_ref = hashlib.sha256(str(identity.get("client_id", "")).encode()).hexdigest()[:16]
+            category = "ok"
+            admitted = None
+            try:
+                with anyio.move_on_after(_SYNC_TOOL_QUEUE_TIMEOUT) as deadline:
+                    await _SYNC_TOOL_CONCURRENCY.acquire()
+                if deadline.cancelled_caught:
+                    category = "OPERATION_TIMEOUT"
+                    raise RuntimeError("OPERATION_TIMEOUT: Tool queue is busy")
+                admitted = time.monotonic()
+                try:
+                    return await anyio.to_thread.run_sync(lambda: fn(**arguments))
+                finally:
+                    _SYNC_TOOL_CONCURRENCY.release()
+            except httpx.TimeoutException:
+                category = "DEPENDENCY_TIMEOUT"
+                raise RuntimeError("DEPENDENCY_TIMEOUT: Personal AI API request timed out") from None
+            except PermissionError:
+                category = "AUTHORIZATION_REQUIRED"
+                raise
+            except ValueError:
+                category = "invalid_argument"
+                raise
+            except Exception:
+                if category == "ok":
+                    category = "INTERNAL_ERROR"
+                raise
+            finally:
+                end = time.monotonic()
+                logger.info(
+                    "mcp_tool request_id=%s operation=%s client_ref=%s queue_ms=%.1f total_ms=%.1f error=%s",
+                    request_id, fn.__name__, client_ref, ((admitted or end) - start) * 1000,
+                    (end - start) * 1000, category,
+                )
+
+        run.__signature__ = inspect.signature(fn, eval_str=True)
+        return super().add_tool(run, **metadata)
+
+
 API_URL = api_base_url()
 HTTP_TRUST_ENV = os.environ.get("PAI_HTTP_TRUST_ENV", "false").lower() == "true"
 _AUTH_CLIENT_CACHE: dict[tuple[str, bool], httpx.AsyncClient] = {}
 _SYNC_CLIENT_CACHE: dict[tuple[str, bool], httpx.Client] = {}
+_SYNC_CLIENT_LOCK = Lock()
 
 
 def _sync_api_client() -> httpx.Client:
     key = (API_URL, HTTP_TRUST_ENV)
-    client = _SYNC_CLIENT_CACHE.get(key)
-    if client is None or client.is_closed:
-        client = httpx.Client(
-            timeout=httpx.Timeout(45.0, connect=10.0),
-            trust_env=HTTP_TRUST_ENV,
-            limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
-        )
-        _SYNC_CLIENT_CACHE[key] = client
-    return client
+    with _SYNC_CLIENT_LOCK:
+        client = _SYNC_CLIENT_CACHE.get(key)
+        if client is None or client.is_closed:
+            client = httpx.Client(
+                timeout=httpx.Timeout(45.0, connect=10.0),
+                trust_env=HTTP_TRUST_ENV,
+                limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
+            )
+            _SYNC_CLIENT_CACHE[key] = client
+        return client
 
 
 def _async_auth_client() -> httpx.AsyncClient:
@@ -132,7 +197,7 @@ def _request_identity() -> dict[str, Any]:
     if cached is not None:
         return cached
     return client_capabilities()
-server = FastMCP(
+server = ConealeFastMCP(
     "Coneale Personal AI",
     instructions=BRAIN_INSTRUCTIONS,
     host=os.environ.get("PAI_MCP_HOST", "127.0.0.1"),
@@ -988,35 +1053,13 @@ def client_capabilities() -> dict[str, Any]:
     if "tasks:approve" not in scopes:
         policy_excluded["cancel_task"] = "Requires tasks:approve"
 
-    temporarily_unavailable: dict[str, Any] = {"offline_nodes": [], "unready_providers": []}
-    if "nodes:read" in scopes:
-        nodes_resp = None
-        cloud_resp = None
-        ctx_nodes = contextvars.copy_context()
-        ctx_cloud = contextvars.copy_context()
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_nodes = pool.submit(ctx_nodes.run, _api, "GET", "/v1/nodes")
-            f_cloud = pool.submit(ctx_cloud.run, _api, "GET", "/v1/cloud/summary")
-            try:
-                nodes_resp = f_nodes.result()
-            except Exception:
-                nodes_resp = None
-            try:
-                cloud_resp = f_cloud.result()
-            except Exception:
-                cloud_resp = None
-        if nodes_resp:
-            temporarily_unavailable["offline_nodes"] = [
-                {"node_id": n["node_id"], "status": n.get("status"), "last_seen": n.get("last_seen")}
-                for n in (nodes_resp.get("nodes") or [])
-                if n.get("status") != "online" and n.get("tier") != "control_plane"
-            ]
-        if cloud_resp:
-            temporarily_unavailable["unready_providers"] = [
-                {"provider": p["provider"], "auth_state": p.get("auth_state")}
-                for p in (cloud_resp.get("providers") or [])
-                if p.get("auth_state") != "connected"
-            ]
+    temporarily_unavailable: dict[str, Any] = {
+        "offline_nodes": [],
+        "unready_providers": [],
+        "status": "not_checked",
+        "worker_health_tool": "list_nodes",
+        "provider_health_tool": "list_cloud_providers",
+    }
 
     compat_info = protocol_compat_var.get() or {
         "latest_supported": LATEST_PROTOCOL_VERSION,
@@ -1120,7 +1163,7 @@ def read_workflow_checkpoint(workflow_id: str) -> dict[str, Any]:
 def list_integrations() -> dict[str, Any]:
     """Discover explicitly owner-enabled, scoped upstream MCP integrations, functional health, and approved tool schemas."""
     identity = _request_identity()
-    result = available_integrations(set(identity["scopes"]), include_live_health=True)
+    result = available_integrations(set(identity["scopes"]), include_live_health=True, probe_if_stale=False)
     result["integrations"].extend(list_custom_integrations(identity))
     return result
 
@@ -1203,12 +1246,16 @@ class PersonalAIBearerMiddleware(BaseHTTPMiddleware):
         if not token:
             return JSONResponse({"error": "Bearer token required"}, status_code=401, headers=auth_headers)
         identity_data: dict[str, Any] | None = None
+        request_id = uuid.uuid4().hex
+        auth_start = time.monotonic()
+        auth_status = 503
         try:
             client = _async_auth_client()
             response = await client.get(
                 f"{API_URL}/v1/auth/me",
                 headers={"Authorization": f"Bearer {token}"},
             )
+            auth_status = response.status_code
             if response.status_code == 503:
                 return JSONResponse(
                     {"error": "Personal AI authorization service unavailable"},
@@ -1225,6 +1272,12 @@ class PersonalAIBearerMiddleware(BaseHTTPMiddleware):
                 {"error": "Personal AI API authentication service unavailable"},
                 status_code=503,
             )
+        finally:
+            logger.info(
+                "mcp_auth request_id=%s auth_ms=%.1f upstream_status=%s",
+                request_id, (time.monotonic() - auth_start) * 1000, auth_status,
+            )
+        reset_request_id = request_id_var.set(request_id)
         reset_tok = api_token_var.set(token)
         reset_id = auth_identity_var.set(identity_data)
         try:
@@ -1244,6 +1297,7 @@ class PersonalAIBearerMiddleware(BaseHTTPMiddleware):
         finally:
             auth_identity_var.reset(reset_id)
             api_token_var.reset(reset_tok)
+            request_id_var.reset(reset_request_id)
 
 
 class _ServerDiscoverMiddleware:

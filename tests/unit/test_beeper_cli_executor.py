@@ -309,3 +309,31 @@ def test_list_chats_and_messages_support_cursor_and_direction(monkeypatch):
         m.command("list_messages", {"chat_id": "!c", "cursor": "cur", "direction": "sideways"})
     with pytest.raises(m.RequestError):
         m.command("list_messages", {"chat_id": "!c", "cursor": "cur", "before_cursor": "b"})
+
+
+def test_rest_search_deduplicates_results_and_reports_repeated_cursor(monkeypatch):
+    calls = []
+
+    def fetch(base_url, token, path, *, timeout):
+        calls.append((path, timeout))
+        return {
+            "items": [{"id": "a", "title": "Compiler Study"}],
+            "hasMore": True,
+            "oldestCursor": "repeat",
+        }
+
+    monkeypatch.setattr(m, "_desktop_http_get", fetch)
+    found = m._execute_desktop_api("search_chats", {"query": "compiler"}, "http://localhost", "test")
+    assert [row["id"] for row in found["result"]["data"]] == ["a"]
+    assert found["partial"] is True
+    assert found["partial_reason"] == "invalid_or_repeated_cursor"
+    assert len(calls) == 2 and "cursor=repeat" in calls[1][0]
+    assert 0 < calls[1][1] <= calls[0][1] <= 4.5
+
+
+def test_attachment_cap_includes_base64_expansion(monkeypatch):
+    monkeypatch.setattr(m, "MAX_RESULT", 256)
+    monkeypatch.setattr(m, "_run", lambda *args, **kwargs: b"x" * 100)
+    with pytest.raises(m.RequestError) as exc:
+        m.execute("download_attachment", {"url": "mxc://beeper/media-1"})
+    assert exc.value.code == "result_too_large"
