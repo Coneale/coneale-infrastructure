@@ -277,6 +277,8 @@ class SQLiteStore:
                 ("cancel_requested_at", "TEXT"),
                 ("failure_reason", "TEXT"),
                 ("exit_code", "INTEGER"),
+                ("approval_digest", "TEXT NOT NULL DEFAULT ''"),
+                ("approval_expires_at", "TEXT"),
             ]
             for column, definition in additive_columns:
                 if column not in task_columns:
@@ -818,13 +820,35 @@ class SQLiteStore:
         d["lifecycle_state"] = LIFECYCLE_STATE_MAP.get(d.get("status", ""), "UNKNOWN")
         return d
 
-    def approve_task(self, task_id: str, expires_after: str | None = None) -> bool:
+    def approve_task(
+        self,
+        task_id: str,
+        expires_after: str | None = None,
+        *,
+        approval_ttl_seconds: int = 900,
+    ) -> bool:
+        from control_plane.worker_admin import task_approval_digest
+
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        approval_expires_at = (now_dt + timedelta(seconds=max(1, int(approval_ttl_seconds)))).isoformat()
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT * FROM tasks WHERE task_id=? AND status='approval_required' AND (? IS NULL OR created_at>?)",
+                (task_id, expires_after, expires_after),
+            ).fetchone()
+            if row is None:
+                db.commit()
+                return False
+            task = self._task_dict(row)
+            digest = task_approval_digest(task)
             cur = db.execute(
-                "UPDATE tasks SET approved=1,status='queued',updated_at=? "
+                "UPDATE tasks SET approved=1,status='queued',approval_digest=?,approval_expires_at=?,updated_at=? "
                 "WHERE task_id=? AND status='approval_required' AND (? IS NULL OR created_at>?)",
-                (utcnow(), task_id, expires_after, expires_after),
+                (digest, approval_expires_at, now, task_id, expires_after, expires_after),
             )
+            db.commit()
             return cur.rowcount > 0
 
     def claim_approved_maintenance(self) -> dict[str, Any] | None:
@@ -983,15 +1007,36 @@ class SQLiteStore:
                         "WHERE task_id=? AND status='running'",
                         (now, now, active["task_id"]),
                     )
-            row = db.execute(
-                "SELECT * FROM tasks WHERE target_node=? AND status='queued' AND operation<>'owner_maintenance' "
-                "AND (requires_approval=0 OR approved=1) AND (next_attempt_at IS NULL OR next_attempt_at<=?) "
-                "ORDER BY created_at LIMIT 1",
-                (node_id, now),
-            ).fetchone()
-            if not row:
-                db.commit()
-                return None
+            from control_plane.worker_admin import OPERATIONS as WORKER_ADMIN_OPERATIONS, task_approval_digest
+
+            while True:
+                row = db.execute(
+                    "SELECT * FROM tasks WHERE target_node=? AND status='queued' AND operation<>'owner_maintenance' "
+                    "AND (requires_approval=0 OR approved=1) AND (next_attempt_at IS NULL OR next_attempt_at<=?) "
+                    "ORDER BY created_at LIMIT 1",
+                    (node_id, now),
+                ).fetchone()
+                if not row:
+                    db.commit()
+                    return None
+                if row["operation"] in WORKER_ADMIN_OPERATIONS:
+                    task_obj = self._task_dict(row)
+                    expected_digest = task_approval_digest(task_obj)
+                    stored_digest = task_obj.get("approval_digest") or ""
+                    expires_at = task_obj.get("approval_expires_at")
+                    if not stored_digest or stored_digest != expected_digest:
+                        db.execute(
+                            "UPDATE tasks SET status='failed',error='Task payload or identity failed owner approval verification',failure_reason='approval_digest_mismatch',updated_at=?,completed_at=? WHERE task_id=?",
+                            (now, now, row["task_id"]),
+                        )
+                        continue
+                    if expires_at and expires_at <= now:
+                        db.execute(
+                            "UPDATE tasks SET status='expired',error='Approved privileged task expired before worker claim',failure_reason='approval_expired',updated_at=?,completed_at=? WHERE task_id=?",
+                            (now, now, row["task_id"]),
+                        )
+                        continue
+                break
             db.execute(
                 "UPDATE tasks SET status='running',claimed_at=?,worker_heartbeat_at=?,lease_expires_at=?,updated_at=? WHERE task_id=?",
                 (now, now, lease_expires, now, row["task_id"]),

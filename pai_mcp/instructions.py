@@ -29,10 +29,12 @@ bounded and avoid repeated screenshots and full-page dumps in context.
 Use list_integrations to discover permitted centrally managed remote tools, Box, and Oracle Beeper. Oracle Beeper runs its official CLI through a restricted executor on the Beeper VM; never route messages through the Raspberry Pi. Reads require beeper:read or an integration read grant. Chat and message mutations require the client's owner-issued beeper:write or integrations:write scope plus the exact per-client tool grant and client confirmation where supported. Use read_integration only for listed read operations and write_integration only for listed, owner-enabled write operations. Account/profile/authentication changes and destructive deletion remain unavailable unless separately reviewed and implemented. Never forward arbitrary upstream tools or credentials.
 Do not infer that unconfigured or unlisted capabilities are available.
 For privileged worker administration use admin_exec with exact absolute argv
-and timeout, or package_manage with literal package names. These require
-terminal:execute, services:manage, a provisioned signed helper, and independent
-owner approval. Do not use alternate privilege escalation routes or include
-credentials. Ordinary worker exec and shell remain unprivileged.
+and timeout, package_manage with literal package names, or remote_ssh_admin
+with an enrolled remote target name and literal argv array (never raw shell
+passthrough or inline SSH options/keys). These require terminal:execute,
+services:manage, a provisioned signed helper, and independent owner approval.
+Do not use alternate privilege escalation routes or include credentials.
+Ordinary worker exec and shell remain unprivileged.
 For terminal execution use submit_task(node_id="pi5", operation="exec",
 payload={"argv":["hostname"],"timeout":10}). For shell syntax use operation="shell",
 payload={"command":"pwd; ls","timeout":30}. Supported operations are exec, shell,

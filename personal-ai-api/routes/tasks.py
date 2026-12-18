@@ -85,6 +85,7 @@ def _required_scope(operation: str, requested: str | None) -> str:
         "service_restart": "services:manage",
         "package_manage": "services:manage",
         "admin_exec": "services:manage",
+        "remote_ssh_admin": "services:manage",
         OPERATION: "deploy:execute",
     }
     required = mapping.get(operation)
@@ -167,7 +168,7 @@ def submit_task(
         if not node_online and not body.allow_offline_queue:
             eligible = online_execution_nodes(get_store().list_nodes())
             raise HTTPException(409, NO_WORKERS if not eligible else f"Execution node '{resolved_target}' is offline. Discover an online worker before submitting a task.")
-        if body.operation in {"admin_exec","package_manage"}:
+        if body.operation in {"admin_exec", "package_manage", "remote_ssh_admin"}:
             from control_plane.worker_admin import validate_operation,signer_ready
             if not ScopeValidator.has_scope(client["scopes"],"terminal:execute"):
                 raise HTTPException(403,"Worker administration also requires terminal:execute")
@@ -202,7 +203,7 @@ def submit_task(
                     or set(body.payload) - {"argv", "timeout"}
                 ):
                     needs_approval = True
-        if body.operation in {"admin_exec","package_manage"}:
+        if body.operation in {"admin_exec", "package_manage", "remote_ssh_admin"}:
             # The owner-trusted execution optimization never skips this gate.
             needs_approval=True
             trusted_execution=False

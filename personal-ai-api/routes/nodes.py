@@ -330,13 +330,29 @@ def claim_node_task(node_id: str, authorization: str | None = Header(default=Non
     if is_control_plane_node(get_store().get_node(node_id)):
         raise HTTPException(403, PLACEMENT_ERROR)
     task = get_store().claim_next_task(node_id)
-    if task and task["operation"] in {"admin_exec","package_manage"}:
+    if task and task["operation"] in {"admin_exec", "package_manage", "remote_ssh_admin"}:
         from control_plane.worker_admin import signed_ticket
         try:
-            task["worker_admin_ticket"]=signed_ticket(task)
+            task["worker_admin_ticket"] = signed_ticket(task)
+        except ValueError as exc:
+            msg = str(exc)
+            low = msg.lower()
+            if "expired" in low:
+                reason = "approval_expired"
+            elif "digest" in low or "match" in low:
+                reason = "approval_digest_mismatch"
+            else:
+                reason = "worker_admin_signer_unavailable"
+                msg = "Worker administration signer not provisioned or unavailable"
+            get_store().finish_task(task["task_id"], {"returncode": 126, "failure_reason": reason}, msg)
+            return {"task": None}
         except Exception:
-            get_store().finish_task(task["task_id"],{"returncode":126},"Worker administration signer not provisioned or unavailable")
-            return {"task":None}
+            get_store().finish_task(
+                task["task_id"],
+                {"returncode": 126, "failure_reason": "worker_admin_signer_unavailable"},
+                "Worker administration signer not provisioned or unavailable",
+            )
+            return {"task": None}
     return {"task": task}
 
 

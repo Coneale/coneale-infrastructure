@@ -1,0 +1,380 @@
+"""Hardened remote SSH target validation, command policy, and output redaction."""
+from __future__ import annotations
+
+import json
+import os
+import pwd
+import re
+import shlex
+import stat
+import subprocess
+from pathlib import Path
+from typing import Any
+
+DEFAULT_TARGETS_PATH = Path("/etc/personal-ai/remote-ssh-targets.json")
+TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+BARE_EXEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+ABS_EXEC_RE = re.compile(r"^/[A-Za-z0-9._/+-]+$")
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$")
+POSIX_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+MAX_ARGV_LEN = 32
+MAX_ARG_LEN = 512
+MIN_TIMEOUT = 1
+MAX_TIMEOUT = 110
+DEFAULT_TIMEOUT = 30
+MAX_OUTPUT_CHARS = 32768
+
+FORBIDDEN_EXECUTABLES = frozenset({
+    "sh", "bash", "dash", "zsh", "fish", "ksh", "ash", "csh", "tcsh", "rbash",
+    "python", "python2", "python3", "perl", "ruby", "node", "nodejs", "php", "lua",
+    "expect", "awk", "gawk", "nawk", "mawk", "env", "xargs",
+    "sudo", "su", "pkexec", "doas", "runuser",
+    "ssh", "scp", "sftp",
+})
+
+SHELL_INJECTION_SUBSTRINGS = (";", "&", "|", "`", "$(", "${", ">(", "<(", "<", ">")
+
+READ_ONLY_SIMPLE_EXECUTABLES = frozenset({
+    "lsblk", "findmnt", "df", "du", "uname", "hostname", "id", "whoami",
+    "uptime", "date", "stat", "file", "mountpoint", "lscpu", "lsusb", "lspci",
+    "free", "vmstat", "iostat", "sar",
+})
+
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.MULTILINE,
+)
+_PAI_TOKEN_RE = re.compile(r"\bpai_[A-Za-z0-9._-]{12,}\b")
+_BEARER_RE = re.compile(r"(?i)(authorization:\s*bearer\s+|bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+
+
+def executable_basename(executable: str) -> str:
+    return executable.rsplit("/", 1)[-1].lower()
+
+
+def validate_remote_ssh_request(payload: Any) -> dict[str, Any]:
+    """Validate a structured remote_ssh_admin request without shell passthrough."""
+    if not isinstance(payload, dict):
+        raise ValueError("Use a JSON object payload with target and argv")
+    allowed = {"target", "argv", "privileged", "timeout"}
+    unknown = set(payload) - allowed
+    if unknown:
+        raise ValueError(
+            "Unsupported remote_ssh_admin fields (caller SSH options/hosts are forbidden): "
+            + ", ".join(sorted(unknown))
+        )
+    if "target" not in payload or "argv" not in payload:
+        raise ValueError("remote_ssh_admin requires target and argv")
+
+    target = payload["target"]
+    if not isinstance(target, str) or not TARGET_NAME_RE.fullmatch(target):
+        raise ValueError("target must match an enrolled remote SSH target name")
+
+    privileged = payload.get("privileged", True)
+    if not isinstance(privileged, bool):
+        raise ValueError("privileged must be a boolean")
+
+    timeout = payload.get("timeout", DEFAULT_TIMEOUT)
+    if type(timeout) is not int or not (MIN_TIMEOUT <= timeout <= MAX_TIMEOUT):
+        raise ValueError(f"timeout must be an integer between {MIN_TIMEOUT} and {MAX_TIMEOUT}")
+
+    argv = payload["argv"]
+    if not isinstance(argv, list) or not (1 <= len(argv) <= MAX_ARGV_LEN):
+        raise ValueError(f"argv must be a list of 1 to {MAX_ARGV_LEN} string arguments")
+
+    for index, arg in enumerate(argv):
+        if not isinstance(arg, str) or not arg or len(arg) > MAX_ARG_LEN:
+            raise ValueError(f"argv[{index}] must be a non-empty string up to {MAX_ARG_LEN} chars")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in arg):
+            raise ValueError(f"argv[{index}] contains control characters")
+        for token in SHELL_INJECTION_SUBSTRINGS:
+            if token in arg:
+                raise ValueError(f"Shell operator or substitution {token!r} is forbidden in argv")
+
+    cmd = argv[0]
+    if ".." in cmd.split("/"):
+        raise ValueError("Path traversal segments are forbidden in argv[0]")
+    if not (BARE_EXEC_RE.fullmatch(cmd) or ABS_EXEC_RE.fullmatch(cmd)):
+        raise ValueError("argv[0] must be a clean command name or absolute executable path")
+    base = executable_basename(cmd)
+    if base in FORBIDDEN_EXECUTABLES:
+        raise ValueError(f"Executable {base!r} is blocked in remote_ssh_admin; pass the target command directly")
+
+    return payload
+
+
+def is_read_only_remote_ssh(payload: Any) -> bool:
+    """Return True only when payload is a recognized, bounded read-only inspection."""
+    try:
+        validate_remote_ssh_request(payload)
+    except ValueError:
+        return False
+
+    argv = payload["argv"]
+    base = executable_basename(argv[0])
+    args = argv[1:]
+    flags = {a for a in args if a.startswith("-")}
+
+    if base in READ_ONLY_SIMPLE_EXECUTABLES:
+        return True
+    if base == "wipefs":
+        mutating_or_extra = {"-a", "--all", "-f", "--force", "-b", "--backup", "-o", "--offset"}
+        return bool(flags & {"-n", "--no-act"}) and not bool(flags & mutating_or_extra)
+    if base == "blkid":
+        return not bool(flags & {"-w", "--write", "-c", "--cache-file"})
+    if base == "fdisk":
+        return bool(flags & {"-l", "--list"})
+    if base == "sfdisk":
+        return bool(flags & {"-l", "--list", "-d", "--dump", "-J", "--json"})
+    if base == "parted":
+        return any(a in {"-l", "--list", "print"} for a in args) and not any(
+            a in {"mklabel", "mktable", "mkpart", "rm", "resizepart", "set", "toggle", "name"}
+            for a in args
+        )
+    if base == "systemctl":
+        non_flags = [a for a in args if not a.startswith("-")]
+        return bool(non_flags) and non_flags[0] in {
+            "status", "is-active", "is-enabled", "is-failed", "show", "list-units", "list-unit-files"
+        }
+    if base == "journalctl":
+        blocked_flags = {"--vacuum-size", "--vacuum-time", "--vacuum-files", "--rotate", "--flush", "--sync", "--relinquish-var"}
+        return not any(f.split("=", 1)[0] in blocked_flags for f in flags)
+    if base == "udevadm":
+        non_flags = [a for a in args if not a.startswith("-")]
+        return bool(non_flags) and non_flags[0] == "info"
+    return False
+
+
+def _canonical_ssh_host_lookup(host: str, port: int) -> str:
+    return host if port == 22 else f"[{host}]:{port}"
+
+
+def verify_pinned_host_key(host: str, port: int, known_hosts_file: str | Path) -> None:
+    """Ensure the remote host already has a pinned host key in known_hosts_file."""
+    lookup = _canonical_ssh_host_lookup(host, port)
+    proc = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-F", lookup, "-f", str(known_hosts_file)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise ValueError(f"Host key is not pinned in {known_hosts_file} for {lookup}")
+
+
+def _validate_target_entry(name: str, raw: Any, *, verify_files: bool = True) -> dict[str, Any]:
+    if not isinstance(name, str) or not TARGET_NAME_RE.fullmatch(name):
+        raise ValueError("Invalid target identifier in remote SSH configuration")
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid target configuration for {name}")
+    host = raw.get("host")
+    remote_user = raw.get("remote_user")
+    local_user = raw.get("local_user")
+    identity_file = raw.get("identity_file")
+    known_hosts_file = raw.get("known_hosts_file")
+    port = raw.get("port", 22)
+    connect_timeout = raw.get("connect_timeout", 10)
+    allow_privileged = raw.get("allow_privileged", True)
+    allowed_commands = raw.get("allowed_commands")
+
+    if not isinstance(host, str) or not HOST_RE.fullmatch(host):
+        raise ValueError(f"Invalid host for remote SSH target {name}")
+    if not isinstance(remote_user, str) or not POSIX_USER_RE.fullmatch(remote_user):
+        raise ValueError(f"Invalid remote_user for remote SSH target {name}")
+    if not isinstance(local_user, str) or not POSIX_USER_RE.fullmatch(local_user):
+        raise ValueError(f"Invalid local_user for remote SSH target {name}")
+    if type(port) is not int or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port for remote SSH target {name}")
+    if type(connect_timeout) is not int or not (1 <= connect_timeout <= 30):
+        raise ValueError(f"Invalid connect_timeout for remote SSH target {name}")
+    if not isinstance(allow_privileged, bool):
+        raise ValueError(f"Invalid allow_privileged flag for remote SSH target {name}")
+    if not isinstance(identity_file, str) or not identity_file.startswith("/"):
+        raise ValueError(f"Invalid identity_file path for remote SSH target {name}")
+    if not isinstance(known_hosts_file, str) or not known_hosts_file.startswith("/"):
+        raise ValueError(f"Invalid known_hosts_file path for remote SSH target {name}")
+    if allowed_commands is not None:
+        if not isinstance(allowed_commands, list) or not all(
+            isinstance(item, str) and BARE_EXEC_RE.fullmatch(item) for item in allowed_commands
+        ):
+            raise ValueError(f"Invalid allowed_commands list for remote SSH target {name}")
+
+    if verify_files:
+        try:
+            local_uid = pwd.getpwnam(local_user).pw_uid
+        except KeyError as exc:
+            raise ValueError(f"Configured local_user {local_user!r} does not exist") from exc
+
+        id_path = Path(identity_file)
+        try:
+            id_stat = id_path.lstat()
+        except OSError as exc:
+            raise ValueError(f"Configured SSH identity_file missing for target {name}") from exc
+        if not stat.S_ISREG(id_stat.st_mode) or id_stat.st_size <= 0:
+            raise ValueError(f"Configured SSH identity_file is invalid for target {name}")
+        if stat.S_IMODE(id_stat.st_mode) & 0o077:
+            raise ValueError(f"Configured SSH identity_file has overly open permissions for target {name}")
+        if id_stat.st_uid not in (0, local_uid):
+            raise ValueError(f"Configured SSH identity_file owner mismatch for target {name}")
+
+        kh_path = Path(known_hosts_file)
+        try:
+            kh_stat = kh_path.lstat()
+        except OSError as exc:
+            raise ValueError(f"Configured known_hosts_file missing for target {name}") from exc
+        if not stat.S_ISREG(kh_stat.st_mode) or (stat.S_IMODE(kh_stat.st_mode) & 0o022):
+            raise ValueError(f"Configured known_hosts_file has unsafe permissions for target {name}")
+        if kh_stat.st_uid not in (0, local_uid):
+            raise ValueError(f"Configured known_hosts_file owner mismatch for target {name}")
+        verify_pinned_host_key(host, port, kh_path)
+
+    return {
+        "name": name,
+        "host": host,
+        "port": port,
+        "remote_user": remote_user,
+        "local_user": local_user,
+        "identity_file": identity_file,
+        "known_hosts_file": known_hosts_file,
+        "connect_timeout": connect_timeout,
+        "allow_privileged": allow_privileged,
+        "allowed_commands": [c.lower() for c in allowed_commands] if allowed_commands else None,
+    }
+
+
+def load_target_registry(
+    path: str | Path = DEFAULT_TARGETS_PATH,
+    *,
+    enforce_permissions: bool = True,
+    verify_files: bool = True,
+) -> dict[str, dict[str, Any]]:
+    cfg_path = Path(path)
+    try:
+        st = cfg_path.lstat()
+    except OSError as exc:
+        raise ValueError(f"Remote SSH target registry is missing: {cfg_path}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("Remote SSH target registry must be a regular file")
+    if enforce_permissions:
+        if os.geteuid() == 0 and st.st_uid != 0:
+            raise ValueError("Remote SSH target registry must be owned by root")
+        if stat.S_IMODE(st.st_mode) & 0o022:
+            raise ValueError("Remote SSH target registry must not be group- or world-writable")
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("targets"), dict):
+        raise ValueError("Invalid remote SSH target registry format")
+    targets: dict[str, dict[str, Any]] = {}
+    for name, entry in data["targets"].items():
+        targets[name] = _validate_target_entry(name, entry, verify_files=verify_files)
+    return targets
+
+
+def resolve_target(
+    target_name: str,
+    *,
+    path: str | Path = DEFAULT_TARGETS_PATH,
+    enforce_permissions: bool = True,
+    verify_files: bool = True,
+) -> dict[str, Any]:
+    targets = load_target_registry(
+        path=path,
+        enforce_permissions=enforce_permissions,
+        verify_files=verify_files,
+    )
+    if target_name not in targets:
+        raise ValueError(f"Unknown or unconfigured remote SSH target: {target_name}")
+    return targets[target_name]
+
+
+def validate_target_command(target_cfg: dict[str, Any], payload: dict[str, Any]) -> None:
+    validate_remote_ssh_request(payload)
+    privileged = payload.get("privileged", True)
+    if privileged and not target_cfg.get("allow_privileged", True):
+        raise ValueError(f"Privileged commands are disabled for target {target_cfg['name']}")
+    allowed = target_cfg.get("allowed_commands")
+    if allowed:
+        base = executable_basename(payload["argv"][0])
+        if base not in allowed:
+            raise ValueError(f"Command {base!r} is not allowlisted for target {target_cfg['name']}")
+
+
+def build_remote_command(argv: list[str], *, privileged: bool = True) -> str:
+    quoted = " ".join(shlex.quote(arg) for arg in argv)
+    return f"sudo -n -- {quoted}" if privileged else quoted
+
+
+def build_ssh_argv(target_cfg: dict[str, Any], payload: dict[str, Any]) -> list[str]:
+    """Construct locked-down OpenSSH client arguments for a validated target and payload."""
+    validate_target_command(target_cfg, payload)
+    privileged = payload.get("privileged", True)
+    remote_cmd = build_remote_command(payload["argv"], privileged=privileged)
+    return [
+        "/usr/bin/ssh",
+        "-F", "/dev/null",
+        "-o", "BatchMode=yes",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "PubkeyAuthentication=yes",
+        "-o", "PasswordAuthentication=no",
+        "-o", "KbdInteractiveAuthentication=no",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", f"UserKnownHostsFile={target_cfg['known_hosts_file']}",
+        "-o", "ForwardAgent=no",
+        "-o", "ClearAllForwardings=yes",
+        "-o", "PermitLocalCommand=no",
+        "-o", "ProxyCommand=none",
+        "-o", f"ConnectTimeout={int(target_cfg.get('connect_timeout', 10))}",
+        "-i", target_cfg["identity_file"],
+        "-p", str(int(target_cfg.get("port", 22))),
+        "-l", target_cfg["remote_user"],
+        "--",
+        target_cfg["host"],
+        remote_cmd,
+    ]
+
+
+def redact_secrets(text: str, *, max_chars: int = MAX_OUTPUT_CHARS) -> str:
+    if not text:
+        return ""
+    cleaned = _PRIVATE_KEY_RE.sub("[REDACTED PRIVATE KEY]", text)
+    cleaned = _PAI_TOKEN_RE.sub("[REDACTED TOKEN]", cleaned)
+    cleaned = _BEARER_RE.sub(r"\1[REDACTED]", cleaned)
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars] + "\n...[truncated]"
+    return cleaned
+
+
+def classify_ssh_failure(returncode: int, stderr: str) -> str:
+    """Classify SSH transport, host-key, authentication, sudo, or remote command failures."""
+    if returncode == 0:
+        return ""
+    low = (stderr or "").lower()
+    if returncode == 124:
+        return "execution_timeout"
+    if returncode == 255:
+        if any(marker in low for marker in (
+            "host key verification failed",
+            "remote host identification has changed",
+            "no ed25519 host key is known",
+            "no ecdsa host key is known",
+            "no rsa host key is known",
+            "offending key",
+        )):
+            return "remote_ssh_host_key_failed"
+        if any(marker in low for marker in (
+            "permission denied",
+            "authentication failed",
+            "too many authentication failures",
+            "load key",
+        )):
+            return "remote_ssh_auth_failed"
+        return "remote_ssh_network_failed"
+    if any(marker in low for marker in (
+        "sudo: a password is required",
+        "sudo: a terminal is required",
+        "is not in the sudoers file",
+        "sudo: no askpass program",
+    )):
+        return "remote_ssh_sudo_denied"
+    return "remote_ssh_command_failed"

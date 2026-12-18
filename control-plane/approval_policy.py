@@ -38,4 +38,8 @@ def approval_level(task: dict) -> str:
         # Fixed Git inspection forms, no arbitrary config, pager or diff helper.
         if argv in (["git", "status"], ["git", "status", "--short"], ["git", "branch", "--show-current"], ["git", "rev-parse", "HEAD"], ["git", "diff", "--check"], ["git", "log", "-1", "--oneline"]):
             return "routine"
+    if op == "remote_ssh_admin":
+        from control_plane.remote_ssh import is_read_only_remote_ssh
+        if is_read_only_remote_ssh(payload):
+            return "routine"
     return "critical"

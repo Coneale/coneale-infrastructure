@@ -62,6 +62,7 @@ DESTRUCTIVE_OPERATIONS = {
     "package:install",
     "package_manage",
     "admin_exec",
+    "remote_ssh_admin",
     "files:delete",
 }
 
@@ -353,7 +354,7 @@ class ScopeValidator:
         """Keep high-impact boundaries while allowing ordinary trusted user work."""
         op = operation.strip().lower()
         if op in {
-            "admin_exec", "package_manage", "service_restart", "system:reboot", "system:shutdown", "storage:format",
+            "admin_exec", "package_manage", "remote_ssh_admin", "service_restart", "system:reboot", "system:shutdown", "storage:format",
             "storage:wipe", "services:stop", "services:disable", "deploy:rollback",
         }:
             return True

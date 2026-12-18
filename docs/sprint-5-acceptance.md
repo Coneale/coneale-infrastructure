@@ -9,6 +9,11 @@
 - GitHub `CI Verification` (`50329188681`: `test`, `oauth-handoff`, `study-worker`, `windows-worker`) and `Secret Scanning` (`50329188860`) passed on `main` `6c26b86`.
 - Note: local Pi tokens (`hermes-pai.token`, `external-brain/chatgpt.token`, `external-brain/claude.token`) lack `deploy:execute`; deployment submission awaits an authorized `deploy:execute` client + Telegram owner approval.
 
+### PR #66 & Privileged SSH/worker-admin regression verification (2026-12-18)
+
+- **PR #66 merged (`afe8c1de58c0c774b85b19a435bad7d92b23cd29`)**: `CI Verification` (`50332288488`) and `Secret Scanning` (`50332288447`) passed; **not yet deployed on `oci-hermes`**.
+- **Privileged SSH & worker administration (`tests/unit/test_remote_ssh_admin.py` + `test_worker_admin.py` + `test_task_submission_contract.py` + `test_mcp_tool_discovery.py` + `test_approval_policy.py` + `tests/integration/test_api_lifecycle.py`)**: reproduced `task_212e6926191afa43c5a41d38` (`wipefs -n /dev/sdb`) and `task_9407b49abc8c7da6097e3daa` (`blkid -p /dev/sdb`, `fdisk -l /dev/sdb`), verified `version: 2` Ed25519 `approval_digest` tamper/expiry/replay/rejection-evasion resistance, shell-injection blocking, pinned `known_hosts`, secret redaction, external-brain capability discovery parity, and preserved unprivileged `exec`/`shell` escalation blocks. Full suite in `/home/bchbenjamin/coneale-test-venv` (`-r requirements.txt` including `Pillow`): `423 passed, 6 skipped`; root `/opt/personal-ai/.venv`: `422 passed, 6 skipped, 1 failed` (`test_screenshot_output_budget` missing `PIL`); Cloudflare/Edge Node tests: `13 passed`; `hermes_auth` unit tests: `16 passed`. Live AWARESPAN acceptance remains **CI VERIFIED / BLOCKED — OWNER ACTION** until Oracle deploy and `/etc/personal-ai/remote-ssh-targets.json` provisioning on `pi5`.
+
 ### Priority 2–4 local verification (2026-12-18)
 
 - **Encrypted ChatGPT history importer (`tests/unit/test_chatgpt_archive_import.py` + `test_context_budget.py` + `test_memory_and_scheduling.py`)**: `9 passed` — verified AES-256-GCM ciphertext storage, credential redaction before indexing, resumable crash recovery from `last_cursor`, duplicate import deduplication, malformed archive rejection, AwareSpan `awarespan:owner-private` owner-only isolation, reindex from encrypted archive, full deletion, and `/v1/context/imports` API RBAC.

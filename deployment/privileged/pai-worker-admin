@@ -1,11 +1,15 @@
 #!/usr/bin/python3
 """Root-owned, one-shot executor for independently signed worker tasks."""
 import base64
+import hashlib
 import json
 import os
+import pwd
 import re
+import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -13,11 +17,46 @@ from pathlib import Path
 CONFIG=Path("/etc/personal-ai")
 STATE=Path("/var/lib/coneale-worker-admin")
 EXECUTABLE="/usr/local/libexec/pai-worker-admin"
+REMOTE_SSH_TARGETS=CONFIG/"remote-ssh-targets.json"
 TASK_ID=re.compile(r"task_[0-9a-f]{24}\Z")
 ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","HOME":"/root","LANG":"C","LC_ALL":"C","DEBIAN_FRONTEND":"noninteractive"}
 
+TARGET_NAME_RE=re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+BARE_EXEC_RE=re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z")
+ABS_EXEC_RE=re.compile(r"^/[A-Za-z0-9._/+-]+\Z")
+HOST_RE=re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}\Z")
+POSIX_USER_RE=re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
+SHA256_RE=re.compile(r"^[0-9a-f]{64}\Z")
+FORBIDDEN_REMOTE_EXECUTABLES=frozenset({
+    "sh","bash","dash","zsh","fish","ksh","ash","csh","tcsh","rbash",
+    "python","python2","python3","perl","ruby","node","nodejs","php","lua",
+    "expect","awk","gawk","nawk","mawk","env","xargs",
+    "sudo","su","pkexec","doas","runuser","ssh","scp","sftp",
+})
+SHELL_INJECTION_SUBSTRINGS=(";","&","|","`","$(","${",">(", "<(","<",">")
+_PRIVATE_KEY_RE=re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",re.MULTILINE)
+_PAI_TOKEN_RE=re.compile(r"\bpai_[A-Za-z0-9._-]{12,}\b")
+_BEARER_RE=re.compile(r"(?i)(authorization:\s*bearer\s+|bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+
 def canonical(data):
     return json.dumps(data,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()
+
+def command_digest(operation,payload):
+    return hashlib.sha256(canonical({"operation":operation,"payload":payload})).hexdigest()
+
+def approval_digest_from_claims(claims):
+    body={
+        "task_id":claims["task_id"],
+        "client_id":claims["client_id"],
+        "user_identity":claims["user_identity"],
+        "target_node":claims["node_id"],
+        "operation":claims["operation"],
+        "payload":claims["payload"],
+        "command_digest":claims["command_digest"],
+        "approval_reason":claims["approval_reason"],
+        "approval_consequences":claims["approval_consequences"],
+    }
+    return hashlib.sha256(canonical(body)).hexdigest()
 
 def protected(path,private=False):
     info=path.lstat()
@@ -26,13 +65,33 @@ def protected(path,private=False):
     return path
 
 def verify_ticket(ticket,key,node,now=None):
-    if not isinstance(ticket,str) or not 1<=len(ticket)<=12000:
+    if not isinstance(ticket,str) or not 1<=len(ticket)<=16384:
         raise ValueError("Invalid ticket length")
     wrapper=json.loads(base64.b64decode(ticket,altchars=b"-_",validate=True))
     if set(wrapper)!={"claims","signature"}:raise ValueError("Invalid ticket")
     claims=wrapper["claims"]
-    if set(claims)!={"version","task_id","node_id","operation","payload","expires"} or claims["version"]!=1 or not TASK_ID.fullmatch(claims["task_id"]) or claims["node_id"]!=node:
-        raise ValueError("Ticket target mismatch")
+    if not isinstance(claims,dict):raise ValueError("Invalid ticket claims")
+    version=claims.get("version")
+    if version==1:
+        if set(claims)!={"version","task_id","node_id","operation","payload","expires"} or claims.get("operation") not in {"admin_exec","package_manage"} or not TASK_ID.fullmatch(str(claims.get("task_id",""))) or claims.get("node_id")!=node:
+            raise ValueError("Ticket target mismatch")
+    elif version==2:
+        expected_keys={"version","task_id","node_id","client_id","user_identity","operation","payload","command_digest","approval_reason","approval_consequences","approval_digest","expires"}
+        if set(claims)!=expected_keys or not TASK_ID.fullmatch(str(claims.get("task_id",""))) or claims.get("node_id")!=node:
+            raise ValueError("Ticket target mismatch")
+        if claims.get("operation") not in {"admin_exec","package_manage","remote_ssh_admin"}:
+            raise ValueError("Unsupported ticket operation")
+        for text_key in ("client_id","user_identity","approval_reason","approval_consequences"):
+            if not isinstance(claims.get(text_key),str):
+                raise ValueError("Invalid approval metadata in ticket")
+        if claims["operation"]=="remote_ssh_admin" and (not claims["client_id"] or not claims["user_identity"]):
+            raise ValueError("remote_ssh_admin requires requesting identity claims")
+        if not SHA256_RE.fullmatch(str(claims.get("command_digest",""))) or claims["command_digest"]!=command_digest(claims["operation"],claims["payload"]):
+            raise ValueError("Command digest mismatch")
+        if not SHA256_RE.fullmatch(str(claims.get("approval_digest",""))) or claims["approval_digest"]!=approval_digest_from_claims(claims):
+            raise ValueError("Approval digest mismatch")
+    else:
+        raise ValueError("Unsupported ticket version")
     now=int(time.time()) if now is None else now
     if type(claims["expires"]) is not int or not now<=claims["expires"]<=now+180:
         raise ValueError("Ticket expired or invalid")
@@ -105,9 +164,174 @@ def package_result(payload):
             return 4
         print(name+": "+("installed" if installed else "removed"))
     return 0
+def validate_remote_ssh_payload(payload):
+    if not isinstance(payload,dict):raise ValueError("Invalid remote SSH payload")
+    unknown=set(payload)-{"target","argv","privileged","timeout"}
+    if unknown or "target" not in payload or "argv" not in payload:
+        raise ValueError("Unsupported or incomplete remote SSH request")
+    target=payload["target"]
+    if not isinstance(target,str) or not TARGET_NAME_RE.fullmatch(target):
+        raise ValueError("Invalid remote SSH target name")
+    privileged=payload.get("privileged",True)
+    if not isinstance(privileged,bool):raise ValueError("Invalid privileged flag")
+    timeout=payload.get("timeout",30)
+    if type(timeout) is not int or not 1<=timeout<=110:raise ValueError("Invalid remote SSH timeout")
+    argv=payload["argv"]
+    if not isinstance(argv,list) or not 1<=len(argv)<=32:raise ValueError("Invalid remote SSH argv")
+    for arg in argv:
+        if not isinstance(arg,str) or not arg or len(arg)>512 or any(ord(ch)<32 or ord(ch)==127 for ch in arg):
+            raise ValueError("Invalid remote SSH argument")
+        if any(tok in arg for tok in SHELL_INJECTION_SUBSTRINGS):
+            raise ValueError("Forbidden shell metacharacter in remote SSH argument")
+    cmd=argv[0]
+    if ".." in cmd.split("/") or not (BARE_EXEC_RE.fullmatch(cmd) or ABS_EXEC_RE.fullmatch(cmd)):
+        raise ValueError("Invalid remote SSH command")
+    if cmd.rsplit("/",1)[-1].lower() in FORBIDDEN_REMOTE_EXECUTABLES:
+        raise ValueError("Forbidden shell or escalator in remote SSH command")
+    return payload
+
+def verify_pinned_host_key(host,port,known_hosts_file):
+    lookup=host if port==22 else f"[{host}]:{port}"
+    proc=subprocess.run(["/usr/bin/ssh-keygen","-F",lookup,"-f",str(known_hosts_file)],capture_output=True,text=True,env=ENV,timeout=5)
+    if proc.returncode!=0 or not proc.stdout.strip():
+        raise ValueError(f"Host key is not pinned in {known_hosts_file} for {lookup}")
+
+def load_remote_ssh_targets(path=REMOTE_SSH_TARGETS,*,enforce_root=True,verify_files=True):
+    cfg_path=protected(Path(path),private=False) if enforce_root else Path(path)
+    data=json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(data,dict) or data.get("version")!=1 or not isinstance(data.get("targets"),dict):
+        raise ValueError("Invalid remote SSH target configuration")
+    targets={}
+    for name,raw in data["targets"].items():
+        if not isinstance(name,str) or not TARGET_NAME_RE.fullmatch(name) or not isinstance(raw,dict):
+            raise ValueError("Invalid remote SSH target entry")
+        host=raw.get("host");remote_user=raw.get("remote_user");local_user=raw.get("local_user")
+        identity_file=raw.get("identity_file");known_hosts_file=raw.get("known_hosts_file")
+        port=raw.get("port",22);connect_timeout=raw.get("connect_timeout",10)
+        allow_privileged=raw.get("allow_privileged",True);allowed_commands=raw.get("allowed_commands")
+        if not isinstance(host,str) or not HOST_RE.fullmatch(host):raise ValueError(f"Invalid host for target {name}")
+        if not isinstance(remote_user,str) or not POSIX_USER_RE.fullmatch(remote_user):raise ValueError(f"Invalid remote_user for target {name}")
+        if not isinstance(local_user,str) or not POSIX_USER_RE.fullmatch(local_user):raise ValueError(f"Invalid local_user for target {name}")
+        if type(port) is not int or not 1<=port<=65535:raise ValueError(f"Invalid port for target {name}")
+        if type(connect_timeout) is not int or not 1<=connect_timeout<=30:raise ValueError(f"Invalid connect_timeout for target {name}")
+        if not isinstance(allow_privileged,bool):raise ValueError(f"Invalid allow_privileged for target {name}")
+        if not isinstance(identity_file,str) or not identity_file.startswith("/"):raise ValueError(f"Invalid identity_file for target {name}")
+        if not isinstance(known_hosts_file,str) or not known_hosts_file.startswith("/"):raise ValueError(f"Invalid known_hosts_file for target {name}")
+        if allowed_commands is not None and (not isinstance(allowed_commands,list) or not all(isinstance(c,str) and BARE_EXEC_RE.fullmatch(c) for c in allowed_commands)):
+            raise ValueError(f"Invalid allowed_commands for target {name}")
+        if verify_files:
+            try:local_uid=pwd.getpwnam(local_user).pw_uid
+            except KeyError as exc:raise ValueError(f"Configured local_user missing: {local_user}") from exc
+            try:id_st=Path(identity_file).lstat()
+            except OSError as exc:raise ValueError(f"SSH identity_file missing for target {name}") from exc
+            if not stat.S_ISREG(id_st.st_mode) or id_st.st_size<=0 or stat.S_IMODE(id_st.st_mode)&0o077 or id_st.st_uid not in (0,local_uid):
+                raise ValueError(f"Unsafe or mismatched SSH identity_file for target {name}")
+            try:kh_st=Path(known_hosts_file).lstat()
+            except OSError as exc:raise ValueError(f"SSH known_hosts_file missing for target {name}") from exc
+            if not stat.S_ISREG(kh_st.st_mode) or stat.S_IMODE(kh_st.st_mode)&0o022 or kh_st.st_uid not in (0,local_uid):
+                raise ValueError(f"Unsafe or mismatched known_hosts_file for target {name}")
+            verify_pinned_host_key(host,port,known_hosts_file)
+        targets[name]={
+            "name":name,"host":host,"port":port,"remote_user":remote_user,"local_user":local_user,
+            "identity_file":identity_file,"known_hosts_file":known_hosts_file,
+            "connect_timeout":connect_timeout,"allow_privileged":allow_privileged,
+            "allowed_commands":[c.lower() for c in allowed_commands] if allowed_commands else None,
+        }
+    return targets
+
+def redact_secrets(text,max_chars=32768):
+    if not text:return ""
+    cleaned=_PRIVATE_KEY_RE.sub("[REDACTED PRIVATE KEY]",text)
+    cleaned=_PAI_TOKEN_RE.sub("[REDACTED TOKEN]",cleaned)
+    cleaned=_BEARER_RE.sub(r"\1[REDACTED]",cleaned)
+    return cleaned[:max_chars]+"\n...[truncated]" if len(cleaned)>max_chars else cleaned
+
+def classify_ssh_failure(returncode,stderr):
+    if returncode==0:return ""
+    low=(stderr or "").lower()
+    if returncode==124:return "execution_timeout"
+    if returncode==255:
+        if any(m in low for m in ("host key verification failed","remote host identification has changed","no ed25519 host key is known","no ecdsa host key is known","no rsa host key is known","offending key")):
+            return "remote_ssh_host_key_failed"
+        if any(m in low for m in ("permission denied","authentication failed","too many authentication failures","load key")):
+            return "remote_ssh_auth_failed"
+        return "remote_ssh_network_failed"
+    if any(m in low for m in ("sudo: a password is required","sudo: a terminal is required","is not in the sudoers file","sudo: no askpass program")):
+        return "remote_ssh_sudo_denied"
+    return "remote_ssh_command_failed"
+
+def build_remote_ssh_argv(target_cfg,payload):
+    quoted=" ".join(shlex.quote(arg) for arg in payload["argv"])
+    remote_cmd=f"sudo -n -- {quoted}" if payload.get("privileged",True) else quoted
+    return [
+        "/usr/bin/ssh",
+        "-F","/dev/null",
+        "-o","BatchMode=yes",
+        "-o","IdentitiesOnly=yes",
+        "-o","PubkeyAuthentication=yes",
+        "-o","PasswordAuthentication=no",
+        "-o","KbdInteractiveAuthentication=no",
+        "-o","StrictHostKeyChecking=yes",
+        "-o","GlobalKnownHostsFile=/dev/null",
+        "-o",f"UserKnownHostsFile={target_cfg['known_hosts_file']}",
+        "-o","ForwardAgent=no",
+        "-o","ClearAllForwardings=yes",
+        "-o","PermitLocalCommand=no",
+        "-o","ProxyCommand=none",
+        "-o",f"ConnectTimeout={int(target_cfg.get('connect_timeout',10))}",
+        "-i",target_cfg["identity_file"],
+        "-p",str(int(target_cfg.get("port",22))),
+        "-l",target_cfg["remote_user"],
+        "--",target_cfg["host"],remote_cmd,
+    ]
+
+def remote_ssh_result(payload,*,targets_path=REMOTE_SSH_TARGETS,enforce_root=True,verify_files=True,runner=subprocess.run):
+    try:
+        validate_remote_ssh_payload(payload)
+    except ValueError as exc:
+        print(f"{exc}\n[CONEALE_FAILURE_REASON:remote_ssh_invalid_command]",file=sys.stderr)
+        return 2
+    try:
+        targets=load_remote_ssh_targets(targets_path,enforce_root=enforce_root,verify_files=verify_files)
+        target_name=payload["target"]
+        if target_name not in targets:
+            raise ValueError(f"Unknown remote SSH target: {target_name}")
+        target_cfg=targets[target_name]
+        if payload.get("privileged",True) and not target_cfg["allow_privileged"]:
+            raise ValueError(f"Privileged commands disabled for target {target_name}")
+        allowed=target_cfg.get("allowed_commands")
+        base=payload["argv"][0].rsplit("/",1)[-1].lower()
+        if allowed and base not in allowed:
+            raise ValueError(f"Command {base!r} is not allowlisted for target {target_name}")
+    except ValueError as exc:
+        msg=str(exc)
+        reason="remote_ssh_host_key_failed" if "Host key" in msg or "known_hosts" in msg else (
+            "remote_ssh_invalid_command" if "not allowlisted" in msg or "disabled for target" in msg else "remote_ssh_invalid_target"
+        )
+        print(f"{redact_secrets(msg)}\n[CONEALE_FAILURE_REASON:{reason}]",file=sys.stderr)
+        return 3
+    ssh_argv=build_remote_ssh_argv(target_cfg,payload)
+    cmd=["/usr/sbin/runuser","-u",target_cfg["local_user"],"--",*ssh_argv] if os.geteuid()==0 else ssh_argv
+    try:
+        proc=runner(cmd,stdin=subprocess.DEVNULL,capture_output=True,text=True,env=ENV,timeout=payload.get("timeout",30))
+    except subprocess.TimeoutExpired as exc:
+        if exc.stdout:sys.stdout.write(redact_secrets(exc.stdout if isinstance(exc.stdout,str) else exc.stdout.decode(errors="replace")))
+        if exc.stderr:sys.stderr.write(redact_secrets(exc.stderr if isinstance(exc.stderr,str) else exc.stderr.decode(errors="replace")))
+        print("[CONEALE_FAILURE_REASON:execution_timeout]",file=sys.stderr)
+        return 124
+    out=redact_secrets(proc.stdout or "")
+    err=redact_secrets(proc.stderr or "")
+    if out:sys.stdout.write(out)
+    if err:sys.stderr.write(err)
+    if proc.returncode:
+        reason=classify_ssh_failure(proc.returncode,err)
+        if reason:print(f"\n[CONEALE_FAILURE_REASON:{reason}]",file=sys.stderr)
+    return proc.returncode
+
 def execute_claims(claims):
     payload=claims["payload"]
     if claims["operation"]=="package_manage":return package_result(payload)
+    if claims["operation"]=="remote_ssh_admin":return remote_ssh_result(payload)
     if claims["operation"]!="admin_exec" or not isinstance(payload,dict) or set(payload)!={"argv","timeout"}:
         raise ValueError("Unsupported operation")
     a=payload["argv"];t=payload["timeout"]
