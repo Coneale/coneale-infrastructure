@@ -25,6 +25,8 @@ def test_owner_controls_release_copies_oauth_introspection_source_and_backs_it_u
     source = ROOT / "personal-ai-api/auth/oauth_introspection.py"
     assert source.is_file()
     assert "personal-ai-api/auth/oauth_introspection.py" in installer.split("api_files=(", 1)[1].split("\n)", 1)[0]
+    assert "personal-ai-api/routes/auth.py" in installer.split("api_files=(", 1)[1].split("\n)", 1)[0]
+    assert "pg-adapter.js" in installer.split("auth_files=(", 1)[1].split(")", 1)[0]
     assert 'for f in "${api_files[@]}"; do paths+=("$api/$f"); done' in installer
     assert "timeout=5.0" in source.read_text()
 

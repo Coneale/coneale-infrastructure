@@ -44,6 +44,18 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def canonical_owner_identity(user_identity: str | None) -> str:
+    """Map aliases of the configured platform owner to a single canonical owner."""
+    raw = (user_identity or "").strip()
+    oauth_owner = os.environ.get("PAI_OAUTH_OWNER_ID", "").strip()
+    owner_aliases = {"owner", "hermes-owner"}
+    if oauth_owner:
+        owner_aliases.add(oauth_owner)
+    if not raw or raw in owner_aliases:
+        return "owner"
+    return raw
+
+
 def canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -118,7 +130,11 @@ class SQLiteStore:
             );
             CREATE TABLE IF NOT EXISTS context_documents (
               document_id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
-              source TEXT NOT NULL, updated_at TEXT NOT NULL
+              source TEXT NOT NULL, updated_at TEXT NOT NULL,
+              owner_identity TEXT NOT NULL DEFAULT 'owner',
+              origin_client_id TEXT NOT NULL DEFAULT '',
+              visibility TEXT NOT NULL DEFAULT 'owner_shared',
+              project TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS task_logs (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -222,6 +238,46 @@ class SQLiteStore:
             db.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idempotency "
                 "ON tasks(client_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
+            doc_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(context_documents)").fetchall()
+            }
+            for column, definition in [
+                ("owner_identity", "TEXT NOT NULL DEFAULT 'owner'"),
+                ("origin_client_id", "TEXT NOT NULL DEFAULT ''"),
+                ("visibility", "TEXT NOT NULL DEFAULT 'owner_shared'"),
+                ("project", "TEXT NOT NULL DEFAULT ''"),
+            ]:
+                if column not in doc_columns:
+                    try:
+                        db.execute(f"ALTER TABLE context_documents ADD COLUMN {column} {definition}")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
+            # Backfill legacy rows preserving provenance and keeping existing workflows private.
+            db.execute(
+                """UPDATE context_documents
+                   SET origin_client_id = substr(source, 10),
+                       visibility = 'client_private',
+                       owner_identity = 'owner'
+                   WHERE document_id LIKE 'workflow_%'
+                     AND source LIKE 'workflow:%'
+                     AND origin_client_id = ''"""
+            )
+            db.execute(
+                """UPDATE context_documents
+                   SET origin_client_id = CASE
+                         WHEN instr(substr(source, 16), ':') > 0
+                           THEN substr(source, 16, instr(substr(source, 16), ':') - 1)
+                         ELSE ''
+                       END,
+                       owner_identity = 'owner',
+                       visibility = 'owner_shared'
+                   WHERE source LIKE 'external-brain:%'
+                     AND origin_client_id = ''"""
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_context_owner_vis ON context_documents(owner_identity, visibility)"
             )
         if self.path != ":memory:" and os.path.exists(self.path):
             os.chmod(self.path, 0o600)
@@ -1096,33 +1152,116 @@ class SQLiteStore:
             ).fetchall()
         return [dict(r) | {"details": json.loads(r["details_json"])} for r in rows]
 
-    def add_document(self, title: str, body: str, source: str = "manual") -> str:
-        doc_id = (
-            "doc_"
-            + hashlib.sha256((source + "\\0" + title).encode("utf-8")).hexdigest()[:16]
-        )
-        with self.connect() as db:
+    def add_document(
+        self,
+        title: str,
+        body: str,
+        source: str = "manual",
+        *,
+        owner_identity: str = "owner",
+        origin_client_id: str = "",
+        visibility: str = "owner_shared",
+        project: str = "",
+    ) -> str:
+        if visibility not in {"owner_shared", "project_shared", "client_private", "restricted"}:
+            raise ValueError("Unsupported context document visibility")
+        canon_owner = canonical_owner_identity(owner_identity)
+        hash_key = source + "\0" + title
+        if visibility == "client_private" and not source.startswith("external-brain:"):
+            hash_key += "\0" + origin_client_id
+        if canon_owner != "owner":
+            hash_key += "\0" + canon_owner
+        doc_id = "doc_" + hashlib.sha256(hash_key.encode("utf-8")).hexdigest()[:16]
+        now = utcnow()
+        with self._lock, self.connect() as db:
+            existing = db.execute(
+                "SELECT owner_identity, origin_client_id, visibility FROM context_documents WHERE document_id=?",
+                (doc_id,),
+            ).fetchone()
+            if existing is not None:
+                if existing["owner_identity"] != canon_owner or (
+                    existing["visibility"] == "client_private"
+                    and existing["origin_client_id"] != origin_client_id
+                ):
+                    raise PermissionError("Cannot overwrite another owner or private client record")
             db.execute(
-                "INSERT INTO context_documents VALUES(?,?,?,?,?) ON CONFLICT(document_id) DO UPDATE SET "
-                "title=excluded.title,body=excluded.body,source=excluded.source,updated_at=excluded.updated_at",
-                (doc_id, title, body, source, utcnow()),
+                """INSERT INTO context_documents(
+                     document_id,title,body,source,updated_at,
+                     owner_identity,origin_client_id,visibility,project
+                   ) VALUES(?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(document_id) DO UPDATE SET
+                     title=excluded.title,body=excluded.body,source=excluded.source,
+                     updated_at=excluded.updated_at,owner_identity=excluded.owner_identity,
+                     origin_client_id=excluded.origin_client_id,
+                     visibility=excluded.visibility,project=excluded.project""",
+                (doc_id, title, body, source, now, canon_owner, origin_client_id, visibility, project or ""),
             )
         return doc_id
 
-    def get_document(self, document_id: str, offset: int = 0, limit: int = 12000) -> dict | None:
+    def get_document(
+        self,
+        document_id: str,
+        offset: int = 0,
+        limit: int = 12000,
+        *,
+        client_id: str | None = None,
+        user_identity: str | None = None,
+        is_admin: bool = False,
+    ) -> dict | None:
         with self.connect() as db:
             row = db.execute(
-                "SELECT document_id,title,source,updated_at,length(body) AS total_chars,"
+                "SELECT document_id,title,source,updated_at,owner_identity,origin_client_id,"
+                "visibility,project,length(body) AS total_chars,"
                 "substr(body,?,?) AS body FROM context_documents WHERE document_id=?",
                 (offset + 1, limit, document_id),
             ).fetchone()
         if row is None:
             return None
+        if client_id is not None or user_identity is not None:
+            canon_owner = canonical_owner_identity(user_identity)
+            if row["owner_identity"] != canon_owner:
+                return None
+            vis = row["visibility"]
+            if vis == "restricted" and not is_admin:
+                return None
+            if vis == "client_private" and row["origin_client_id"] != (client_id or ""):
+                return None
         result = dict(row)
         result["offset"] = offset
         end = offset + len(result["body"])
         result["next_offset"] = end if end < result["total_chars"] else None
         return result
+
+    def delete_document(
+        self,
+        document_id: str,
+        *,
+        client_id: str,
+        user_identity: str,
+        client_type: str = "",
+        is_admin: bool = False,
+    ) -> bool:
+        canon_owner = canonical_owner_identity(user_identity)
+        with self._lock, self.connect() as db:
+            row = db.execute(
+                "SELECT owner_identity, origin_client_id, visibility, source FROM context_documents WHERE document_id=?",
+                (document_id,),
+            ).fetchone()
+            if row is None or row["owner_identity"] != canon_owner:
+                return False
+            vis = row["visibility"]
+            if vis == "restricted" and not is_admin:
+                raise PermissionError("Restricted document requires admin scope")
+            if vis == "client_private" and row["origin_client_id"] != client_id:
+                raise PermissionError("Private document belongs to another client")
+            src = row["source"] or ""
+            if client_type == "external-brain" and not (
+                src.startswith("external-brain:")
+                or (src.startswith(("workflow:", "workflow-shared:")) and (vis == "workflow_shared" or row["origin_client_id"] == client_id))
+            ):
+                raise PermissionError("External clients may delete only remembered memory or owned workflow records")
+            db.execute("DELETE FROM context_documents WHERE document_id=?", (document_id,))
+        return True
 
     def save_workflow(
         self,
@@ -1131,7 +1270,7 @@ class SQLiteStore:
         workflow_id: str,
         record: dict[str, Any],
     ) -> dict[str, Any]:
-        """Create or revision-checkpoint a workflow in the caller's namespace.
+        """Create or revision-checkpoint a client-private or owner-shared workflow.
 
         The caller supplies the revision it last read (zero for a new workflow).
         A compare-and-swap update prevents concurrent continuations from silently
@@ -1146,6 +1285,7 @@ class SQLiteStore:
             "objective", "status", "completed", "pending", "next_action",
             "references", "artifact_refs", "task_ids", "dependencies",
             "repositories", "acceptance", "evidence", "blockers", "revision",
+            "visibility",
         }
         if set(record) - allowed_fields:
             raise ValueError("workflow record contains unsupported fields")
@@ -1154,10 +1294,11 @@ class SQLiteStore:
             "failed", "rejected", "expired", "cancelled",
         }:
             raise ValueError("workflow status is invalid")
+        req_vis = record.get("visibility", "client_private")
+        if req_vis not in {"client_private", "owner_shared"}:
+            raise ValueError("workflow visibility must be client_private or owner_shared")
         for key, value in record.items():
-            if key == "revision":
-                continue
-            if key == "status":
+            if key in {"revision", "status", "visibility"}:
                 continue
             if isinstance(value, str):
                 if len(value) > 2000:
@@ -1166,23 +1307,33 @@ class SQLiteStore:
                 if len(value) > 50 or any(not isinstance(item, str) or len(item) > 1000 for item in value):
                     raise ValueError("workflow list fields accept at most 50 strings of 1 KB each")
             else:
-                raise ValueError("workflow fields must be strings, string lists, status, or revision")
+                raise ValueError("workflow fields must be strings, string lists, status, visibility, or revision")
         if record["revision"] < 0:
             raise ValueError("workflow revision cannot be negative")
         body = canonical_json(record)
         if len(body.encode("utf-8")) > 64_000:
             raise ValueError("workflow checkpoint exceeds the 64 KB limit")
 
-        namespace = hashlib.sha256(
-            (client_id + "\0" + user_identity + "\0" + workflow_id).encode("utf-8")
-        ).hexdigest()
+        canon_owner = canonical_owner_identity(user_identity)
+        if req_vis == "owner_shared":
+            namespace = hashlib.sha256(
+                ("shared\0" + canon_owner + "\0" + workflow_id).encode("utf-8")
+            ).hexdigest()
+            source = "workflow-shared:" + client_id
+            db_vis = "workflow_shared"
+        else:
+            namespace = hashlib.sha256(
+                (client_id + "\0" + canon_owner + "\0" + workflow_id).encode("utf-8")
+            ).hexdigest()
+            source = "workflow:" + client_id
+            db_vis = "client_private"
         document_id = "workflow_" + namespace
-        source = "workflow:" + client_id
         now = utcnow()
         with self._lock, self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT body FROM context_documents WHERE document_id=?", (document_id,)
+                "SELECT body, owner_identity, origin_client_id, visibility FROM context_documents WHERE document_id=?",
+                (document_id,),
             ).fetchone()
             if row is None:
                 if record["revision"] != 0:
@@ -1190,27 +1341,40 @@ class SQLiteStore:
                     raise ValueError("workflow revision conflict")
                 next_revision = 1
                 title = "Workflow " + workflow_id
-                saved = {**record, "revision": next_revision}
+                saved = {**record, "visibility": req_vis, "revision": next_revision}
                 db.execute(
-                    "INSERT INTO context_documents VALUES(?,?,?,?,?)",
-                    (document_id, title, canonical_json(saved), source, now),
+                    """INSERT INTO context_documents(
+                         document_id,title,body,source,updated_at,
+                         owner_identity,origin_client_id,visibility,project
+                       ) VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (document_id, title, canonical_json(saved), source, now, canon_owner, client_id, db_vis, ""),
                 )
             else:
+                if row["owner_identity"] != canon_owner or (
+                    row["visibility"] == "client_private" and row["origin_client_id"] != client_id
+                ):
+                    db.rollback()
+                    raise PermissionError("Workflow belongs to another owner or private client")
                 current = json.loads(row["body"])
                 if current.get("revision") != record["revision"]:
                     db.rollback()
                     raise ValueError("workflow revision conflict")
                 next_revision = record["revision"] + 1
-                saved = {**record, "revision": next_revision}
+                saved = {**record, "visibility": req_vis, "revision": next_revision}
                 db.execute(
-                    "UPDATE context_documents SET body=?,updated_at=? WHERE document_id=?",
-                    (canonical_json(saved), now, document_id),
+                    """UPDATE context_documents
+                       SET body=?, source=?, origin_client_id=?, updated_at=?
+                       WHERE document_id=?""",
+                    (canonical_json(saved), source, client_id, now, document_id),
                 )
             db.commit()
         return {
             "document_id": document_id,
             "workflow_id": workflow_id,
             "revision": next_revision,
+            "visibility": req_vis,
+            "origin_client_id": client_id,
+            "owner_identity": canon_owner,
             "updated_at": now,
         }
 
@@ -1220,45 +1384,156 @@ class SQLiteStore:
         if not all(isinstance(v, str) and v and len(v) <= 256 for v in
                    (client_id, user_identity, workflow_id)):
             raise ValueError("workflow identity fields must be non-empty strings of at most 256 characters")
-        namespace = hashlib.sha256(
-            (client_id + "\0" + user_identity + "\0" + workflow_id).encode("utf-8")
+        canon_owner = canonical_owner_identity(user_identity)
+        private_ns = hashlib.sha256(
+            (client_id + "\0" + canon_owner + "\0" + workflow_id).encode("utf-8")
+        ).hexdigest()
+        shared_ns = hashlib.sha256(
+            ("shared\0" + canon_owner + "\0" + workflow_id).encode("utf-8")
         ).hexdigest()
         with self.connect() as db:
             row = db.execute(
-                "SELECT document_id,body,updated_at FROM context_documents WHERE document_id=? AND source=?",
-                ("workflow_" + namespace, "workflow:" + client_id),
+                """SELECT document_id,body,updated_at,owner_identity,origin_client_id,visibility
+                   FROM context_documents
+                   WHERE document_id=? AND owner_identity=? AND visibility='client_private' AND origin_client_id=?""",
+                ("workflow_" + private_ns, canon_owner, client_id),
             ).fetchone()
+            if row is None:
+                row = db.execute(
+                    """SELECT document_id,body,updated_at,owner_identity,origin_client_id,visibility
+                       FROM context_documents
+                       WHERE document_id=? AND owner_identity=? AND visibility='workflow_shared'""",
+                    ("workflow_" + shared_ns, canon_owner),
+                ).fetchone()
         if row is None:
             return None
         return {
             "document_id": row["document_id"],
             "workflow_id": workflow_id,
             "record": json.loads(row["body"]),
+            "visibility": "owner_shared" if row["visibility"] == "workflow_shared" else "client_private",
+            "origin_client_id": row["origin_client_id"],
+            "owner_identity": row["owner_identity"],
             "updated_at": row["updated_at"],
         }
 
-    def query_context(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+    def list_workflows(
+        self, client_id: str, user_identity: str, limit: int = 12
+    ) -> list[dict[str, Any]]:
+        canon_owner = canonical_owner_identity(user_identity)
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT document_id,title,body,updated_at,origin_client_id,visibility
+                   FROM context_documents
+                   WHERE document_id LIKE 'workflow_%'
+                     AND owner_identity=?
+                     AND (visibility='workflow_shared' OR (visibility='client_private' AND origin_client_id=?))
+                   ORDER BY updated_at DESC LIMIT ?""",
+                (canon_owner, client_id, max(1, min(limit, 50))),
+            ).fetchall()
+        out = []
+        for r in rows:
+            rec = json.loads(r["body"])
+            wf_id = r["title"][len("Workflow "):] if r["title"].startswith("Workflow ") else r["document_id"]
+            out.append({
+                "workflow_id": wf_id,
+                "document_id": r["document_id"],
+                "objective": rec.get("objective", ""),
+                "status": rec.get("status", "unknown"),
+                "revision": rec.get("revision", 0),
+                "visibility": "owner_shared" if r["visibility"] == "workflow_shared" else "client_private",
+                "origin_client_id": r["origin_client_id"],
+                "updated_at": r["updated_at"],
+            })
+        return out
+
+    def delete_workflow(self, client_id: str, user_identity: str, workflow_id: str) -> bool:
+        canon_owner = canonical_owner_identity(user_identity)
+        private_ns = hashlib.sha256(
+            (client_id + "\0" + canon_owner + "\0" + workflow_id).encode("utf-8")
+        ).hexdigest()
+        shared_ns = hashlib.sha256(
+            ("shared\0" + canon_owner + "\0" + workflow_id).encode("utf-8")
+        ).hexdigest()
+        with self._lock, self.connect() as db:
+            cur = db.execute(
+                """DELETE FROM context_documents
+                   WHERE owner_identity=? AND (
+                     (document_id=? AND visibility='client_private' AND origin_client_id=?)
+                     OR (document_id=? AND visibility='workflow_shared')
+                   )""",
+                (canon_owner, "workflow_" + private_ns, client_id, "workflow_" + shared_ns),
+            )
+            return cur.rowcount > 0
+
+    def query_context(
+        self,
+        query: str,
+        limit: int = 10,
+        *,
+        client_id: str | None = None,
+        user_identity: str | None = None,
+        is_admin: bool = False,
+        project: str | None = None,
+    ) -> list[dict[str, Any]]:
         import re
         stop = {"the","and","for","with","from","this","that","what","how","can","you","your","my","please","is","of","to","in","a","an","it","on","our","do"}
         terms = list(dict.fromkeys(t for t in re.findall(r"[\w-]+",query.lower()) if len(t)>1 and t not in stop))[:24]
         if not terms:
             return []
-        # Rank title hits and distinct matching terms before recency. instr treats
-        # wildcard characters literally rather than turning them into SQL patterns.
-        scores = " + ".join(["(CASE WHEN instr(lower(title),?)>0 THEN 4 ELSE 0 END + CASE WHEN instr(lower(body),?)>0 THEN 1 ELSE 0 END)" for _ in terms])
-        params = [t for t in terms for _ in range(2)]
+        # Rank title hits, project hits, and distinct matching terms before recency.
+        scores = " + ".join([
+            "(CASE WHEN instr(lower(title),?)>0 THEN 4 ELSE 0 END "
+            "+ CASE WHEN instr(lower(project),?)>0 THEN 2 ELSE 0 END "
+            "+ CASE WHEN instr(lower(body),?)>0 THEN 1 ELSE 0 END)"
+            for _ in terms
+        ])
+        params: list[Any] = [t for t in terms for _ in range(3)]
+        where_parts = [
+            "source NOT LIKE 'workflow:%'",
+            "source NOT LIKE 'workflow-shared:%'",
+            "document_id NOT LIKE 'workflow_%'",
+            "relevance>0",
+        ]
+        if client_id is not None or user_identity is not None:
+            canon_owner = canonical_owner_identity(user_identity)
+            where_parts.append("owner_identity=?")
+            params.append(canon_owner)
+            if is_admin:
+                where_parts.append(
+                    "(visibility IN ('owner_shared','project_shared','restricted') "
+                    "OR (visibility='client_private' AND origin_client_id=?))"
+                )
+            else:
+                where_parts.append(
+                    "(visibility IN ('owner_shared','project_shared') "
+                    "OR (visibility='client_private' AND origin_client_id=?))"
+                )
+            params.append(client_id or "")
+        else:
+            where_parts.append("visibility IN ('owner_shared','project_shared')")
+        if project:
+            where_parts.append("project=?")
+            params.append(project)
         with self.connect() as db:
             rows = db.execute(
                 f"""SELECT document_id,title,substr(body,1,600) AS snippet,source,updated_at,
+                    owner_identity,origin_client_id,visibility,project,
                     ({scores}) AS relevance FROM context_documents
-                    WHERE source NOT LIKE 'workflow:%' AND relevance>0
+                    WHERE {' AND '.join(where_parts)}
                     ORDER BY relevance DESC,updated_at DESC,document_id LIMIT ?""",
                 (*params,max(1,min(limit,6))),
             ).fetchall()
         out = []
         now_ts = datetime.now(timezone.utc).timestamp()
         for r in rows:
-            item = {k: r[k] for k in ("document_id", "title", "snippet", "source", "updated_at")}
+            item = {
+                k: r[k]
+                for k in (
+                    "document_id", "title", "snippet", "source", "updated_at",
+                    "owner_identity", "origin_client_id", "visibility", "project",
+                )
+            }
             try:
                 age = max(0, int(now_ts - datetime.fromisoformat(r["updated_at"]).timestamp()))
             except ValueError:

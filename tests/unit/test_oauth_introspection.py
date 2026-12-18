@@ -72,3 +72,49 @@ class _Response:
     def __enter__(self): return self
     def __exit__(self, *_args): return False
     def read(self, size=-1): return self.data[:size]
+
+
+def test_introspection_cache_and_internal_invalidation(monkeypatch):
+    from fastapi.testclient import TestClient
+    from personal_ai_api.server.app import app
+
+    setup_env(monkeypatch)
+    monkeypatch.setenv("PAI_OAUTH_CACHE_SECONDS", "15")
+    monkeypatch.setenv("PAI_OAUTH_CACHE_FORCE", "1")
+    oauth.clear_introspection_cache()
+    calls = 0
+
+    def fake_urlopen(req, timeout):
+        nonlocal calls
+        calls += 1
+        claims = {
+            "active": True,
+            "iss": "https://relay-gcp.bchbenjamin.in/pi",
+            "aud": ["https://relay-gcp.bchbenjamin.in/pi/mcp/mcp"],
+            "sub": "owner-fixture",
+            "client_id": "https://chatgpt.com/oauth/client.json",
+            "scope": "context:read",
+            "exp": int(time.time()) + 60,
+        }
+        return _Response(claims)
+
+    monkeypatch.setattr(oauth, "urlopen", fake_urlopen)
+    try:
+        tok = "cached-opaque-token-01234567890123456789"
+        first = oauth.introspect_oauth_token(tok)
+        second = oauth.introspect_oauth_token(tok)
+        assert first == second
+        assert calls == 1
+
+        with TestClient(app) as client:
+            assert client.post("/v1/auth/internal/cache-invalidate").status_code == 401
+            bad = base64.b64encode(b"pai-resource-server:wrong").decode()
+            assert client.post("/v1/auth/internal/cache-invalidate", headers={"Authorization": f"Basic {bad}"}).status_code == 401
+            good = base64.b64encode(b"pai-resource-server:fixture-secret").decode()
+            ok = client.post("/v1/auth/internal/cache-invalidate", headers={"Authorization": f"Basic {good}"})
+            assert ok.status_code == 200
+
+        oauth.introspect_oauth_token(tok)
+        assert calls == 2
+    finally:
+        oauth.clear_introspection_cache()

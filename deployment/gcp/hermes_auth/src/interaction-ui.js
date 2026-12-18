@@ -120,10 +120,16 @@ main:not(.login-layout) input:focus,main:not(.login-layout) select:focus{border-
 @media(max-width:700px){.integration-row{grid-template-columns:36px minmax(0,1fr);gap:10px}.integration-row>details,.integration-row>form{grid-column:1/-1}.integration-connect form{grid-template-columns:1fr}.integration-connect input,.integration-connect button{grid-column:1;width:100%}.integration-tools li{grid-template-columns:minmax(0,1fr) auto}.integration-tools li>div{grid-column:1/-1}.integration-tools li>label{font-size:13px}.integration-tool-grants,.integration-client-row{grid-template-columns:1fr}}
 @media(max-width:700px){.integration-auth-fallback form{grid-template-columns:1fr}.integration-auth-fallback button{width:100%}}
 :root[data-theme="light"]{color-scheme:light;--canvas:#f5f6f8;--card:#ffffff;--raised:#eef0f3;--floating:#e5e8ec;--white:#151a21;--muted:#58616c;--border:rgba(21,26,33,.17);--accent:#0075ff}
+@media(prefers-color-scheme:light){:root:not([data-theme="dark"]){color-scheme:light;--canvas:#f5f6f8;--card:#ffffff;--raised:#eef0f3;--floating:#e5e8ec;--white:#151a21;--muted:#58616c;--border:rgba(21,26,33,.17);--accent:#0075ff}}
 .theme-toggle{width:auto;min-height:40px;padding:8px 12px;margin:8px 0;border:1px solid var(--border);background:transparent;color:var(--white)}
 main:has([data-theme-toggle]){overflow-wrap:anywhere}
 main:has([data-theme-toggle]) :focus-visible{outline:2px solid var(--accent);outline-offset:3px}
-main:has([data-theme-toggle]) button.primary{color:#000}
+main:has([data-theme-toggle]) button.primary{color:#ffffff;background:#0068df}
+.consent-controls{display:grid;gap:10px;padding:12px 0;margin-bottom:8px;border-bottom:1px solid var(--border)}
+.consent-control-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.consent-control-buttons{display:flex;flex-wrap:wrap;gap:8px}
+.consent-control-buttons button{width:auto;min-height:40px;padding:8px 12px;font-size:13px}
+@media(max-width:640px){.consent-control-buttons{width:100%}.consent-control-buttons button{flex:1 1 auto}}
 nav[aria-label="Administration"] a[aria-current]{box-shadow:inset 0 -2px var(--accent)}
 .admin-feedback{padding:12px 16px;background:var(--card);border-radius:10px;color:var(--white)}
 .admin-feedback[role=alert]{border-inline-start:4px solid currentColor}
@@ -192,6 +198,13 @@ button[aria-busy=true]{cursor:progress;opacity:.8}
 @media(prefers-reduced-motion:no-preference){.login-layout .identity{animation:login-enter 360ms var(--ease-out) both}.login-layout .panel{animation:login-enter 400ms var(--ease-out) 35ms both}.login-layout footer{animation:login-enter 300ms var(--ease-out) 75ms both}}
 @media(prefers-reduced-motion:reduce){.login-layout *{animation:none!important;transition:none!important}.login-layout button.primary:active:not(:disabled){transform:none}}
 
+:root[data-theme="light"] .login-layout .panel{background:#ffffff;border-color:rgba(21,26,33,.17);box-shadow:0 24px 64px rgba(21,26,33,.08)}
+:root[data-theme="light"] .login-layout .mark{background:linear-gradient(145deg,#ffffff,#eef0f3);border-color:rgba(21,26,33,.17);color:var(--white);box-shadow:none}
+:root[data-theme="light"] .login-layout .eyebrow,:root[data-theme="light"] .login-layout .status,:root[data-theme="light"] .login-layout footer{color:var(--muted)}
+:root[data-theme="light"] .login-layout input,:root[data-theme="light"] .login-layout select,:root[data-theme="light"] .login-layout .method-options{background:var(--raised);border-color:rgba(21,26,33,.17);color:var(--white)}
+:root[data-theme="light"] .login-layout .method-options:before{background:#ffffff;box-shadow:0 1px 3px rgba(21,26,33,.12)}
+:root[data-theme="light"] .login-layout .method-options label:has(input:checked){color:var(--white)}
+:root[data-theme="light"] .login-layout .error{background:var(--raised);border-left-color:var(--accent)}
 `;
 const SCRIPT = `
 const themeButton=document.querySelector('[data-theme-toggle]');
@@ -203,6 +216,33 @@ if(themeButton){
  apply(stored==='light'||stored==='dark'?stored:systemLight.matches?'light':'dark');
  systemLight.addEventListener('change',event=>{if(!stored)apply(event.matches?'light':'dark');});
  themeButton.addEventListener('click',()=>{const next=document.documentElement.dataset.theme==='light'?'dark':'light';stored=next;try{localStorage.setItem(key,next);}catch{}apply(next);});
+}
+const consentForm=document.querySelector('form[data-consent-form]');
+if(consentForm){
+ const boxes=[...consentForm.querySelectorAll('input[type="checkbox"][name^="allow:"]:not(:disabled)')];
+ const master=consentForm.querySelector('[data-consent-select-all]');
+ const count=consentForm.querySelector('#consent-selection-count');
+ const required=Number(count?.dataset.requiredCount||0);
+ const selectBtn=consentForm.querySelector('[data-consent-action="select-all"]');
+ const deselectBtn=consentForm.querySelector('[data-consent-action="deselect-all"]');
+ const syncConsent=()=>{
+  const selected=boxes.filter(b=>b.checked).length;
+  const total=boxes.length;
+  if(master){
+   master.checked=total>0&&selected===total;
+   master.indeterminate=selected>0&&selected<total;
+   master.setAttribute('aria-checked',master.indeterminate?'mixed':String(master.checked));
+  }
+  if(count){
+   const reqSuffix=required>0?' · '+required+' required ('+(selected+required)+' of '+(total+required)+' active)':'';
+   count.textContent=selected+' of '+total+' optional selected'+reqSuffix;
+  }
+ };
+ master?.addEventListener('change',()=>{const target=master.checked;for(const box of boxes)box.checked=target;syncConsent();});
+ selectBtn?.addEventListener('click',()=>{for(const box of boxes)box.checked=true;syncConsent();});
+ deselectBtn?.addEventListener('click',()=>{for(const box of boxes)box.checked=false;syncConsent();});
+ for(const box of boxes)box.addEventListener('change',syncConsent);
+ syncConsent();
 }
 const adminNav=document.querySelector('nav[aria-label="Administration"]');
 if(adminNav){
@@ -325,7 +365,9 @@ const LABELS = {
 export function loginBody(uid, error='') {
   return `<div class="panel">${error ? '<p class="error" role="alert">'+escapeHtml(error)+'</p>' : ''}<form data-login method="post" action="/pi/auth/interaction/${encodeURIComponent(uid)}/login"><input type="hidden" name="csrf" value="{{CSRF}}"><fieldset class="field method-field"><legend>Sign-in method</legend><div class="method-options"><label><input type="radio" name="method" value="totp" checked><span>Authenticator</span></label><label><input type="radio" name="method" value="password"><span>Password</span></label></div></fieldset><div class="field" id="email-field"><label for="email">Email</label><input id="email" name="email" type="email" autocomplete="username" placeholder="Owner email"></div><div class="field"><label id="credential-label" for="credential">Password or authenticator code</label><input id="credential" name="credential" type="password" autocomplete="current-password" required maxlength="1024"></div><button class="primary" type="submit" data-pending="Signing in…">Continue</button><p id="status" class="status" role="status"></p></form></div><footer>Private owner access · Credentials stay with Coneale.</footer>`;
 }
-export function consentBody(uid, client, scopes, {clientId='', implicitRefresh=false}={}) {
+export function consentBody(uid, client, scopes, {clientId='', implicitRefresh=false, defaultDuration=7776000}={}) {
+  const optionalScopes=scopes.filter(scope=>scope!=='openid');
+  const requiredCount=scopes.length-optionalScopes.length;
   const items=scopes.map(scope=>{
     const [title,desc]=LABELS[scope]||[scope,''];
     const mandatory=scope==='openid';
@@ -333,7 +375,10 @@ export function consentBody(uid, client, scopes, {clientId='', implicitRefresh=f
   }).join('');
   const action='/pi/auth/interaction/'+encodeURIComponent(uid);
   const persist=implicitRefresh?'<div class="field"><label class="permission-check"><input type="checkbox" name="implicit_refresh" value="yes"><span><strong>Keep this ChatGPT connection signed in</strong><small>Allow refresh tokens until the chosen grant expiry, even when the application omits offline_access.</small></span></label></div>':'';
-  return `<p><strong class="client">${escapeHtml(client)}</strong> requests access.</p><p>Application identity: <code>${escapeHtml(clientId)}</code></p><div class="panel"><h2>Choose permissions</h2><form method="post" action="${action}/consent"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="consent_version" value="1"><ul class="permissions">${items}</ul><div class="notice">Only selected permissions will be granted. Terminal access permits broad device access and can reach files and applications; grant it only to trusted clients. Sensitive operations still require separate owner approval. Reauthorization replaces the prior grant for this browser session. Review other existing grants in the session manager.</div>${persist}<div class="field"><label for="duration">Access validity</label><select id="duration" name="duration"><option value="3600" selected>1 hour</option><option value="86400">1 day</option><option value="604800">7 days</option><option value="2592000">30 days</option><option value="7776000">90 days</option></select></div><button class="primary" type="submit" data-pending="Authorizing…">Allow access</button></form><div class="actions"><form method="post" action="${action}/deny"><input type="hidden" name="csrf" value="{{CSRF}}"><button class="secondary" type="submit" data-pending="Cancelling…">Cancel</button></form></div><p id="status" class="status" role="status"></p></div><footer>After approval, you will return to the requesting application.</footer>`;
+  const countText=`0 of ${optionalScopes.length} optional selected`+(requiredCount>0?` · ${requiredCount} required (${requiredCount} of ${scopes.length} active)`:'');
+  const controls=optionalScopes.length>0?`<div class="consent-controls"><div class="consent-control-bar"><label class="permission-check"><input type="checkbox" data-consent-select-all aria-controls="consent-permissions"><span><strong>Select all optional permissions</strong><small>Selects only permissions requested by this client.</small></span></label><div class="consent-control-buttons" role="group" aria-label="Permission selection shortcuts"><button type="button" class="secondary" data-consent-action="select-all">Select all</button><button type="button" class="secondary" data-consent-action="deselect-all">Deselect all</button></div></div><p class="selection-count" id="consent-selection-count" role="status" aria-live="polite" data-required-count="${requiredCount}">${escapeHtml(countText)}</p></div>`:'';
+  const durationOpts=[[3600,'1 hour'],[86400,'1 day'],[604800,'7 days'],[2592000,'30 days'],[7776000,'90 days']].map(([sec,label])=>`<option value="${sec}"${Number(defaultDuration)===sec?' selected':''}>${label}</option>`).join('');
+  return `<p><strong class="client">${escapeHtml(client)}</strong> requests access.</p><p>Application identity: <code>${escapeHtml(clientId)}</code></p><div class="panel"><h2>Choose permissions</h2><form data-consent-form method="post" action="${action}/consent"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="consent_version" value="1">${controls}<ul class="permissions" id="consent-permissions">${items}</ul><div class="notice">Only selected permissions will be granted. Terminal access permits broad device access and can reach files and applications; grant it only to trusted clients. Sensitive operations still require separate owner approval. Reauthorization replaces the prior grant for this browser session. Review other existing grants in the session manager.</div>${persist}<div class="field"><label for="duration">Access validity</label><select id="duration" name="duration">${durationOpts}</select></div><button class="primary" type="submit" data-pending="Authorizing…">Allow access</button></form><div class="actions"><form method="post" action="${action}/deny"><input type="hidden" name="csrf" value="{{CSRF}}"><button class="secondary" type="submit" data-pending="Cancelling…">Cancel</button></form></div><p id="status" class="status" role="status"></p></div><footer>After approval, you will return to the requesting application.</footer>`;
 }
 export function renderInteraction({title,subtitle,body,csrf='',clientId=''}) {
   const nonce=randomBytes(18).toString('base64');
@@ -346,5 +391,5 @@ export function renderInteraction({title,subtitle,body,csrf='',clientId=''}) {
   const wrappedBody=owner&&!body.includes('class="console-shell"')&&body.includes('</nav>')
     ? '<div class="console-shell">'+body.replace('</nav>','</nav><div class="console-main">')+'</div></div>'
     : body;
-  return {policy,html:`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)} · Coneale</title><style nonce="${nonce}">${CSS}</style></head><body><main${body.includes('form data-login')?' class="login-layout"':''}><header class="identity"><div class="brand"><span class="mark" aria-hidden="true">C</span>Coneale</div><p class="eyebrow">Private identity</p><h1>${escapeHtml(title)}${subtitle?'<span>'+escapeHtml(subtitle)+'</span>':''}</h1>${owner?'<button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false">Switch to light theme</button>':''}</header>${wrappedBody.replaceAll('{{CSRF}}',escapeHtml(csrf))}</main><script nonce="${nonce}">${SCRIPT}</script></body></html>`};
+  return {policy,html:`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)} · Coneale</title><style nonce="${nonce}">${CSS}</style></head><body><main${body.includes('form data-login')?' class="login-layout"':''}><header class="identity"><div class="brand"><span class="mark" aria-hidden="true">C</span>Coneale</div><p class="eyebrow">Private identity</p><h1>${escapeHtml(title)}${subtitle?'<span>'+escapeHtml(subtitle)+'</span>':''}</h1><button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false">Switch to light theme</button></header>${wrappedBody.replaceAll('{{CSRF}}',escapeHtml(csrf))}</main><script nonce="${nonce}">${SCRIPT}</script></body></html>`};
 }

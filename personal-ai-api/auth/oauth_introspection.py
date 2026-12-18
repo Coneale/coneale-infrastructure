@@ -12,12 +12,27 @@ import json
 import os
 import time
 import hashlib
+import os
+import threading
+import time
 from urllib.parse import quote
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
 from control_plane.authorization.scopes import EXTERNAL_BRAIN_FORBIDDEN_SCOPES, ALL_SCOPES
+
+_DEFAULT_CACHE_TTL_SECONDS = 15.0
+_MAX_CACHE_ENTRIES = 512
+_DEFAULT_URLOPEN = urlopen
+_CACHE_LOCK = threading.Lock()
+_INTROSPECTION_CACHE: dict[tuple[str, str, str, str, str], tuple[float, dict]] = {}
+
+
+def clear_introspection_cache() -> None:
+    """Clear cached OAuth introspection results immediately (e.g. upon revocation)."""
+    with _CACHE_LOCK:
+        _INTROSPECTION_CACHE.clear()
 
 
 class OAuthIntrospectionUnavailable(Exception):
@@ -50,6 +65,30 @@ def introspect_oauth_token(token: str) -> dict | None:
     ):
         return None
     url, client_id, secret = config
+    expected_issuer = os.environ.get("PAI_OAUTH_ISSUER")
+    expected_audience = os.environ.get("PAI_OAUTH_AUDIENCE")
+    owner_id = os.environ.get("PAI_OAUTH_OWNER_ID")
+    if not expected_issuer or not expected_audience or not owner_id:
+        return None
+    try:
+        cache_ttl = max(0.0, float(os.environ.get("PAI_OAUTH_CACHE_SECONDS", str(_DEFAULT_CACHE_TTL_SECONDS))))
+    except ValueError:
+        cache_ttl = _DEFAULT_CACHE_TTL_SECONDS
+    use_cache = cache_ttl > 0 and (
+        urlopen is _DEFAULT_URLOPEN or os.environ.get("PAI_OAUTH_CACHE_FORCE") == "1"
+    )
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cache_key = (token_hash, url, expected_issuer, expected_audience, owner_id)
+    now_mono = time.monotonic()
+    if use_cache:
+        with _CACHE_LOCK:
+            cached = _INTROSPECTION_CACHE.get(cache_key)
+            if cached is not None:
+                expires_mono, payload = cached
+                if now_mono < expires_mono and int(payload.get("_exp", 0)) > int(time.time()):
+                    return {k: (set(v) if k == "scopes" else v) for k, v in payload.items() if k != "_exp"}
+                _INTROSPECTION_CACHE.pop(cache_key, None)
+
     basic = base64.b64encode(f"{client_id}:{secret}".encode()).decode("ascii")
     request = Request(
         url,
@@ -77,11 +116,6 @@ def introspect_oauth_token(token: str) -> dict | None:
     except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         raise OAuthIntrospectionUnavailable from exc
 
-    expected_issuer = os.environ.get("PAI_OAUTH_ISSUER")
-    expected_audience = os.environ.get("PAI_OAUTH_AUDIENCE")
-    owner_id = os.environ.get("PAI_OAUTH_OWNER_ID")
-    if not expected_issuer or not expected_audience or not owner_id:
-        return None
     audiences = data.get("aud")
     if isinstance(audiences, str):
         audiences = [audiences]
@@ -94,7 +128,8 @@ def introspect_oauth_token(token: str) -> dict | None:
     ):
         return None
     try:
-        if int(data.get("exp", 0)) <= int(time.time()):
+        exp_ts = int(data.get("exp", 0))
+        if exp_ts <= int(time.time()):
             return None
     except (TypeError, ValueError):
         return None
@@ -105,10 +140,21 @@ def introspect_oauth_token(token: str) -> dict | None:
     if not scopes.issubset(ALL_SCOPES) or scopes & EXTERNAL_BRAIN_FORBIDDEN_SCOPES:
         return None
     stable_client_id = "oauth-" + hashlib.sha256(data["client_id"].encode()).hexdigest()[:24]
-    return {
+    result = {
         "client_id": stable_client_id,
         "client_type": "external-brain",
         "user": owner_id,
         "scopes": scopes,
         "oauth_issuer": expected_issuer,
     }
+    if use_cache:
+        ttl = min(cache_ttl, float(max(0, exp_ts - int(time.time()))))
+        if ttl > 0:
+            with _CACHE_LOCK:
+                if len(_INTROSPECTION_CACHE) >= _MAX_CACHE_ENTRIES:
+                    _INTROSPECTION_CACHE.pop(next(iter(_INTROSPECTION_CACHE)))
+                _INTROSPECTION_CACHE[cache_key] = (
+                    time.monotonic() + ttl,
+                    {**result, "scopes": set(scopes), "_exp": exp_ts},
+                )
+    return result

@@ -127,11 +127,26 @@ const provider = new Provider(issuer, {
   extraTokenClaims: async (ctx) => ({ resource: ctx.oidc.entities?.ResourceServer?.audience || resource }),
 });
 
+async function invalidateApiIntrospectionCache() {
+  const url = testMode ? process.env.PAI_TEST_INVALIDATE_URL : 'http://127.0.0.1:8000/v1/auth/internal/cache-invalidate';
+  if (!url || !internalClientId || !internalClientSecret) return;
+  try {
+    await fetch(url, {
+      method: 'POST',
+      headers: {
+        authorization: 'Basic ' + Buffer.from(internalClientId + ':' + internalClientSecret).toString('base64'),
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(1500),
+    });
+  } catch {}
+}
 provider.on('authorization.success', async (ctx) => {
   const clientId = ctx.oidc.client?.clientId;
   await audit(db, 'authorization_success', ctx.oidc.session?.accountId, clientId, 'success', requestId(ctx));
 });
 provider.on('grant.revoked', async (ctx) => {
+  await invalidateApiIntrospectionCache();
   await audit(db, 'grant_revoked', ctx.oidc.session?.accountId, ctx.oidc.client?.clientId, 'success', requestId(ctx));
 });
 provider.on('server_error', (ctx, error) => {
@@ -213,7 +228,7 @@ router.get('/auth/interaction/:uid', async (ctx) => {
     const requested=policy?.requested;
     if (!requested) { ctx.status = 400; ctx.body = 'Unsupported scope requested'; return; }
     const client = await provider.Client.find(details.params.client_id);
-    return interactionPage(ctx,{title:'Authorize access',subtitle:'Stay in control.',clientId:details.params.client_id,body:consentBody(ctx.params.uid,client?.clientName || details.params.client_id,requested,{clientId:details.params.client_id,implicitRefresh:trustedPersistentClient(client)&&!requested.includes('offline_access')})});
+    return interactionPage(ctx,{title:'Authorize access',subtitle:'Stay in control.',clientId:details.params.client_id,body:consentBody(ctx.params.uid,client?.clientName || details.params.client_id,requested,{clientId:details.params.client_id,implicitRefresh:trustedPersistentClient(client)&&!requested.includes('offline_access'),defaultDuration:DEFAULT_GRANT_SECONDS})});
   }
   ctx.status = 400; ctx.body = 'Unsupported authorization interaction';
 });
@@ -238,7 +253,7 @@ router.post('/auth/interaction/:uid/consent', async (ctx) => {
   const requested=policy?.requested;
   if (!requested || !ownerId || details.session?.accountId !== ownerId) { ctx.status=403; ctx.body='Owner approval required'; return; }
   try {
-    const requestedDuration = duration(ctx.request.body?.duration || 3600);
+    const requestedDuration = duration(ctx.request.body?.duration || DEFAULT_GRANT_SECONDS);
     const clientId = details.params.client_id;
     const client=await provider.Client.find(clientId);
     const {allowed,denied}=selectedConsentScopes(requested,ctx.request.body);
@@ -358,6 +373,7 @@ router.post('/auth/sessions/change', async ctx => {
     if (!ok) {ctx.status=409;ctx.body='Grant no longer active or unavailable.';return;}
   } catch {ctx.status=400;ctx.body='Unable to update this grant.';return;}
   await audit(db,'owner_grant_'+operation,process.env.HERMES_OWNER_USER_ID,null,'success',requestId(ctx));
+  await invalidateApiIntrospectionCache();
   ctx.redirect('/pi/auth/sessions');ctx.status=303;
 });
 router.post('/auth/sessions/logout',ctx=>{
@@ -1049,6 +1065,12 @@ metadataRouter.get('/.well-known/oauth-authorization-server/pi', (ctx) => {
   };
 });
 metadataRouter.get('/health', (ctx) => { ctx.body = { status:'ok', revision:'owner-controls-v8',same_bot_relay:!!sameBotRelay,same_bot_polling:!!sameBotRelay?.isReady(),mcp_registry_ready:!!mcpRegistry&&!!registryBroker?.listening }; });
+app.use(async (ctx, next) => {
+  await next();
+  if (ctx.method === 'POST' && ctx.path === '/pi/token/revocation' && ctx.status < 400) {
+    await invalidateApiIntrospectionCache();
+  }
+});
 app.use(metadataRouter.routes());
 app.use(metadataRouter.allowedMethods());
 app.use(router.routes());

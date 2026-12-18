@@ -48,6 +48,7 @@ def test_client_capabilities_reports_accurate_tool_breakdown(monkeypatch):
     assert "owner_maintenance" in caps["policy_excluded_tools"]
     assert caps["temporarily_unavailable"]["offline_nodes"][0]["node_id"] == "instabox"
     assert caps["temporarily_unavailable"]["unready_providers"][0]["provider"] == "render"
+    assert caps["protocol_negotiation"]["latest_supported"] == server.LATEST_PROTOCOL_VERSION
     assert "Refresh" in caps["connector_sync_guidance"]
 
 
