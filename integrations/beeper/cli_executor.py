@@ -611,23 +611,59 @@ def _execute_desktop_api(tool: str, args: dict[str, Any], base_url: str, token: 
         limit = _limit(args.get("limit"))
         words = [w for w in query.lower().split() if w]
         matches: list[dict[str, Any]] = []
+        seen_chats: set[tuple[str, str]] = set()
+        seen_cursors: set[str] = set()
         cursor: str | None = None
-        deadline = time.monotonic() + 20.0
-        for _ in range(MAX_SEARCH_CHAT_PAGES):
-            qparams: list[tuple[str, str]] = [("limit", "100")]
+        partial_reason = None
+        deadline = time.monotonic() + 4.5
+        for page_number in range(MAX_SEARCH_CHAT_PAGES):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                partial_reason = "timeout"
+                break
+            qparams = [("limit", "100")]
             if cursor:
                 qparams.extend([("direction", "before"), ("cursor", cursor)])
-            page = _desktop_http_get(base_url, token, "/v1/chats?" + urllib.parse.urlencode(qparams), timeout=15.0)
-            items = page.get("items", []) if isinstance(page, dict) else []
-            for item in items:
-                if isinstance(item, dict) and _chat_matches_query(item, words):
-                    matches.append(item)
-                    if len(matches) >= limit:
-                        return {"tool": tool, "result": {"data": matches}}
-            cursor = page.get("oldestCursor") if isinstance(page, dict) else None
-            if not (isinstance(page, dict) and page.get("hasMore") and isinstance(cursor, str)) or time.monotonic() > deadline:
+            try:
+                page = _desktop_http_get(
+                    base_url, token, "/v1/chats?" + urllib.parse.urlencode(qparams),
+                    timeout=remaining,
+                )
+            except RequestError as exc:
+                if not page_number or exc.code != "timeout":
+                    raise
+                partial_reason = "timeout"
                 break
-        return {"tool": tool, "result": {"data": matches}}
+            if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+                raise RequestError("invalid_cli_response", "Expected a Beeper chat list")
+            for item in page["items"]:
+                if not isinstance(item, dict) or not _chat_matches_query(item, words):
+                    continue
+                chat_id = item.get("id") or item.get("localChatID")
+                if isinstance(chat_id, str) and chat_id:
+                    identity = (str(item.get("accountID", "")), chat_id)
+                    if identity in seen_chats:
+                        continue
+                    seen_chats.add(identity)
+                matches.append(item)
+            if len(matches) > limit or (len(matches) == limit and page.get("hasMore")):
+                partial_reason = "result_limit"
+                break
+            if not page.get("hasMore"):
+                break
+            cursor = page.get("oldestCursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                partial_reason = "invalid_or_repeated_cursor"
+                break
+            seen_cursors.add(cursor)
+        else:
+            partial_reason = "page_limit"
+        return {
+            "tool": tool,
+            "result": {"data": matches[:limit]},
+            "partial": partial_reason is not None,
+            "partial_reason": partial_reason,
+        }
 
     if tool == "list_messages":
         cid = _string(args.get("chat_id"), "chat_id")
@@ -695,9 +731,15 @@ def _run(argv: list[str], timeout: int = 60, *, binary: bool = False) -> bytes:
     except OSError:
         raise RequestError("cli_unavailable", "The installed Beeper CLI could not be started") from None
     if result.returncode:
+        if result.returncode in {-2, -15, 130, 143}:
+            raise RequestError("cancelled", "Beeper command interrupted")
         diagnostic = (result.stderr or b"").lower()
         code = "unauthorized" if b"401" in diagnostic or b"unauthorized" in diagnostic else (
             "forbidden" if b"403" in diagnostic or b"forbidden" in diagnostic else "beeper_operation_failed")
+        if code == "beeper_operation_failed" and (
+            result.returncode == 124 or b"deadline exceeded" in diagnostic or b"timed out" in diagnostic
+        ):
+            code = "timeout"
         raise RequestError(code, "Beeper CLI operation failed; check target authorization and service health")
     if binary:
         if len(result.stdout) > MAX_RESULT:
@@ -726,6 +768,8 @@ def execute(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     read_timeout = READ_TIMEOUT_SECONDS + 5 if tool in READ_TOOLS else 60
     if tool == "download_attachment":
         raw = _run(argv, timeout=read_timeout, binary=True)
+        if 4 * ((len(raw) + 2) // 3) + 128 > MAX_RESULT:
+            raise RequestError("result_too_large", "Encoded attachment exceeds the result limit")
         return {"mime_type": "application/octet-stream", "byte_length": len(raw),
                 "content_base64": base64.b64encode(raw).decode("ascii")}
     if tool in WRITE_TOOLS:

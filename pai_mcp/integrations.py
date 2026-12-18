@@ -191,7 +191,7 @@ def _beeper_ssh_call(tool: str, arguments: dict[str, Any], *, timeout_seconds: i
     return res
 
 
-def beeper_health_status(*, run_probe: bool = False) -> dict[str, Any]:
+def beeper_health_status(*, run_probe: bool = False, probe_if_stale: bool = True) -> dict[str, Any]:
     """Return functional Beeper health, latency, and recent error metrics."""
     if not _beeper_executor_ready():
         return {
@@ -210,7 +210,7 @@ def beeper_health_status(*, run_probe: bool = False) -> dict[str, Any]:
             _BEEPER_METRICS["last_checked_at"] is not None
             and now - _BEEPER_METRICS["last_probe_monotonic"] < _BEEPER_PROBE_CACHE_TTL_SECONDS
         )
-    if run_probe or not cache_fresh:
+    if run_probe or (probe_if_stale and not cache_fresh):
         try:
             res = _beeper_ssh_call("health_probe", {}, timeout_seconds=_BEEPER_PROBE_TIMEOUT_SECONDS)
             with _BEEPER_METRICS_LOCK:
@@ -236,7 +236,9 @@ def beeper_health_status(*, run_probe: bool = False) -> dict[str, Any]:
     }
 
 
-def available_integrations(scopes: set[str], *, include_live_health: bool = False) -> dict[str, Any]:
+def available_integrations(
+    scopes: set[str], *, include_live_health: bool = False, probe_if_stale: bool = True
+) -> dict[str, Any]:
     integrations = []
     for name, (_, token_env, read_scope, read_tools) in SERVICES.items():
         can_read = read_scope in scopes
@@ -266,7 +268,7 @@ def available_integrations(scopes: set[str], *, include_live_health: bool = Fals
             "status": "ready" if ready else "executor_not_installed",
         }
         if include_live_health and ready:
-            health = beeper_health_status(run_probe=False)
+            health = beeper_health_status(probe_if_stale=probe_if_stale)
             entry["status"] = health["state"]
             entry["health"] = health
         integrations.append(entry)
@@ -458,7 +460,11 @@ def _custom_registry_request(identity, action, payload=None):
     if len(json.dumps(request,ensure_ascii=False).encode())>12000:
         raise ValueError("Registry request too large")
     try:
-        with httpx.Client(trust_env=False,follow_redirects=False,timeout=httpx.Timeout(60,connect=2)) as client:
+        timeout = (
+            httpx.Timeout(1.0, connect=0.25) if action == "list"
+            else httpx.Timeout(60.0, connect=2.0)
+        )
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=timeout) as client:
             with client.stream("POST","http://127.0.0.1:18086/"+action,json=request,headers={"Authorization":"Bearer "+token}) as response:
                 if response.status_code!=200:
                     raise RuntimeError("Custom integration unavailable or not authorized")

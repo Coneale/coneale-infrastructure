@@ -1,0 +1,20 @@
+# Sprint 5 worktree audit
+
+Baseline `e7a3753e232d45edf0e27243ab0b6a29611c2144`. Implementation uses `sprint5/recovery-mcp` in the dedicated `coneale-sprint5` worktree.
+
+| Worktree | Disposition | Review |
+|---|---|---|
+| coneale-beeper-handoff.YqwrYC | RECOVERED | Ported CLI timeout and interruption mapping, encoded attachment length validation, and bounded partial-result reporting and deduplication in the active REST search path. |
+| coneale-beeper-handoff.YqwrYC | SUPERSEDED | Main already replaced slow chat search with paged Desktop API reads and supports both cursor formats. The draft's CLI fallback discovers a generic `--cursor` flag and does not match the active REST pagination contract. |
+| coneale-context-budget | ALREADY_MERGED | Main has literal term matching, weighted title/body matches, an added project score, a six-result cap, 600-character snippets and deterministic ordering. The older unscoped workflow implementation is superseded by revision-checked shared and private workflows. |
+| coneale-ui-handoff.6rZdMM | RECOVERED | Ported strict result-cap, smaller-page ordering and snippet-only assertions. Git recognized the committed dashboard patch upstream. |
+| coneale-admin-ops | GENERATED_ARTIFACT | Untracked installer fragments. Preserved in the original directory. |
+| hermes-owner-permissions | GENERATED_ARTIFACT | Untracked test toolchain. Preserved in the original directory. |
+| coneale-login-motion | ALREADY_MERGED / GENERATED_ARTIFACT | Git recognized the login patch upstream. Local package tree remains in place. |
+| coneale-native-admin-acceptance | GENERATED_ARTIFACT | Untracked native admin install fragments. Preserved in the original directory. |
+| personal-ai-infrastructure | OWNER_MODIFICATION_PRESERVED | Local rollback change extends SELinux port rollback from Enforcing to Permissive. Existing ingress patch has a Git-equivalent upstream patch. Keep the local edit pending separate validation under both SELinux modes. |
+| Former tracking branches | REQUIRES_REVIEW | Git cherry found unmatched historical live-state docs and Telegram approval patches. The refs remain local pending commit-by-commit comparison with the current same-bot workflow. |
+
+PR #27 remains relevant where the Pi and Oracle databases still diverge. Compare against current databases using sanitized counts and dry-run reconciliation before considering its migration utility. PR #1 is open and carries a bounded launcher whose current authorization and lifecycle need review. Both PRs remain open.
+
+Moved the three inactive top-level Coneale job-output folders under `.artifacts/sprint-5-archived-jobs/` for reversible cleanup. Preserved the worktrees, worktree metadata, installer fragments, package trees and unrelated projects.
