@@ -30,8 +30,10 @@
         <div class="architecture-controls" role="group" aria-label="Architecture components">
           <button type="button" aria-pressed="true" data-layer="clients">AI clients</button>
           <button type="button" aria-pressed="false" data-layer="control">Control plane</button>
-          <button type="button" aria-pressed="false" data-layer="workers">Execution devices</button>
-          <button type="button" aria-pressed="false" data-layer="integrations">Integrations</button>
+          <div class="architecture-branches">
+            <button type="button" aria-pressed="false" data-layer="workers">Execution devices</button>
+            <button type="button" aria-pressed="false" data-layer="integrations">Integrations</button>
+          </div>
         </div>
         <div id="layer" class="detail" aria-live="polite">
           <h3>AI clients</h3>
