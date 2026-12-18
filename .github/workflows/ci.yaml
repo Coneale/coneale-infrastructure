@@ -57,10 +57,11 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm test
       - run: node --test ../../cloudflare/coneale-admin/worker.test.mjs
-      - name: Native MCP browser regression
+      - name: Native MCP & Consent browser regression
         run: |
           npm install --no-save --package-lock=false playwright@1.56.1
           CONEALE_PLAYWRIGHT=playwright CONEALE_CHROME="$(command -v google-chrome)" node test/native-mcp-browser.mjs
+          CONEALE_PLAYWRIGHT=playwright CONEALE_CHROME="$(command -v google-chrome)" node test/consent-browser.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: native-mcp-browser-evidence

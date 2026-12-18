@@ -14,15 +14,23 @@ from ..auth.middleware import require_scope
 router = APIRouter()
 
 
+def _is_context_admin(client: dict) -> bool:
+    return client.get("client_type") != "external-brain" and "nodes:admin" in set(client.get("scopes") or ())
+
+
 class ContextQuery(BaseModel):
     query: str = Field(min_length=1, max_length=1000)
     limit: int = Field(default=10, ge=1, le=50)
+    project: str | None = Field(default=None, max_length=120)
 
 
 class ContextIndexBody(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     body: str = Field(min_length=1)
     source: str = Field(default="manual", max_length=1024)
+    visibility: Literal["owner_shared", "project_shared", "client_private", "restricted"] = "owner_shared"
+    project: str = Field(default="", max_length=120)
+    owner_identity: str | None = Field(default=None, max_length=128)
 
     @model_validator(mode="after")
     def limit_document(self):
@@ -39,7 +47,19 @@ def index_context(
 ):
     if client["client_type"] == "external-brain":
         raise HTTPException(403, "External brains must use the provenance-scoped remember endpoint")
-    document_id = get_store().add_document(body.title, body.body, body.source)
+    owner_id = body.owner_identity or client["user"]
+    try:
+        document_id = get_store().add_document(
+            body.title,
+            body.body,
+            body.source,
+            owner_identity=owner_id,
+            origin_client_id=client["client_id"],
+            visibility=body.visibility,
+            project=body.project,
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
     AuditLogger().log(
         client["client_id"],
         client["user"],
@@ -49,19 +69,33 @@ def index_context(
         "not_required",
         "success",
         None,
-        {"document_id": document_id, "body_bytes": len(body.body.encode("utf-8"))},
+        {
+            "document_id": document_id,
+            "visibility": body.visibility,
+            "project": body.project,
+            "body_bytes": len(body.body.encode("utf-8")),
+        },
     )
-    return {"document_id": document_id, "status": "indexed"}
+    return {"document_id": document_id, "status": "indexed", "visibility": body.visibility, "project": body.project}
 
 
 @router.post("/context/query")
 def query_context(
     body: ContextQuery, client: dict = Depends(require_scope("context:read"))
 ):
-    results = get_store().query_context(body.query, body.limit)
+    store = get_store()
+    results = store.query_context(
+        body.query,
+        body.limit,
+        client_id=client["client_id"],
+        user_identity=client["user"],
+        is_admin=_is_context_admin(client),
+        project=body.project,
+    )
+    workflows = store.list_workflows(client["client_id"], client["user"], limit=10)
     # The existing durable tasks table is the checkpoint ledger. Never duplicate
     # commands, raw output, errors, source contents or other clients' tasks.
-    with get_store().connect() as db:
+    with store.connect() as db:
         checkpoints = db.execute(
             """SELECT task_id,target_node,operation,status,requires_approval,approved,
                       created_at,updated_at,completed_at
@@ -69,8 +103,12 @@ def query_context(
                ORDER BY updated_at DESC,task_id DESC LIMIT 12""",
             (client["client_id"],client["user"]),
         ).fetchall()
-    return {"query": body.query, "results": results,
-            "execution_checkpoints": [dict(r) for r in checkpoints]}
+    return {
+        "query": body.query,
+        "results": results,
+        "workflow_checkpoints": workflows,
+        "execution_checkpoints": [dict(r) for r in checkpoints],
+    }
 
 
 
@@ -79,6 +117,8 @@ class ExternalMemoryBody(BaseModel):
     body: str = Field(min_length=1, max_length=24000)
     kind: str = Field(pattern=r"^(memory|conversation)$", default="memory")
     owner_confirmed: bool = False
+    visibility: Literal["owner_shared", "project_shared", "client_private"] = "owner_shared"
+    project: str = Field(default="", max_length=120)
 
     @model_validator(mode="after")
     def validate_memory(self):
@@ -92,15 +132,33 @@ class ExternalMemoryBody(BaseModel):
 @router.post("/context/remember")
 def remember_context(body: ExternalMemoryBody, client: dict = Depends(require_scope("context:write"))):
     # A client cannot impersonate another source or overwrite ordinary indexed docs.
-    # Content-addressed source makes an identical retry idempotent.
+    # Content-addressed source makes an identical retry idempotent while distinguishing provenance.
     import hashlib
     digest = hashlib.sha256(body.body.encode("utf-8")).hexdigest()
     source = f"external-brain:{client['client_id']}:{body.kind}:{digest}"
-    document_id = get_store().add_document(body.title, body.body, source)
+    try:
+        document_id = get_store().add_document(
+            body.title,
+            body.body,
+            source,
+            owner_identity=client["user"],
+            origin_client_id=client["client_id"],
+            visibility=body.visibility,
+            project=body.project,
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
     AuditLogger().log(client["client_id"], client["user"], "personal-context",
                       "context:remember", document_id, "owner_confirmation_asserted",
-                      "success", None, {"kind": body.kind, "body_bytes": len(body.body.encode("utf-8"))})
-    return {"document_id": document_id, "status": "indexed", "source": source}
+                      "success", None, {"kind": body.kind, "visibility": body.visibility, "project": body.project, "body_bytes": len(body.body.encode("utf-8"))})
+    return {
+        "document_id": document_id,
+        "status": "indexed",
+        "source": source,
+        "visibility": body.visibility,
+        "origin_client_id": client["client_id"],
+        "project": body.project,
+    }
 
 
 class WorkflowCheckpointBody(BaseModel):
@@ -119,6 +177,7 @@ class WorkflowCheckpointBody(BaseModel):
     acceptance: list[str] = Field(default_factory=list, max_length=50)
     evidence: list[str] = Field(default_factory=list, max_length=50)
     blockers: list[str] = Field(default_factory=list, max_length=50)
+    visibility: Literal["client_private", "owner_shared"] = "client_private"
 
     @model_validator(mode="after")
     def bounded_list_items(self):
@@ -141,13 +200,15 @@ def save_workflow_checkpoint(
         result = get_store().save_workflow(
             client["client_id"], client["user"], workflow_id, body.model_dump()
         )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
     except ValueError as exc:
         status = 409 if "revision conflict" in str(exc) else 422
         raise HTTPException(status, str(exc)) from exc
     AuditLogger().log(
         client["client_id"], client["user"], "personal-context", "workflow:checkpoint",
         workflow_id, "not_required", "success", None,
-        {"revision": result["revision"], "status": body.status},
+        {"revision": result["revision"], "status": body.status, "visibility": body.visibility},
     )
     return result | {"status": body.status}
 
@@ -163,6 +224,21 @@ def read_workflow_checkpoint(
     return result
 
 
+@router.delete("/context/workflows/{workflow_id}")
+def delete_workflow_checkpoint(
+    workflow_id: str = Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"),
+    client: dict = Depends(require_scope("context:write")),
+):
+    deleted = get_store().delete_workflow(client["client_id"], client["user"], workflow_id)
+    if not deleted:
+        raise HTTPException(404, "Workflow not found")
+    AuditLogger().log(
+        client["client_id"], client["user"], "personal-context", "workflow:delete",
+        workflow_id, "not_required", "success",
+    )
+    return {"workflow_id": workflow_id, "status": "deleted"}
+
+
 @router.get("/context/documents/{document_id}")
 def read_context_document(
     document_id: str = Path(pattern=r"^doc_[0-9a-f]{16}$"),
@@ -170,10 +246,41 @@ def read_context_document(
     limit: int = Query(default=12000, ge=1, le=12000),
     client: dict = Depends(require_scope("context:read")),
 ):
-    result = get_store().get_document(document_id, offset, limit)
+    result = get_store().get_document(
+        document_id,
+        offset,
+        limit,
+        client_id=client["client_id"],
+        user_identity=client["user"],
+        is_admin=_is_context_admin(client),
+    )
     if result is None:
         raise HTTPException(404, "Document not found")
     return result
+
+
+@router.delete("/context/documents/{document_id}")
+def remove_context_document(
+    document_id: str = Path(pattern=r"^doc_[0-9a-f]{16}$"),
+    client: dict = Depends(require_scope("context:write")),
+):
+    try:
+        deleted = get_store().delete_document(
+            document_id,
+            client_id=client["client_id"],
+            user_identity=client["user"],
+            client_type=client["client_type"],
+            is_admin=_is_context_admin(client),
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    if not deleted:
+        raise HTTPException(404, "Document not found")
+    AuditLogger().log(
+        client["client_id"], client["user"], "personal-context", "context:delete",
+        document_id, "not_required", "success",
+    )
+    return {"document_id": document_id, "status": "deleted"}
 
 
 class WorkflowScheduleBody(BaseModel):

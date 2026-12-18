@@ -199,3 +199,14 @@ def test_external_brain_tools_schemas_and_workflow_roundtrip(tmp_path):
                 trust_env=False,
             )
             assert bad_proto.status_code == 400
+            # Unauthenticated server/discover stays 401; authenticated server/discover returns clean JSON-RPC -32601
+            assert httpx.post(url, json={"jsonrpc": "2.0", "id": 101, "method": "server/discover", "params": {}}, timeout=5, trust_env=False).status_code == 401
+            discover_resp = httpx.post(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 102, "method": "server/discover", "params": {"_meta": {"io.modelcontextprotocol/probe": {"serverVerification": {}}}}},
+                timeout=5,
+                trust_env=False,
+            )
+            assert discover_resp.status_code == 200
+            assert discover_resp.json()["error"]["code"] == -32601
