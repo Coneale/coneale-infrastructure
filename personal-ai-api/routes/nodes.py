@@ -3,7 +3,7 @@
 import json
 import os
 import secrets
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field, model_validator
@@ -32,6 +32,11 @@ class NodeRegistrationBody(BaseModel):
     tier: str = Field(default="worker", max_length=80)
     capabilities: list[str] = Field(default_factory=list, max_length=64)
     tailscale_ip: str | None = Field(default=None, max_length=64)
+    ephemeral: bool = False
+    ttl_seconds: int | None = Field(default=None, ge=300, le=86400)
+    allowed_modes: list[Literal["AUTOMATIC", "BROWSER_ONLY", "FULL_DESKTOP"]] = Field(
+        default_factory=lambda: ["AUTOMATIC", "BROWSER_ONLY", "FULL_DESKTOP"]
+    )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -246,6 +251,7 @@ def register_node(
     store = get_store()
     node_token = "pai_node_" + secrets.token_urlsafe(40)
     store.register_node(body.model_dump(), node_token=node_token)
+    registered = store.get_node(body.node_id) or {}
     AuditLogger(store=store).log(
         "node-enrollment",
         body.node_id,
@@ -259,7 +265,48 @@ def register_node(
     return {
         "node_id": body.node_id,
         "node_token": node_token,
+        "ephemeral": bool(registered.get("ephemeral")),
+        "expires_at": registered.get("expires_at"),
+        "allowed_modes": registered.get("allowed_modes", body.allowed_modes),
         "message": "Store this token securely; it is only returned once.",
+    }
+
+
+@router.post("/nodes/temporary-enroll")
+def temporary_enroll_node(
+    body: NodeRegistrationBody,
+    request: Request,
+    client: dict = Depends(require_scope("nodes:admin")),
+):
+    """Owner-admin short-lived temporary laptop enrollment without persistent services."""
+    if is_control_plane_node(body.model_dump()):
+        raise HTTPException(403, PLACEMENT_ERROR)
+    payload = body.model_dump()
+    payload["ephemeral"] = True
+    payload["ttl_seconds"] = body.ttl_seconds or 3600
+    payload["tier"] = "temporary_worker"
+    store = get_store()
+    node_token = "pai_node_" + secrets.token_urlsafe(40)
+    store.register_node(payload, node_token=node_token)
+    registered = store.get_node(body.node_id) or {}
+    AuditLogger(store=store).log(
+        client["client_id"],
+        client["user"],
+        body.node_id,
+        "nodes:temporary_enroll",
+        body.node_id,
+        "not_required",
+        "success",
+        request.client.host if request.client else None,
+        {"expires_at": registered.get("expires_at"), "allowed_modes": registered.get("allowed_modes")},
+    )
+    return {
+        "node_id": body.node_id,
+        "node_token": node_token,
+        "ephemeral": True,
+        "expires_at": registered.get("expires_at"),
+        "allowed_modes": registered.get("allowed_modes", payload["allowed_modes"]),
+        "message": "Foreground temporary worker credential; expires automatically and revokes on exit.",
     }
 
 

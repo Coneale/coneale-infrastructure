@@ -146,6 +146,43 @@ class SQLiteStore:
               created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_task_logs_task ON task_logs(task_id, seq);
+            CREATE TABLE IF NOT EXISTS chatgpt_import_jobs (
+              job_id TEXT PRIMARY KEY,
+              owner_identity TEXT NOT NULL,
+              client_id TEXT NOT NULL,
+              archive_sha256 TEXT NOT NULL,
+              visibility TEXT NOT NULL,
+              project TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL,
+              total_conversations INTEGER NOT NULL DEFAULT 0,
+              processed_conversations INTEGER NOT NULL DEFAULT 0,
+              imported_count INTEGER NOT NULL DEFAULT 0,
+              deduplicated_count INTEGER NOT NULL DEFAULT 0,
+              skipped_count INTEGER NOT NULL DEFAULT 0,
+              last_cursor TEXT NOT NULL DEFAULT '',
+              error TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chatgpt_archive_entries (
+              entry_id TEXT PRIMARY KEY,
+              owner_identity TEXT NOT NULL,
+              archive_sha256 TEXT NOT NULL,
+              conversation_id TEXT NOT NULL,
+              content_sha256 TEXT NOT NULL,
+              title TEXT NOT NULL,
+              created_at_iso TEXT NOT NULL,
+              updated_at_iso TEXT NOT NULL,
+              attachment_refs_json TEXT NOT NULL DEFAULT '[]',
+              nonce BLOB NOT NULL,
+              ciphertext BLOB NOT NULL,
+              document_id TEXT NOT NULL,
+              visibility TEXT NOT NULL,
+              project TEXT NOT NULL DEFAULT '',
+              imported_at TEXT NOT NULL,
+              UNIQUE(owner_identity, conversation_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_chatgpt_archive_owner ON chatgpt_archive_entries(owner_identity, archive_sha256);
             CREATE TABLE IF NOT EXISTS cloud_providers (
               provider TEXT PRIMARY KEY,
               display_name TEXT NOT NULL,
@@ -202,6 +239,20 @@ class SQLiteStore:
               updated_at TEXT NOT NULL
             );
             """)
+            node_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(nodes)").fetchall()
+            }
+            for column, definition in [
+                ("ephemeral", "INTEGER NOT NULL DEFAULT 0"),
+                ("expires_at", "TEXT"),
+                ("allowed_modes_json", "TEXT NOT NULL DEFAULT '[\"AUTOMATIC\",\"BROWSER_ONLY\",\"FULL_DESKTOP\"]'"),
+            ]:
+                if column not in node_columns:
+                    try:
+                        db.execute(f"ALTER TABLE nodes ADD COLUMN {column} {definition}")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
             task_columns = {
                 row["name"] for row in db.execute("PRAGMA table_info(tasks)").fetchall()
             }
@@ -363,43 +414,60 @@ class SQLiteStore:
     def register_node(
         self, data: dict[str, Any], node_token: str | None = None
     ) -> None:
-        now = utcnow()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
         token_hash = self.token_hash(node_token) if node_token else None
+        ephemeral = bool(data.get("ephemeral", False))
+        expires_at = data.get("expires_at")
+        if ephemeral and not expires_at:
+            ttl = max(300, min(int(data.get("ttl_seconds") or 3600), 86400))
+            expires_at = (now_dt + timedelta(seconds=ttl)).isoformat()
+        elif not ephemeral:
+            expires_at = None
+        allowed_modes = data.get("allowed_modes") or ["AUTOMATIC", "BROWSER_ONLY", "FULL_DESKTOP"]
         with self.connect() as db:
             db.execute(
                 """INSERT INTO nodes(node_id,hostname,architecture,ram_mb,tier,capabilities_json,
-                   tailscale_ip,node_token_hash,registered_at,last_seen,metadata_json)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                   tailscale_ip,node_token_hash,registered_at,last_seen,metadata_json,
+                   ephemeral,expires_at,allowed_modes_json)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(node_id) DO UPDATE SET hostname=excluded.hostname,
                    architecture=excluded.architecture,ram_mb=excluded.ram_mb,tier=excluded.tier,
                    capabilities_json=excluded.capabilities_json,tailscale_ip=excluded.tailscale_ip,
                    node_token_hash=COALESCE(excluded.node_token_hash,nodes.node_token_hash),
-                   last_seen=excluded.last_seen,metadata_json=excluded.metadata_json""",
+                   last_seen=excluded.last_seen,metadata_json=excluded.metadata_json,
+                   ephemeral=excluded.ephemeral,expires_at=excluded.expires_at,
+                   allowed_modes_json=excluded.allowed_modes_json""",
                 (
                     data["node_id"],
                     data.get("hostname", data["node_id"]),
                     data.get("architecture", "unknown"),
                     int(data.get("ram_mb", 0)),
-                    data.get("tier", "worker"),
+                    data.get("tier", "temporary_worker" if ephemeral else "worker"),
                     canonical_json(data.get("capabilities", [])),
                     data.get("tailscale_ip"),
                     token_hash,
                     now,
                     now,
                     canonical_json(data.get("metadata", {})),
+                    int(ephemeral),
+                    expires_at,
+                    canonical_json(allowed_modes),
                 ),
             )
 
     def verify_node_token(self, node_id: str, token: str) -> bool:
+        now = utcnow()
         with self.connect() as db:
             row = db.execute(
-                "SELECT node_token_hash FROM nodes WHERE node_id=?", (node_id,)
+                "SELECT node_token_hash, expires_at FROM nodes WHERE node_id=?", (node_id,)
             ).fetchone()
-        return bool(
-            row
-            and row["node_token_hash"]
-            and secrets.compare_digest(row["node_token_hash"], self.token_hash(token))
-        )
+            if not row or not row["node_token_hash"]:
+                return False
+            if row["expires_at"] and row["expires_at"] <= now:
+                db.execute("UPDATE nodes SET node_token_hash=NULL WHERE node_id=?", (node_id,))
+                return False
+        return bool(secrets.compare_digest(row["node_token_hash"], self.token_hash(token)))
 
     def revoke_node(self, node_id: str) -> bool:
         with self.connect() as db:
@@ -410,14 +478,17 @@ class SQLiteStore:
             return cur.rowcount > 0
 
     def heartbeat(self, node_id: str, metadata: dict[str, Any] | None = None) -> bool:
+        now = utcnow()
         with self.connect() as db:
             cur = db.execute(
-                "UPDATE nodes SET last_seen=?,metadata_json=?,tailscale_ip=COALESCE(?,tailscale_ip) WHERE node_id=?",
+                """UPDATE nodes SET last_seen=?,metadata_json=?,tailscale_ip=COALESCE(?,tailscale_ip)
+                   WHERE node_id=? AND (expires_at IS NULL OR expires_at > ?)""",
                 (
-                    utcnow(),
+                    now,
                     canonical_json(metadata or {}),
                     (metadata or {}).get("tailscale_ip"),
                     node_id,
+                    now,
                 ),
             )
             return cur.rowcount > 0
@@ -425,14 +496,20 @@ class SQLiteStore:
     def list_nodes(self) -> list[dict[str, Any]]:
         with self.connect() as db:
             rows = db.execute("SELECT * FROM nodes ORDER BY node_id").fetchall()
-        now = datetime.now(timezone.utc).timestamp()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.timestamp()
+        now_iso = now_dt.isoformat()
         out = []
         for row in rows:
             last = row["last_seen"]
+            expires_at = row["expires_at"] if "expires_at" in row.keys() else None
+            ephemeral = bool(row["ephemeral"]) if "ephemeral" in row.keys() else False
+            expired = bool(expires_at and expires_at <= now_iso)
             try:
                 age = now - datetime.fromisoformat(last).timestamp() if last else None
             except ValueError:
                 age = None
+            raw_modes = row["allowed_modes_json"] if "allowed_modes_json" in row.keys() else '["AUTOMATIC","BROWSER_ONLY","FULL_DESKTOP"]'
             out.append(
                 {
                     "node_id": row["node_id"],
@@ -444,7 +521,11 @@ class SQLiteStore:
                     "tailscale_ip": row["tailscale_ip"],
                     "registered_at": row["registered_at"],
                     "last_seen": last,
-                    "status": "online" if age is not None and age <= 120 else "offline",
+                    "ephemeral": ephemeral,
+                    "expires_at": expires_at,
+                    "expired": expired,
+                    "allowed_modes": json.loads(raw_modes),
+                    "status": "offline" if expired else ("online" if age is not None and age <= 120 else "offline"),
                     "metadata": json.loads(row["metadata_json"]),
                 }
             )
@@ -1519,9 +1600,13 @@ class SQLiteStore:
                     "(visibility IN ('owner_shared','project_shared') "
                     "OR (visibility='client_private' AND origin_client_id=?))"
                 )
+            where_parts.append("(source NOT LIKE 'chatgpt-import:%' OR visibility IN ('owner_shared','client_private','restricted'))")
+            where_parts.append("(project NOT LIKE 'awarespan%' OR visibility IN ('client_private','restricted'))")
             params.append(client_id or "")
         else:
             where_parts.append("visibility IN ('owner_shared','project_shared')")
+            where_parts.append("source NOT LIKE 'chatgpt-import:%'")
+            where_parts.append("project NOT LIKE 'awarespan%'")
         if project:
             where_parts.append("project=?")
             params.append(project)

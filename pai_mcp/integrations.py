@@ -280,7 +280,13 @@ def _beeper_executor_ready() -> bool:
             and os.access(_BEEPER_KEY, os.R_OK) and os.access(_BEEPER_KNOWN_HOSTS, os.R_OK))
 
 
-def _call_beeper_cli(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+_BEEPER_ARTIFACT_TOOLS = frozenset({
+    "stage_attachment", "read_artifact_chunk", "cleanup_artifact",
+    "begin_artifact_upload", "upload_artifact_chunk", "send_artifact",
+})
+
+
+def _call_beeper_cli(tool: str, arguments: dict[str, Any], *, owner_client_id: str | None = None) -> dict[str, Any]:
     """Call the forced-command Beeper CLI adapter on the Oracle Beeper VM.
 
     The controller sends a JSON request over SSH stdin. Its key is restricted
@@ -293,13 +299,18 @@ def _call_beeper_cli(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         raise PermissionError("Beeper tool is not on the reviewed CLI allowlist")
     if not isinstance(arguments, dict):
         raise ValueError("Beeper arguments must be an object")
-    command(tool, arguments)
+    forwarded = dict(arguments)
+    if tool in _BEEPER_ARTIFACT_TOOLS:
+        forwarded.pop("owner_client_id", None)
+        if owner_client_id:
+            forwarded["owner_client_id"] = owner_client_id
+    command(tool, forwarded)
     readonly = tool in READ_TOOLS
     timeout_seconds = _BEEPER_SSH_TIMEOUT_SECONDS if readonly else _BEEPER_QUICK_TIMEOUT_SECONDS
     attempts = 2 if readonly else 1
     for attempt in range(attempts):
         try:
-            return _beeper_ssh_call(tool, arguments, timeout_seconds=timeout_seconds)
+            return _beeper_ssh_call(tool, forwarded, timeout_seconds=timeout_seconds)
         except RequestError as exc:
             if not readonly or attempt + 1 >= attempts or exc.code not in {"timeout", "unavailable"}:
                 raise
@@ -313,13 +324,15 @@ def _call_beeper_cli(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     raise RuntimeError("Oracle Beeper CLI request failed")
 
 
-async def call_readonly(name: str, tool: str, arguments: dict[str, Any], scopes: set[str]) -> dict[str, Any]:
+async def call_readonly(
+    name: str, tool: str, arguments: dict[str, Any], scopes: set[str], *, owner_client_id: str | None = None
+) -> dict[str, Any]:
     if name == "beeper":
         if "beeper:read" not in scopes:
             raise PermissionError("Beeper read scope required")
         if tool not in _BEEPER_READ_TOOLS:
             raise PermissionError("Tool is not on the Beeper read-only allowlist")
-        result = await asyncio.to_thread(_call_beeper_cli, tool, arguments)
+        result = await asyncio.to_thread(_call_beeper_cli, tool, arguments, owner_client_id=owner_client_id)
         return {"integration": "beeper", "tool": tool, "result": result}
     if name not in SERVICES:
         raise ValueError("Unknown integration")
@@ -331,15 +344,15 @@ async def call_readonly(name: str, tool: str, arguments: dict[str, Any], scopes:
     return await _call_upstream_mcp(name, url, token_env, tool, arguments)
 
 
-async def call_beeper_write(tool: str, arguments: dict[str, Any], scopes: set[str]) -> dict[str, Any]:
+async def call_beeper_write(
+    tool: str, arguments: dict[str, Any], scopes: set[str], *, owner_client_id: str | None = None
+) -> dict[str, Any]:
     """Invoke a bounded Beeper write tool only for an owner-granted write scope."""
     if "beeper:write" not in scopes:
         raise PermissionError("Beeper write scope required")
     if tool not in _BEEPER_WRITE_TOOLS:
         raise PermissionError("Tool is not on the Beeper write allowlist")
-    if tool not in _BEEPER_WRITE_TOOLS:
-        raise PermissionError("Tool is not on the Beeper write allowlist")
-    result = await asyncio.to_thread(_call_beeper_cli, tool, arguments)
+    result = await asyncio.to_thread(_call_beeper_cli, tool, arguments, owner_client_id=owner_client_id)
     return {"integration": "beeper", "tool": tool, "result": result}
 
 

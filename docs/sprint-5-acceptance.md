@@ -1,6 +1,23 @@
 # Sprint 5 acceptance evidence
 
-## Phase 0 verification baseline (2026-12-18)
+## Phase 0 & Phase 1 verification evidence (2026-12-18)
+
+### PR #65 pre-deployment & CI verification (`6c26b86ccf13ef6ee709c6e95767a5e1c43742c7`)
+
+- Verified `git diff --stat 1592ca1..6c26b86` and all `update-owner-controls.sh` manifest paths (`65` `api_files`, `12` `auth_files`, 0 missing, syntax checks passed).
+- Verified Oracle rollback backups (`/var/backups/hermes-owner-controls.DC5OHe`) and active `coneale-maintenance-executor.service`.
+- GitHub `CI Verification` (`50329188681`: `test`, `oauth-handoff`, `study-worker`, `windows-worker`) and `Secret Scanning` (`50329188860`) passed on `main` `6c26b86`.
+- Note: local Pi tokens (`hermes-pai.token`, `external-brain/chatgpt.token`, `external-brain/claude.token`) lack `deploy:execute`; deployment submission awaits an authorized `deploy:execute` client + Telegram owner approval.
+
+### Priority 2–4 local verification (2026-12-18)
+
+- **Encrypted ChatGPT history importer (`tests/unit/test_chatgpt_archive_import.py` + `test_context_budget.py` + `test_memory_and_scheduling.py`)**: `9 passed` — verified AES-256-GCM ciphertext storage, credential redaction before indexing, resumable crash recovery from `last_cursor`, duplicate import deduplication, malformed archive rejection, AwareSpan `awarespan:owner-private` owner-only isolation, reindex from encrypted archive, full deletion, and `/v1/context/imports` API RBAC.
+- **Beeper artifact transfer (`tests/unit/test_beeper_artifact_transfer.py` + `test_beeper_cli_executor.py` + `test_mcp_integrations.py`)**: `25 passed` — verified 6 MiB bounds, chunked resumable upload/download, per-chunk and assembled SHA-256 checks, owner-scoped `client_id` enforcement, TTL expiry & cleanup, idempotent `send_artifact` replay, `reply_to`, and strict `beeper:write` scope gating.
+- **Temporary worker enrollment & placement (`tests/unit/test_temporary_worker_enrollment.py` + `test_worker_and_browser_sessions.py` + `test_execution_placement.py`)**: `18 passed` — verified short-lived `POST /v1/nodes/temporary-enroll`, explicit `AUTOMATIC`/`BROWSER_ONLY`/`FULL_DESKTOP` modes, expiry/revocation enforcement, and foreground-only cleanup without persistent startup services.
+- **External provider & domain probes**:
+  - `https://ai.bchbenjamin.in/health` returned Cloudflare Error 1000 (`DNS points to prohibited IP` due to orange-cloud proxied CNAME to Cloudflare-backed `ai-agent-qgm1.onrender.com`, `srv-dbrl0c0m7kps73cib8ag`, free plan, Singapore).
+  - Cloudflare token `1fd04a3d18eb2672845f10a788d9ffa8` returned `200` on `/user/tokens/verify` and zone `bchbenjamin.in`, and `403` on `/accounts/47330b9b7b40a0a10651f61cc391b84f/pages/projects`.
+  - Monid (`https://mcp.monid.ai/.well-known/oauth-protected-resource/v1`) advertised Clerk OAuth (`https://clerk.app.monid.ai`) + PKCE `S256` + dynamic registration; Instabox (`https://api.instabox.sh/mcp`) returned HTTP `401 missing_key` (`ibk_...`).
 
 Reconciled the previous Sprint 5 handoff against live GitHub, local test suites, Oracle (`oci-hermes`), and public HTTPS endpoints:
 
