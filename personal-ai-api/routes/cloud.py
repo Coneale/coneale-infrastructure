@@ -36,9 +36,11 @@ class CloudOperationBody(BaseModel):
     confirmed: bool = False
 
 
-def _worker_provider_hint(provider: str, store) -> tuple[str, str] | None:
+def _worker_provider_hint(
+    provider: str, store, nodes: list[dict[str, Any]] | None = None
+) -> tuple[str, str] | None:
     """Inspect online worker heartbeat metadata for provider CLI/token readiness."""
-    for node in store.list_nodes():
+    for node in (nodes if nodes is not None else store.list_nodes()):
         if node.get("status") != "online":
             continue
         meta = node.get("metadata") or {}
@@ -65,7 +67,9 @@ def _worker_provider_hint(provider: str, store) -> tuple[str, str] | None:
     return None
 
 
-def _ensure_provider_seeded(provider: str) -> dict[str, Any]:
+def _ensure_provider_seeded(
+    provider: str, nodes: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     store = get_store()
     existing = store.get_cloud_provider(provider)
     if existing and (existing.get("auth_state") == "revoked" or existing.get("last_synced_at")):
@@ -74,15 +78,22 @@ def _ensure_provider_seeded(provider: str) -> dict[str, Any]:
     config = existing.get("config") if existing else None
     state, detail = adapter.detect_auth_state(config)
     if state in ("not_connected", "not_configured", "authorization_required"):
-        hint = _worker_provider_hint(provider, store)
+        hint = _worker_provider_hint(provider, store, nodes=nodes)
         if hint and (state in ("not_connected", "not_configured") or hint[0] == "connected"):
             state, detail = hint
+    target_error = None if state == "connected" else detail
+    if (
+        existing
+        and existing.get("auth_state") == state
+        and existing.get("error") == target_error
+    ):
+        return existing
     return store.upsert_cloud_provider(
         {
             "provider": adapter.provider,
             "display_name": adapter.display_name,
             "auth_state": state,
-            "error": None if state == "connected" else detail,
+            "error": target_error,
             "expenditure": {"currency": "USD", "actual": "unknown", "estimated": "unknown"},
         }
     )
@@ -90,7 +101,8 @@ def _ensure_provider_seeded(provider: str) -> dict[str, Any]:
 
 @router.get("/cloud/providers")
 def list_cloud_providers(client: dict = Depends(require_scope("nodes:read"))):
-    providers = [_ensure_provider_seeded(adapter.provider) for adapter in list_adapters()]
+    nodes = get_store().list_nodes()
+    providers = [_ensure_provider_seeded(adapter.provider, nodes=nodes) for adapter in list_adapters()]
     return {"providers": providers, "count": len(providers)}
 
 
@@ -159,8 +171,10 @@ def list_cloud_resources(
 
 @router.get("/cloud/summary")
 def cloud_summary(client: dict = Depends(require_scope("nodes:read"))):
-    providers = [_ensure_provider_seeded(adapter.provider) for adapter in list_adapters()]
-    resources = get_store().list_cloud_resources(limit=500)
+    store = get_store()
+    nodes = store.list_nodes()
+    providers = [_ensure_provider_seeded(adapter.provider, nodes=nodes) for adapter in list_adapters()]
+    resources = store.list_cloud_resources(limit=500)
     by_provider: dict[str, int] = {}
     by_type: dict[str, int] = {}
     unhealthy = 0

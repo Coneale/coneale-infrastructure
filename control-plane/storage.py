@@ -272,7 +272,10 @@ class SQLiteStore:
                          ELSE ''
                        END,
                        owner_identity = 'owner',
-                       visibility = 'owner_shared'
+                       visibility = CASE
+                         WHEN source LIKE 'external-brain:%:conversation:%' THEN 'client_private'
+                         ELSE 'owner_shared'
+                       END
                    WHERE source LIKE 'external-brain:%'
                      AND origin_client_id = ''"""
             )

@@ -389,3 +389,66 @@ def test_two_client_shared_memory_and_isolation_end_to_end(tmp_path):
                 assert store.revoke_client("oauth-client-beta") >= 1
                 assert http.post(f"{api_url}/v1/context/query", headers=h_b, json={"query": "legacy"}).status_code == 401
                 assert http.post(mcp_url, headers=h_b, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code == 401
+
+
+def test_legacy_conversation_backfill_and_kind_default_remain_client_private(tmp_path, monkeypatch):
+    import sqlite3
+    from personal_ai_api.auth import middleware
+    from personal_ai_api.server.app import app
+
+    db_path = tmp_path / "legacy-conv-isolation.sqlite3"
+    # Simulate a pre-migration database containing both :memory: and :conversation: rows.
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            """CREATE TABLE context_documents (
+                document_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                source TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )"""
+        )
+        db.execute(
+            "INSERT INTO context_documents VALUES ('doc_1111111111111111', 'Legacy Memory', 'Shared mem body 881', 'external-brain:cli-alpha:memory:abc', '2026-12-01T00:00:00Z')"
+        )
+        db.execute(
+            "INSERT INTO context_documents VALUES ('doc_2222222222222222', 'Legacy Conv', 'Secret chat body 992', 'external-brain:cli-alpha:conversation:def', '2026-12-01T00:00:00Z')"
+        )
+
+    monkeypatch.setenv("PAI_DB_PATH", str(db_path))
+    store = SQLiteStore(str(db_path))
+    with store.connect() as db:
+        rows = {
+            r["document_id"]: dict(r)
+            for r in db.execute(
+                "SELECT document_id, origin_client_id, owner_identity, visibility FROM context_documents"
+            ).fetchall()
+        }
+    assert rows["doc_1111111111111111"]["origin_client_id"] == "cli-alpha"
+    assert rows["doc_1111111111111111"]["visibility"] == "owner_shared"
+    assert rows["doc_2222222222222222"]["origin_client_id"] == "cli-alpha"
+    assert rows["doc_2222222222222222"]["visibility"] == "client_private"
+
+    prev = middleware.token_manager.store
+    middleware.token_manager.store = store
+    tok_a = store.issue_token("cli-alpha", "external-brain", "owner", {"context:read", "context:write"})
+    tok_b = store.issue_token("cli-beta", "external-brain", "owner", {"context:read", "context:write"})
+    try:
+        with TestClient(app) as client:
+            h_a = {"Authorization": f"Bearer {tok_a}"}
+            h_b = {"Authorization": f"Bearer {tok_b}"}
+            # kind='conversation' without explicit visibility defaults to client_private.
+            saved = client.post(
+                "/v1/context/remember",
+                headers=h_a,
+                json={"title": "Conv Note", "body": "Private conv payload 774", "kind": "conversation", "owner_confirmed": True},
+            )
+            assert saved.status_code == 200
+            assert saved.json()["visibility"] == "client_private"
+            conv_id = saved.json()["document_id"]
+            assert client.get(f"/v1/context/documents/{conv_id}", headers=h_a).status_code == 200
+            assert client.get(f"/v1/context/documents/{conv_id}", headers=h_b).status_code == 404
+            assert client.get("/v1/context/documents/doc_2222222222222222", headers=h_b).status_code == 404
+            assert client.get("/v1/context/documents/doc_1111111111111111", headers=h_b).status_code == 200
+    finally:
+        middleware.token_manager.store = prev

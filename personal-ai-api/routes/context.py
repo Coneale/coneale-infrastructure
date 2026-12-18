@@ -117,7 +117,7 @@ class ExternalMemoryBody(BaseModel):
     body: str = Field(min_length=1, max_length=24000)
     kind: str = Field(pattern=r"^(memory|conversation)$", default="memory")
     owner_confirmed: bool = False
-    visibility: Literal["owner_shared", "project_shared", "client_private"] = "owner_shared"
+    visibility: Literal["owner_shared", "project_shared", "client_private"] | None = None
     project: str = Field(default="", max_length=120)
 
     @model_validator(mode="after")
@@ -126,6 +126,8 @@ class ExternalMemoryBody(BaseModel):
             raise ValueError("Explicit owner confirmation is required")
         if len(self.body.encode("utf-8")) > 96000:
             raise ValueError("Record exceeds 96 KiB")
+        if self.visibility is None:
+            self.visibility = "client_private" if self.kind == "conversation" else "owner_shared"
         return self
 
 
