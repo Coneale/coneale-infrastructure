@@ -809,22 +809,24 @@ def sync_cloud_provider(provider: str) -> dict[str, Any]:
 
 
 
-# Study tasks use only the enrolled trusted Pi and the existing task router.
+# Study tasks use the existing worker router and user-context runtime.
 _STUDY_LAUNCHER = "import os,sys; from pathlib import Path; p=Path.home()/'.local/share/coneale-study/venv/bin/python'; s=Path.home()/'.hermes-pi/skills/study-notes/scripts/study.py'; os.execv(str(p),[str(p),str(s),*sys.argv[1:]])"
 _STUDY_READ = {"jobs","workflow","resources","probe","status","search","read_page","figures","preview","figure_preview","prompt","read_section","artifact"}
 _STUDY_WRITE = {"extract_office_figure","advance","review_section","prepare","crop","ocr","write_section","validate","package"}
 
 def _select_study_node() -> str:
-    """Resolve an eligible execution worker for study workloads, defaulting to pi5 when available."""
-    try:
-        listing = _api("GET", "/v1/nodes")
-        nodes = listing.get("nodes", []) if isinstance(listing, dict) else []
-    except Exception:
-        return "pi5"
-    chosen = select_worker(nodes, required_capabilities=["study"], preferred_node="pi5")
-    if chosen is None:
-        chosen = select_worker(nodes, preferred_node="pi5") or select_worker(nodes)
-    return chosen["node_id"] if chosen else "pi5"
+    """Prefer the existing study workspace and require known study runtime elsewhere."""
+    listing = _api("GET", "/v1/nodes")
+    nodes = listing.get("nodes", [])
+    # The existing Pi installer predates study capability heartbeats. Preserve
+    # its online workspace while worker installations are upgraded independently.
+    existing_study_worker = select_worker(nodes, preferred_node="pi5")
+    if existing_study_worker is not None:
+        return existing_study_worker["node_id"]
+    eligible = select_worker(nodes, required_capabilities=["study"])
+    if eligible is not None:
+        return eligible["node_id"]
+    raise RuntimeError("NO_ELIGIBLE_WORKER: No online worker has the study runtime")
 
 
 def _study_task(action: str, args: dict[str, Any]) -> dict[str, Any]:

@@ -102,6 +102,7 @@ def test_node_agent_merges_execution_helper_wayland_and_cli_capabilities(monkeyp
         "_probe_helper_capabilities",
         lambda: {
             "wayland": True,
+            "study": True,
             "browser": "/usr/bin/google-chrome",
             "tools": {"wrangler": True, "render": True, "gh": True},
             "cli_capabilities": [
@@ -111,6 +112,7 @@ def test_node_agent_merges_execution_helper_wayland_and_cli_capabilities(monkeyp
             "cf_token_file": True,
         },
     )
+    assert "study" in agent._detect_environment_capabilities()["capabilities"]
     status = agent.get_node_status()
     assert status["desktop_available"] is True
     assert status["desktop_session"] in ("wayland", "x11")
@@ -184,6 +186,14 @@ def test_intelligent_placement_and_pi_offline_acceptance_matrix(tmp_path, monkey
             pv_wrangler = client.get("/v1/nodes/placement-preview?target_node=auto&required_tools=wrangler", headers=h).json()
             assert pv_wrangler["selected_node"] == "instabox"
             assert any(r["node_id"] == "pi5" and "runtime_incompatible" in str(r["reasons"]) for r in pv_wrangler["rejected_workers"])
+
+            automatic_session = client.post(
+                "/v1/browser/sessions",
+                headers=h,
+                json={"node_id": "auto", "browser": "chrome", "profile_label": "unpaired"},
+            )
+            assert automatic_session.status_code == 201
+            assert automatic_session.json()["node_id"] == "instabox"
 
             # Scenario 2: Pi offline, InstaBox online -> portable & study workloads move to instabox, pinned pi5 refuses silent fallback!
             stale = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
