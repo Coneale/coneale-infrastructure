@@ -6,6 +6,7 @@
 - Request the ChatGPT data export if desired and keep it private pending a verified importer. See [Memory import](MEMORY_IMPORT.md).
 - Use the existing permanent installers only for a device you want to enroll permanently. See [Temporary node setup](TEMPORARY_NODE_SETUP.md).
 - Review the available browser control paths and the extension's local behavior. See [Browser control setup](BROWSER_CONTROL_SETUP.md).
+- In the existing [Coneale integrations console](https://relay-gcp.bchbenjamin.in/pi/auth/connections), use **Connect Monid** for the provider OAuth approval or **Discover / Enter key** to enter an authorized Instabox provider secret in the password field. Test scoped tool discovery after either setup. Keep Instabox MCP separate from the Instabox worker.
 - Use a write-scoped client and an owner-only destination for messaging acceptance. See [Beeper setup](BEEPER_SETUP.md).
 
 [Recovery and rollback](RECOVERY_AND_ROLLBACK.md) covers Git, Oracle and DNS rollback entry points. [Sprint status](docs/sprint-5-status.md) records outstanding work.

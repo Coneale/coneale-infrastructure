@@ -36,6 +36,9 @@ def test_client_capabilities_reports_accurate_tool_breakdown(monkeypatch):
     monkeypatch.setattr(server, "_api", fake_api)
     caps = server.client_capabilities()
     assert caps["server_tool_count"] == len(caps["server_tools"])
+    assert caps["advertised_tools"] == caps["server_tools"]
+    assert caps["external_manifest_status"] == "unknown"
+    assert len(caps["server_schema_version"]) == 64
     assert caps["permitted_tool_count"] < caps["server_tool_count"]
     assert "list_cloud_providers" in caps["permitted_tools"]
     assert "list_deployments" in caps["permitted_tools"]
@@ -81,3 +84,29 @@ def test_legacy_simular_box_is_marked_optional_not_active_dependency():
     row = next(item for item in catalog["capabilities"] if item["id"] == "simular_box")
     assert row.get("optional") is True
     assert "legacy-optional" in row.get("state", "")
+
+
+
+@pytest.mark.parametrize(
+    ("header", "diagnostic", "mapped"),
+    [
+        ("2025-03-26", "2025-03-26", False),
+        ("2024-03-26", "2024-03-26", False),
+        ("2099-01-01", "2099-01-01", True),
+        ("2099-02-31", "invalid", False),
+        ("arbitrary-untrusted-header", "invalid", False),
+    ],
+)
+def test_protocol_compatibility_only_maps_valid_future_dates(header, diagnostic, mapped):
+    import asyncio
+
+    async def downstream(scope, receive, send):
+        info = server.protocol_compat_var.get()
+        assert info["client_header"] == diagnostic
+        assert info["header_mapped_to_latest"] is mapped
+        expected = info["latest_supported"] if mapped else header
+        assert scope["headers"] == [(b"mcp-protocol-version", expected.encode())]
+
+    asyncio.run(server._ProtocolCompatMiddleware(downstream)(
+        {"type": "http", "headers": [(b"mcp-protocol-version", header.encode())]}, None, None,
+    ))

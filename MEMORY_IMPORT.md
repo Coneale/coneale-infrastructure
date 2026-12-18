@@ -7,3 +7,7 @@ The private Coneale ZIP importer is pending. Keep the untouched export in privat
 ## Private worker preflight
 
 On an authorized worker, install the preflight dependencies into an isolated environment with `python3 -m pip install -r tools/chatgpt_export/requirements.txt`. Run `python3 tools/chatgpt_export/preflight.py --source /path/to/export.zip`. This prints the ZIP SHA-256 and aggregate conversation, branch and duplicate counts. No conversations or files are extracted, transferred or indexed by preflight. Larger archives can use `--max-expanded-gib` with an explicit limit up to 256. The current common export layout is described in [research using native ChatGPT exports](https://spirals.stanford.edu/assets/pdf/moore_characterizing_2026.pdf#page=14).
+
+## AwareSpan boundary
+
+The AwareSpan model registry is designed to track reviewed model artifacts and reproducibility metadata. Use a dedicated Coneale project namespace for any future owner-approved AwareSpan memory linkage. Keep the personal archive and its searchable derivatives away from model releases, training datasets, incident dashboards and collaborator data. Project linking and owner-only retrieval still need implementation and acceptance.
