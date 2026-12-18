@@ -1203,7 +1203,7 @@ async def read_integration(integration: str, tool: str, arguments: dict[str, Any
     identity = await asyncio.to_thread(_request_identity)
     if integration.startswith("custom-"):
         return await call_custom_integration(identity,integration,tool,arguments)
-    return await call_readonly(integration, tool, arguments, set(identity["scopes"]))
+    return await call_readonly(integration, tool, arguments, set(identity["scopes"]), owner_client_id=identity.get("client_id"))
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -1225,7 +1225,7 @@ async def write_integration(integration: str, tool: str, arguments: dict[str, An
         return await call_custom_integration(identity,integration,tool,arguments,mode="write")
     if integration != "beeper":
         raise PermissionError("Integration does not expose an authorized write operation")
-    return await call_beeper_write(tool, arguments, set(identity["scopes"]))
+    return await call_beeper_write(tool, arguments, set(identity["scopes"]), owner_client_id=identity.get("client_id"))
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True))

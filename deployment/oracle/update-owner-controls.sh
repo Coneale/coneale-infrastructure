@@ -76,6 +76,7 @@ api_files=(
  control-plane/worker_admin.py
  control-plane/execution_placement.py
  control-plane/owner_maintenance.py
+ control-plane/chatgpt_import.py
  control-plane/storage.py
  control-plane/cloud/__init__.py
  control-plane/cloud/registry.py

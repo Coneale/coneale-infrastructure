@@ -323,3 +323,28 @@ def cancel_schedule(
         "workflow:schedule_cancel", schedule_id, "not_required", "cancelled",
     )
     return cancelled
+
+
+@router.get("/context/imports")
+def list_archive_imports(client: dict = Depends(require_scope("context:read"))):
+    if not _is_context_admin(client):
+        raise HTTPException(403, "Private archive job inventory requires owner admin access")
+    from control_plane.chatgpt_import import list_chatgpt_import_jobs
+    jobs = list_chatgpt_import_jobs(get_store(), owner_identity=client["user"])
+    return {"jobs": jobs, "count": len(jobs)}
+
+
+@router.delete("/context/imports/{archive_sha256}")
+def delete_archive_import(
+    archive_sha256: str = Path(pattern=r"^[0-9a-f]{64}$"),
+    client: dict = Depends(require_scope("context:write")),
+):
+    if not _is_context_admin(client):
+        raise HTTPException(403, "Private archive deletion requires owner admin access")
+    from control_plane.chatgpt_import import delete_chatgpt_import
+    res = delete_chatgpt_import(get_store(), owner_identity=client["user"], archive_sha256=archive_sha256)
+    AuditLogger().log(
+        client["client_id"], client["user"], "personal-context", "chatgpt_import:delete",
+        archive_sha256[:16], "not_required", "success",
+    )
+    return res
