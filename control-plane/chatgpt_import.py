@@ -11,6 +11,7 @@ import stat
 import zlib
 import zipfile
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -118,7 +119,7 @@ def redact_credentials(text: str) -> str:
 
 
 def _iso_from_epoch(value: Any) -> str:
-    if isinstance(value, (int, float)) and value > 0:
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool) and value > 0:
         try:
             return datetime.fromtimestamp(float(value), tz=timezone.utc).isoformat()
         except (OSError, OverflowError, ValueError):
@@ -164,7 +165,10 @@ def _safe_conversation_members(archive: zipfile.ZipFile, max_expanded_bytes: int
 def _iter_json_array(stream) -> list[dict[str, Any]]:
     try:
         import ijson
-        items = list(ijson.items(stream, "item"))
+        try:
+            items = list(ijson.items(stream, "item", use_float=True))
+        except ijson.JSONError as exc:
+            raise ChatGPTImportError("Conversation JSON is malformed.") from exc
     except ImportError:
         loaded = json.load(stream)
         if not isinstance(loaded, list):
@@ -238,7 +242,7 @@ def normalize_conversation(raw: dict[str, Any], *, archive_sha256: str) -> dict[
         messages.append({
             "id": str(msg.get("id") or node_id)[:128],
             "role": role,
-            "create_time": float(create_ts) if isinstance(create_ts, (int, float)) else 0.0,
+            "create_time": float(create_ts) if isinstance(create_ts, (int, float, Decimal)) and not isinstance(create_ts, bool) else 0.0,
             "created_at": _iso_from_epoch(create_ts),
             "text": text,
             "attachments": msg_attachments,

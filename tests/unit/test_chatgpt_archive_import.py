@@ -118,6 +118,22 @@ def test_encrypted_import_redacts_credentials_and_enforces_visibility(tmp_path):
         get_chatgpt_archive_entry(store, key=generate_archive_key(), owner_identity="owner", conversation_id="conv-secret-1", is_admin=True)
 
 
+def test_decimal_epoch_timestamps_produce_deterministic_dedup_hash():
+    from decimal import Decimal
+    from control_plane.chatgpt_import import normalize_conversation
+
+    raw_float = _sample_conversation("conv-dec", "Decimal test", "Body", ts=1730000000.0)
+    raw_dec = _sample_conversation("conv-dec", "Decimal test", "Body", ts=1730000000.0)
+    raw_dec["create_time"] = Decimal("1730000000.0")
+    raw_dec["update_time"] = Decimal("1730000120.0")
+    raw_dec["mapping"]["m1"]["message"]["create_time"] = Decimal("1730000010.0")
+    raw_dec["mapping"]["m2"]["message"]["create_time"] = Decimal("1730000060.0")
+    n1 = normalize_conversation(raw_float, archive_sha256="a" * 64)
+    n2 = normalize_conversation(raw_dec, archive_sha256="a" * 64)
+    assert n1["content_sha256"] == n2["content_sha256"]
+    assert n1["created_at"] == n2["created_at"]
+
+
 def test_resumable_deduplicated_import_and_restart_recovery(tmp_path):
     store = SQLiteStore(str(tmp_path / "resume.sqlite3"))
     key = generate_archive_key()
