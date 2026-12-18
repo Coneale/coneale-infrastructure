@@ -74,3 +74,21 @@ Oracle journal summaries from the post-release measurement window showed MCP too
 ## Beeper executor rollout
 
 Maintenance task `task_accacffe7b1c338efeefee88` completed with exit code 0. A direct check over Oracle's existing private management path confirmed the installed executor SHA-256 matched the file at `e0757da223491521375fb93af68d8f9fc8afff5d`. After installation, external account and chat list reads succeeded in 4,586 ms and 3,406 ms. The synthetic search returned a declared partial response with a timeout reason in 7,524 ms. Production writes, replies, and attachment integrity still require separate acceptance.
+
+## Consolidated Oracle release
+
+PR #63 merged as `1592ca1c2a85e76efae3a55b48824fb072ec6ccc`. GitHub CI and Secret Scanning passed. Maintenance task `task_f519b5d4e426b935be8a1b1b` completed with exit code 0. Oracle services were active and the installed server SHA-256 matched the reviewed source. An external capability call returned schema fingerprint `f4fdca84842d035e3c045ad542dcd5e7fd2686db447adfee7f92275e13c84ba0`. The server reported 51 registered and advertised tools, 49 scope-permitted tools and 12 granted scopes. It reported the external manifest as unknown. One concurrent request saw an external ChatGPT transport error and succeeded on sequential retry in 1,669 ms.
+
+The existing external client queried the owner-shared checkpoint and read the same document after the Oracle restart. This verifies same-client restart continuity. The private workflow method and complementary cross-client acceptance are still outstanding.
+
+## Device and academic acceptance
+
+| Device or environment | Browser | Desktop | Live evidence |
+|---|---|---|---|
+| Raspberry Pi | Worker advertised availability | Worker advertised availability | A portable MCP smoke task selected Pi and returned its expected marker with exit 0. |
+| Instabox worker | Offline in sampled registry | Offline in sampled registry | Pi-offline placement exercised against simulated Instabox availability. |
+| Fedora KDE laptop | Enrollment pending | Enrollment pending | Temporary authorization and expiry unverified. |
+| Windows 11 laptop | Enrollment pending | Enrollment pending | Windows CI passed. Local enrollment and full desktop control unverified. |
+| Local Chrome fixture | Forms, files, drag/drop, windows and tabs worked in local QA | Native gestures unverified | Fixture and zoom control exercised through Playwright. |
+
+Native touch, pinch, long press, multi-monitor mapping and scaling still require Observe → Act → Inspect on the enrolled device. The Oracle native gateway was active and 29 shared skill files were present. The existing study methodology document was retrieved through authenticated Drive. The CI study acceptance used synthetic sources. A real academic package, independent semantic review and Telegram-originated completion were not verified.

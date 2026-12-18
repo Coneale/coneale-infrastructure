@@ -1,8 +1,9 @@
 # Coneale owner setup
 
-- Review the exact release and approve the Oracle maintenance request in the existing private Telegram chat while it is pending. See [Production acceptance](PRODUCTION_ACCEPTANCE.md).
+- For a future Oracle release, review the exact SHA and approve its pending maintenance request in the existing private Telegram chat. The recorded Sprint 5 requests completed. See [Production acceptance](PRODUCTION_ACCEPTANCE.md).
 - Use the current legacy MCP URL for account-specific OAuth and discovery testing. See [ChatGPT connector setup](CHATGPT_CONNECTOR_SETUP.md).
 - Confirm Cloudflare Workers Custom Domains and Pages access under the account that owns the domain. Keep the public hostname on its current binding until the standalone site passes preview. See [Cloudflare setup](CLOUDFLARE_SETUP.md) and [Domain migration](DOMAIN_MIGRATION.md).
+- In [Render](https://dashboard.render.com/), use the existing **My Workspace → ai-agent → Settings → Custom Domains** to verify that `ai.bchbenjamin.in` is attached and valid. The Render service endpoint is healthy while requests with the custom hostname return 403. Keep the current DNS and service settings while collecting that provider evidence.
 - Request the ChatGPT data export if desired and keep it private pending a verified importer. See [Memory import](MEMORY_IMPORT.md).
 - Use the existing permanent installers only for a device you want to enroll permanently. See [Temporary node setup](TEMPORARY_NODE_SETUP.md).
 - Review the available browser control paths and the extension's local behavior. See [Browser control setup](BROWSER_CONTROL_SETUP.md).

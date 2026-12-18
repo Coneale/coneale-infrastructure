@@ -40,7 +40,28 @@ p { max-width: 64ch; }
 .action { display: inline-block; margin-top: 8px; padding: 10px 16px; border-radius: 7px; font-weight: 600; text-decoration: none; }
 section + section { margin-block: clamp(64px, 9vw, 96px); scroll-margin-top: 24px; }
 .panel { padding: clamp(16px, 3vw, 28px); background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
-.architecture-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: 8px; }
+.architecture-controls { display: grid; justify-items: center; gap: 24px; max-width: 36rem; margin-inline: auto; }
+.architecture-controls > button { position: relative; width: min(100%, 15rem); }
+.architecture-controls > button::after {
+  content: "";
+  position: absolute;
+  inset: 100% auto auto 50%;
+  width: 1px;
+  height: 25px;
+  background: var(--muted);
+  pointer-events: none;
+}
+.architecture-branches { display: grid; position: relative; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; width: 100%; padding-top: 12px; }
+.architecture-branches::before {
+  content: "";
+  position: absolute;
+  inset: 0 25% auto;
+  height: 12px;
+  border: 1px solid var(--muted);
+  border-bottom: 0;
+  pointer-events: none;
+}
+.architecture-branches > button { overflow-wrap: anywhere; }
 button { min-height: 44px; border: 1px solid var(--border); border-radius: 7px; padding: 8px 12px; color: var(--text); background: var(--surface-raised); font: inherit; cursor: pointer; transition: background-color .18s ease-out, transform .12s ease-out; }
 button:active { transform: scale(.98); }
 button[aria-pressed="true"] { border-color: var(--action); }
