@@ -190,3 +190,33 @@ def test_singleflight_coalescing_and_revocation_epoch_guard(monkeypatch):
         assert calls == 3
     finally:
         oauth.clear_introspection_cache()
+
+
+def test_oauth_introspection_accepts_all_15_public_select_all_scopes(monkeypatch):
+    setup_env(monkeypatch)
+    oauth.clear_introspection_cache()
+    select_all_scopes = (
+        "context:read context:write nodes:read files:read files:write "
+        "terminal:execute services:manage deploy:execute sessions:read "
+        "box:read box:execute beeper:read beeper:write "
+        "integrations:read integrations:write"
+    )
+    monkeypatch.setattr(
+        oauth,
+        "urlopen",
+        lambda req, timeout: _Response(
+            {
+                "active": True,
+                "iss": "https://relay-gcp.bchbenjamin.in/pi",
+                "aud": ["https://relay-gcp.bchbenjamin.in/pi/mcp/mcp"],
+                "sub": "owner-fixture",
+                "client_id": "https://chatgpt.com/oauth/client.json",
+                "scope": select_all_scopes,
+                "exp": int(time.time()) + 60,
+            }
+        ),
+    )
+    res = oauth.introspect_oauth_token("select-all-15-scopes-token-0123456789")
+    assert res is not None
+    assert res["scopes"] == set(select_all_scopes.split())
+    assert "integrations:read" in res["scopes"] and "integrations:write" in res["scopes"]
