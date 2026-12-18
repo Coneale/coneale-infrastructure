@@ -28,9 +28,39 @@ installer targets the existing root-managed Linux Pi service units; other
 worker configurations require a reviewed installer for their service model.
 Do not grant the ordinary execution identity passwordless unrestricted root.
 
+## `remote_ssh_admin` (owner-approved SSH administration)
+`remote_ssh_admin` runs structured non-shell commands against an owner-configured target defined on the worker in `/etc/personal-ai/remote-ssh-targets.json` (root-owned, mode `0600`–`0644`):
+- Payload: `{"target": "<name>", "argv": ["wipefs", "-n", "/dev/sdb"], "privileged": true, "timeout": 30}`. Caller-supplied hosts, users, SSH keys, or arbitrary SSH options (`ProxyCommand`, `StrictHostKeyChecking=no`, etc.) are rejected.
+- Shell interpreters (`sh`, `bash`, `python3`, etc.), privilege escalators (`sudo`, `su`), and shell metacharacters/substitutions are rejected.
+- `pai-worker-admin` verifies `version: 2` Ed25519 owner approval tickets binding `task_id`, `node_id`, `client_id`, `user_identity`, `payload`, `command_digest`, `approval_reason`, `approval_consequences`, `approval_digest`, and `expires`, claims a single-use receipt, drops privileges to the configured `local_user` via `runuser`, and invokes `/usr/bin/ssh` with `BatchMode=yes`, `IdentitiesOnly=yes`, `StrictHostKeyChecking=yes`, `UserKnownHostsFile=<pinned>`, `GlobalKnownHostsFile=/dev/null`, `ForwardAgent=no`, `ProxyCommand=none`, and `-F /dev/null`.
+
+### Remote target provisioning (owner local root on worker, e.g. `pi5`)
+1. Run `sudo python3 deployment/install/provision-worker-admin.py worker --node-id pi5 --public-key /etc/personal-ai/worker-admin-public.pem`.
+2. Verify host key is already pinned (`ssh-keygen -F 129.225.123.226 -f /home/bchbenjamin/.ssh/known_hosts`).
+3. Install `/etc/personal-ai/remote-ssh-targets.json` (`root:root`, mode `0600`):
+```json
+{
+  "version": 1,
+  "targets": {
+    "awarespan-training": {
+      "host": "129.225.123.226",
+      "port": 22,
+      "remote_user": "ubuntu",
+      "local_user": "bchbenjamin",
+      "identity_file": "/home/bchbenjamin/.ssh/awarespan_oci_training",
+      "known_hosts_file": "/home/bchbenjamin/.ssh/known_hosts",
+      "connect_timeout": 10,
+      "allow_privileged": true,
+      "allowed_commands": ["wipefs", "blkid", "fdisk", "lsblk", "df", "findmnt", "stat", "uname", "hostname", "systemctl"]
+    }
+  }
+}
+```
+
 ## Acceptance (not established by local tests)
-Check worker_admin_ready on the actual heartbeat, then submit an independently
-approved admin_exec task for /usr/bin/id -u, timeout 10; verify output 0.
-Submit package_manage {"action":"remove","packages":["firefox"]} and approve
-the exact operation. Verify dpkg-query reports Firefox no longer installed.
+Check `worker_admin_ready` on the actual heartbeat, then submit an independently
+approved `admin_exec` task for `/usr/bin/id -u`, timeout 10; verify output `0`.
+Submit `package_manage` `{"action":"remove","packages":["firefox"]}` and approve
+the exact operation. Verify `dpkg-query` reports Firefox no longer installed.
 No autoremove or purge is used. Never blindly repeat an uncertain operation.
+For `remote_ssh_admin` live AWARESPAN acceptance, run only read-only checks (`wipefs -n /dev/sdb`, `blkid -p /dev/sdb`, `fdisk -l /dev/sdb`) via `pi5`, verify output/hostname/disk identity, and do not modify `/dev/sdb`.

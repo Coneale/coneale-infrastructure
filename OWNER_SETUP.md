@@ -9,5 +9,6 @@
 - Review the available browser control paths and the extension's local behavior. See [Browser control setup](BROWSER_CONTROL_SETUP.md).
 - In the existing [Coneale integrations console](https://relay-gcp.bchbenjamin.in/pi/auth/connections), use **Connect Monid** for the provider OAuth approval or **Discover / Enter key** to enter an authorized Instabox provider secret in the password field. Test scoped tool discovery after either setup. Keep Instabox MCP separate from the Instabox worker.
 - Use a write-scoped client and an owner-only destination for messaging acceptance. See [Beeper setup](BEEPER_SETUP.md).
+- To enable owner-approved privileged remote SSH operations (`remote_ssh_admin`, e.g. AWARESPAN disk inspection from `pi5`), update the worker helper via `provision-worker-admin.py` and configure `/etc/personal-ai/remote-ssh-targets.json` (`0600 root:root`). See [Worker administration](docs/deployment/worker-administration.md).
 
 [Recovery and rollback](RECOVERY_AND_ROLLBACK.md) covers Git, Oracle and DNS rollback entry points. [Sprint status](docs/sprint-5-status.md) records outstanding work.

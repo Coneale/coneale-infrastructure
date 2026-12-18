@@ -45,6 +45,8 @@ def test_client_capabilities_reports_accurate_tool_breakdown(monkeypatch):
     assert "cancel_task" in caps["requires_additional_authorization"]
     assert "sync_cloud_provider" in caps["requires_additional_authorization"]
     assert "owner_maintenance" in caps["policy_excluded_tools"]
+    assert "admin_exec/package_manage" not in caps["policy_excluded_tools"]
+    assert "admin_exec/package_manage/remote_ssh_admin" in caps["requires_additional_authorization"]
     assert caps["temporarily_unavailable"]["status"] == "not_checked"
     assert caps["temporarily_unavailable"]["worker_health_tool"] == "list_nodes"
     assert caps["temporarily_unavailable"]["provider_health_tool"] == "list_cloud_providers"

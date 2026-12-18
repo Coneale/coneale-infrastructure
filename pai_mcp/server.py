@@ -279,12 +279,12 @@ def _validate_task_payload(operation: str, payload: dict[str, Any]) -> None:
         from control_plane.owner_maintenance import validate_request
         validate_request("oracle", payload)
         return
-    if operation in {"admin_exec","package_manage"}:
+    if operation in {"admin_exec", "package_manage", "remote_ssh_admin"}:
         from control_plane.worker_admin import validate_operation
-        validate_operation(operation,payload)
+        validate_operation(operation, payload)
         return
     if operation not in {"exec", "shell", "service_status", "service_restart"}:
-        raise ValueError("operation must be exec, shell, service_status or service_restart")
+        raise ValueError("operation must be exec, shell, service_status, service_restart, admin_exec, package_manage, remote_ssh_admin, or owner_maintenance")
     max_timeout = max_task_timeout_seconds()
     raw_t = payload.get("timeout")
     raw_ts = payload.get("timeout_seconds")
@@ -317,7 +317,7 @@ def _validate_task_payload(operation: str, payload: dict[str, Any]) -> None:
 @server.tool()
 def submit_task(
     node_id: str = "auto",
-    operation: Literal["exec", "shell", "service_status", "service_restart", "admin_exec", "package_manage", "owner_maintenance"] = "exec",
+    operation: Literal["exec", "shell", "service_status", "service_restart", "admin_exec", "package_manage", "remote_ssh_admin", "owner_maintenance"] = "exec",
     payload: dict[str, Any] = ...,
     reason: str | None = None,
     expected_consequences: str | None = None,
@@ -337,6 +337,7 @@ def submit_task(
     service_status / service_restart: {"service": "example.service"}.
     admin_exec: {"argv":["/usr/bin/id","-u"],"timeout":10}; exact root command, independently approved and signed for a provisioned worker. Never include credentials.
     package_manage: {"action":"remove","packages":["firefox"]}; independent owner approval required; supported on provisioned Linux workers.
+    remote_ssh_admin: {"target":"awarespan-training","argv":["wipefs","-n","/dev/sdb"],"privileged":true,"timeout":30}; structured command against a worker-configured remote SSH target with pinned host key and independent owner approval.
     Execution timeout defaults to 300s (configurable up to 3600s via timeout_seconds
     or payload.timeout), separate from synchronous wait_seconds on get_task.
     Use exact operation names; terminal:execute is a scope, not an operation.
@@ -1070,9 +1071,11 @@ def client_capabilities() -> dict[str, Any]:
         else:
             requires_auth[name] = missing
 
+    missing_priv_scopes = [s for s in ("services:manage", "terminal:execute") if s not in scopes]
+    if missing_priv_scopes:
+        requires_auth["admin_exec/package_manage/remote_ssh_admin"] = missing_priv_scopes
+
     policy_excluded: dict[str, str] = {}
-    if client_type == "external-brain" or "nodes:admin" not in scopes:
-        policy_excluded["admin_exec/package_manage"] = "Requires non-external-brain client with nodes:admin and signed approval"
     if "deploy:execute" not in scopes:
         policy_excluded["owner_maintenance"] = "Requires deploy:execute and Telegram approval"
     if "tasks:approve" not in scopes:

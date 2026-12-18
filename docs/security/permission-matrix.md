@@ -17,7 +17,7 @@
 
 ## Client separation
 
-Owner-trusted ChatGPT execution is configured separately from OAuth scopes. See [trusted ChatGPT execution](trusted-chatgpt-execution.md) for the exact client/subject/issuer binding, retained high-impact approvals, deployment, and revocation procedure. External clients still cannot approve their own tasks or administer nodes.
+Owner-trusted ChatGPT execution is configured separately from OAuth scopes. See [trusted ChatGPT execution](trusted-chatgpt-execution.md) for the exact client/subject/issuer binding, retained high-impact approvals, deployment, and revocation procedure. External clients still cannot approve their own tasks (`tasks:approve`) or administer nodes (`nodes:admin`). An authorized external-brain client with `terminal:execute` + `services:manage` may submit `admin_exec`, `package_manage`, `service_restart`, and `remote_ssh_admin` requests into the owner-approval queue (`requires_approval=true`, never auto-approved or self-approved); execution requires an independent owner Telegram approval binding the exact payload digest, identities, expiry, and single-use worker receipt.
 
 Issue one token per client. Do not reuse the AI Gateway key as a Personal AI API token. Production token administration runs as the pai-api system account because the database is not readable by bchbenjamin or node-agent processes.
 

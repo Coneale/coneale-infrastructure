@@ -283,18 +283,54 @@ class TaskRunner:
                 on_output=on_output,
                 cancel_event=cancel_event,
             )
-        if op in {"admin_exec","package_manage"}:
+        if op in {"admin_exec", "package_manage", "remote_ssh_admin"}:
             from control_plane.worker_admin import validate_operation
+
             if task.get("approved") is not True or not task.get("requires_approval"):
-                return {"error":"Package management requires independent owner approval","returncode":126}
+                return {
+                    "error": f"{op} requires independent owner approval",
+                    "failure_reason": "approval_required",
+                    "returncode": 126,
+                }
             try:
-                validate_operation(op,payload)
+                validate_operation(op, payload)
             except ValueError as exc:
-                return {"error":str(exc),"returncode":2}
-            ticket=task.get("worker_admin_ticket")
-            if not isinstance(ticket,str) or not ticket:
-                return {"error":"Signed owner approval missing","returncode":126}
-            return self._run(["worker-admin",ticket],120,privileged=True)
+                return {
+                    "error": str(exc),
+                    "failure_reason": (
+                        "remote_ssh_invalid_command"
+                        if op == "remote_ssh_admin"
+                        else "invalid_request"
+                    ),
+                    "returncode": 2,
+                }
+            ticket = task.get("worker_admin_ticket")
+            if not isinstance(ticket, str) or not ticket:
+                return {
+                    "error": "Signed owner approval missing",
+                    "failure_reason": "signed_approval_missing",
+                    "returncode": 126,
+                }
+            result = self._run(["worker-admin", ticket], 120, privileged=True)
+            if isinstance(result, dict) and isinstance(result.get("stderr"), str):
+                marker = re.search(
+                    r"\n?\[CONEALE_FAILURE_REASON:([a-z0-9_]+)\]\s*$",
+                    result["stderr"],
+                )
+                if marker:
+                    result["failure_reason"] = marker.group(1)
+                    result["stderr"] = result["stderr"][: marker.start()].rstrip()
+                elif (
+                    op == "remote_ssh_admin"
+                    and result.get("returncode") not in (0, None)
+                    and not result.get("failure_reason")
+                ):
+                    from control_plane.remote_ssh import classify_ssh_failure
+
+                    result["failure_reason"] = classify_ssh_failure(
+                        int(result["returncode"]), result.get("stderr", "")
+                    )
+            return result
         if op == "service_status":
             from node_agent.system_management.services import ServiceManager
 
