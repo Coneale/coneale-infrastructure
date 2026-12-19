@@ -52,3 +52,15 @@ helper were installed; a dashboard/charts lookup returned BoardUI, Arc UI
 and Evil Charts. The native SOUL now directs agents to consult this index
 for applicable frontend tasks. No external service/account or project
 dependency was added. Thirteen targeted regression tests passed.
+
+## Design stack expansion — 2026-12-19
+
+Retain existing Taste, Impeccable and Emil adapters. Five additional independently authored guidance adapters are staged in the central catalogue:
+
+- [affectui](../../pai_mcp/shared_skills/affectui/SKILL.md) — Design and review AI agent interfaces, chat, tool traces, task runs and approvals. [Upstream](https://www.affectui.com/docs/agent-skill).
+- [make-interfaces-feel-better](../../pai_mcp/shared_skills/make-interfaces-feel-better/SKILL.md) — Polish interface interaction details, typography, hover and focus feedback. [Upstream](https://github.com/jakubkrehel/make-interfaces-feel-better).
+- [thinkui](../../pai_mcp/shared_skills/thinkui/SKILL.md) — Research real interface patterns before deciding on a design. [Upstream](https://thinkui.xyz).
+- [web-design-guidelines](../../pai_mcp/shared_skills/web-design-guidelines/SKILL.md) — Audit frontend usability, accessibility, responsiveness and interaction quality. [Upstream](https://github.com/vercel-labs/web-interface-guidelines).
+- [anti-ui-slop](../../pai_mcp/shared_skills/anti-ui-slop/SKILL.md) — Prevent generic AI-generated UI with a product-specific brief and finish review. [Upstream](https://github.com/uizze/uizze/tree/main/skills/anti-ui-slop).
+
+For AI-facing products use AffectUI where compatible; for art direction select Taste or ThinkUI-style research; for interaction details select Emil or Make Interfaces Feel Better; for final verification use Impeccable, Vercel guidelines and Anti UI Slop. Choose only relevant guidance. Preserve DESIGN.md, test actual UI states, responsiveness and accessibility, avoid unlicensed copies, and do not enable paid services or third-party installers. No hosted ThinkUI or UIZZE MCP connection is included. These are local guidance adapters and source links, not full upstream installations. Oracle production activation and live discovery verification require the independent authorized deployment workflow.
