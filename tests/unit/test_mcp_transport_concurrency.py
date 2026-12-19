@@ -46,7 +46,11 @@ def test_mixed_transport_calls_overlap_and_keep_request_identity(monkeypatch):
     monkeypatch.setattr(mcp, "_async_auth_client", Auth)
     monkeypatch.setattr(mcp, "_api", fake_api)
     monkeypatch.setattr(mcp, "_SYNC_TOOL_QUEUE_TIMEOUT", 0.05)
-    monkeypatch.setattr(mcp, "list_custom_integrations", lambda identity: [])
+    monkeypatch.setattr(
+        mcp,
+        "custom_integrations_snapshot",
+        lambda identity: ([], {"status": "ready_empty", "configured": True, "visible_count": 0, "error_code": None}),
+    )
     monkeypatch.setattr(mcp, "available_integrations", lambda scopes, **kwargs: {"integrations": []})
 
     async def run():

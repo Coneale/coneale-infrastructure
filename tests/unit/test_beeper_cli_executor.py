@@ -34,6 +34,12 @@ def test_write_arguments_have_a_single_private_file_placeholder():
     assert actual[0] == "send"  # _run adds the executable exactly once.
 
 
+def test_search_chats_cli_fallback_accepts_account_filter():
+    argv = m.command("search_chats", {"query": "Beeper", "limit": 5, "account": "matrix"})
+    assert "--account=matrix" in argv
+    assert argv[-2:] == ["--", "Beeper"]
+
+
 def test_manifest_backed_read_surface_and_group_message_targeting():
     assert {"list_chats", "show_account", "list_contacts", "get_contact",
             "get_message", "message_context", "download_attachment"} <= m.READ_TOOLS
@@ -255,6 +261,67 @@ def test_desktop_rest_adapter_avoids_slow_chats_search_and_maps_errors(monkeypat
     assert err.value.code == "rate_limited"
 
 
+def test_filtered_list_chats_uses_requested_page_size_and_exposes_partial_cursor(monkeypatch):
+    calls = []
+
+    def fetch(base_url, token, path, *, timeout):
+        calls.append((path, timeout))
+        return {
+            "items": [
+                {"id": "low-1", "isLowPriority": True},
+                {"id": "main-1", "isLowPriority": False},
+            ],
+            "hasMore": True,
+            "oldestCursor": "cursor-page-1",
+            "newestCursor": "cursor-newest",
+        }
+
+    monkeypatch.setattr(m, "_desktop_http_get", fetch)
+    result = m._execute_desktop_api(
+        "list_chats",
+        {"limit": 2, "low_priority": False},
+        "http://localhost",
+        "test",
+    )
+    assert "limit=2" in calls[0][0]
+    assert len(result["result"]["data"]) == 1
+    assert result["result"]["data"][0]["id"] == "main-1"
+    assert result["has_more"] is True
+    assert result["oldest_cursor"] == "cursor-page-1"
+    assert result["partial"] is True
+    assert result["partial_reason"] == "filtered_page"
+
+
+def test_rest_search_scopes_chat_scan_to_requested_account(monkeypatch):
+    calls = []
+
+    def resolve(_base_url, _token, account):
+        assert account == "matrix"
+        return ["matrix.owner"]
+
+    def fetch(base_url, token, path, *, timeout):
+        calls.append((path, timeout))
+        return {
+            "items": [
+                {"id": "self", "accountID": "matrix.owner", "title": "Note to self"},
+            ],
+            "hasMore": False,
+            "oldestCursor": "old",
+            "newestCursor": "new",
+        }
+
+    monkeypatch.setattr(m, "_resolve_account_ids", resolve)
+    monkeypatch.setattr(m, "_desktop_http_get", fetch)
+    result = m._execute_desktop_api(
+        "search_chats",
+        {"query": "Note to self", "limit": 5, "account": "matrix"},
+        "http://localhost",
+        "test",
+    )
+    assert len(result["result"]["data"]) == 1
+    assert "accountIDs=matrix.owner" in calls[0][0]
+
+
 def test_list_chats_and_messages_support_cursor_and_direction(monkeypatch):
     import integrations.beeper.cli_executor as m
 
@@ -337,3 +404,78 @@ def test_attachment_cap_includes_base64_expansion(monkeypatch):
     with pytest.raises(m.RequestError) as exc:
         m.execute("download_attachment", {"url": "mxc://beeper/media-1"})
     assert exc.value.code == "result_too_large"
+
+
+def test_stage_chat_export_uses_full_cli_output_and_owner_scoped_chunks(monkeypatch, tmp_path):
+    import hashlib
+    import json
+    from integrations.beeper import cli_executor as m
+
+    argv = m.command("stage_chat_export", {
+        "chat_id": "!chat:beeper.local", "limit": 500, "owner_client_id": "client-a",
+    })
+    assert argv[:2] == ["messages", "export"]
+    assert "--chat=!chat:beeper.local" in argv
+    assert "--limit=500" in argv
+    assert "--output=-" in argv
+    assert "--full" in argv and "--read-only" in argv
+
+    monkeypatch.setattr(m, "IDEMPOTENCY_DB", tmp_path / "state" / "ops.sqlite3")
+    monkeypatch.setattr(m, "ARTIFACT_DIR", tmp_path / "artifacts")
+    payload = json.dumps({"chat_id": "!chat:beeper.local", "messages": [{"id": "m1"}]}).encode()
+    calls = []
+    monkeypatch.setattr(m, "_run", lambda command, timeout=60, binary=False: calls.append((command, timeout, binary)) or payload)
+
+    staged = m.execute("stage_chat_export", {
+        "chat_id": "!chat:beeper.local", "limit": 500, "owner_client_id": "client-a",
+    })
+    assert calls and calls[0][2] is True
+    assert staged["direction"] == "download"
+    assert staged["filename"].endswith(".json")
+    assert staged["sha256"] == hashlib.sha256(payload).hexdigest()
+    chunk = m.execute("read_artifact_chunk", {
+        "artifact_id": staged["artifact_id"], "chunk_index": 0, "owner_client_id": "client-a",
+    })
+    assert base64.b64decode(chunk["content_base64"]) == payload
+    assert chunk["file_sha256"] == staged["sha256"]
+    with pytest.raises(m.RequestError) as err:
+        m.execute("read_artifact_chunk", {
+            "artifact_id": staged["artifact_id"], "chunk_index": 0, "owner_client_id": "client-b",
+        })
+    assert err.value.code == "forbidden"
+    cleaned = m.execute("cleanup_artifact", {
+        "artifact_id": staged["artifact_id"], "owner_client_id": "client-a",
+    })
+    assert cleaned["status"] == "deleted"
+
+
+def test_stage_chat_export_rejects_unbounded_limits_and_extra_flags():
+    from integrations.beeper import cli_executor as m
+    with pytest.raises(m.RequestError):
+        m.command("stage_chat_export", {"chat_id": "chat", "limit": 10001})
+    with pytest.raises(m.RequestError):
+        m.command("stage_chat_export", {"chat_id": "chat", "limit": 100, "out": "/tmp/unsafe"})
+
+
+def test_send_message_reads_back_message_and_delivery_status_without_retry(monkeypatch, tmp_path):
+    import json
+    from integrations.beeper import cli_executor as m
+
+    monkeypatch.setattr(m, "IDEMPOTENCY_DB", tmp_path / "state" / "ops.sqlite3")
+    monkeypatch.setattr(m, "_cli_path", lambda: "/fixed/beeper")
+    cli_calls = []
+    monkeypatch.setattr(m, "_run", lambda argv, timeout=60, **kwargs: cli_calls.append(argv) or json.dumps({"messageID": "m-123"}).encode())
+    monkeypatch.setattr(m, "_desktop_target_config", lambda: ("http://127.0.0.1:23374", "token"))
+    read_calls = []
+    monkeypatch.setattr(m, "_execute_desktop_api", lambda tool, args, *target: read_calls.append((tool, args)) or {
+        "tool": "get_message",
+        "result": {"id": "m-123", "sendStatus": {"status": "SUCCESS", "deliveredToUsers": ["@recipient:beeper.local"]}},
+    })
+    result = m.execute("send_message", {
+        "chat_id": "!chat:beeper.local", "text": "authorized test", "request_id": str(uuid.uuid4()),
+    })
+    assert result["status"] == "sent" and result["verified"] is True
+    assert result["delivery_status"] == "SUCCESS"
+    assert result["delivered_to_users"] == ["@recipient:beeper.local"]
+    assert len(cli_calls) == 1
+    assert read_calls == [("get_message", {"chat_id": "!chat:beeper.local", "message_id": "m-123"})]

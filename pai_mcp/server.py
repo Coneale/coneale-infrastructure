@@ -32,7 +32,7 @@ from pai_mcp.instructions import BRAIN_INSTRUCTIONS
 from control_plane.execution_placement import is_control_plane_node_id, PLACEMENT_ERROR, PLACEMENT_POLICY, NO_WORKERS, select_worker
 from control_plane.config import api_base_url, max_task_timeout_seconds
 from pai_mcp.integrations import available_integrations, call_readonly, call_beeper_write, beeper_health_status
-from pai_mcp.integrations import call_box_probe, list_custom_integrations, call_custom_integration
+from pai_mcp.integrations import call_box_probe, custom_integrations_snapshot, call_custom_integration
 from pai_mcp.hermes_sessions import list_native_conversations as _list_native_conversations
 from pai_mcp.hermes_sessions import read_native_conversation as _read_native_conversation
 import asyncio
@@ -1205,7 +1205,11 @@ def list_integrations() -> dict[str, Any]:
     """Discover explicitly owner-enabled, scoped upstream MCP integrations, functional health, and approved tool schemas."""
     identity = _request_identity()
     result = available_integrations(set(identity["scopes"]), include_live_health=True, probe_if_stale=False)
-    result["integrations"].extend(list_custom_integrations(identity))
+    custom_rows, custom_registry = custom_integrations_snapshot(identity)
+    result["integrations"].extend(custom_rows)
+    # This status is deliberately scoped to the authenticated client. It does
+    # not reveal other clients' grants, stored connections, URLs, or secrets.
+    result["custom_registry"] = custom_registry
     return result
 
 
