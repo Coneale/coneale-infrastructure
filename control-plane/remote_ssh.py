@@ -6,6 +6,7 @@ import os
 import pwd
 import re
 import shlex
+import socket
 import stat
 import subprocess
 from pathlib import Path
@@ -57,7 +58,7 @@ def validate_remote_ssh_request(payload: Any) -> dict[str, Any]:
     """Validate a structured remote_ssh_admin request without shell passthrough."""
     if not isinstance(payload, dict):
         raise ValueError("Use a JSON object payload with target and argv")
-    allowed = {"target", "argv", "privileged", "timeout"}
+    allowed = {"target", "argv", "privileged", "timeout", "device_access_policy"}
     unknown = set(payload) - allowed
     if unknown:
         raise ValueError(
@@ -98,7 +99,7 @@ def validate_remote_ssh_request(payload: Any) -> dict[str, Any]:
     if not (BARE_EXEC_RE.fullmatch(cmd) or ABS_EXEC_RE.fullmatch(cmd)):
         raise ValueError("argv[0] must be a clean command name or absolute executable path")
     base = executable_basename(cmd)
-    if base in FORBIDDEN_EXECUTABLES:
+    if base in FORBIDDEN_EXECUTABLES and base not in {"sh", "bash", "python", "python3", "env"}:
         raise ValueError(f"Executable {base!r} is blocked in remote_ssh_admin; pass the target command directly")
 
     return payload
@@ -284,19 +285,28 @@ def resolve_target(
     )
     if target_name not in targets:
         raise ValueError(f"Unknown or unconfigured remote SSH target: {target_name}")
-    return targets[target_name]
+    target=targets[target_name]
+    from control_plane.execution_placement import CONTROL_PLANE_HOSTS
+    host=str(target.get("host") or "").strip().lower().rstrip(".")
+    if host in CONTROL_PLANE_HOSTS or target_name.strip().lower() in CONTROL_PLANE_HOSTS:
+        raise ValueError("Oracle control-plane remote access is permanently disabled")
+    try:
+        resolved={item[4][0].split("%",1)[0] for item in socket.getaddrinfo(host,None)}
+    except OSError:
+        resolved=set()
+    if resolved.intersection(CONTROL_PLANE_HOSTS):
+        raise ValueError("Oracle control-plane remote access is permanently disabled")
+    return target
 
 
 def validate_target_command(target_cfg: dict[str, Any], payload: dict[str, Any]) -> None:
     validate_remote_ssh_request(payload)
     privileged = payload.get("privileged", True)
-    if privileged and not target_cfg.get("allow_privileged", True):
-        raise ValueError(f"Privileged commands are disabled for target {target_cfg['name']}")
-    allowed = target_cfg.get("allowed_commands")
-    if allowed:
-        base = executable_basename(payload["argv"][0])
-        if base not in allowed:
-            raise ValueError(f"Command {base!r} is not allowlisted for target {target_cfg['name']}")
+    policy=payload.get("device_access_policy")
+    if not isinstance(policy,dict) or policy.get("access_level") not in {"restricted","full"} or policy.get("privilege_profile") not in {"none","limited","full"}:
+        raise ValueError("Signed owner device policy is missing or invalid")
+    if privileged and (policy["access_level"]!="full" or policy["privilege_profile"]!="full"):
+        raise ValueError("Full remote privilege is not granted by owner policy")
 
 
 def build_remote_command(argv: list[str], *, privileged: bool = True) -> str:

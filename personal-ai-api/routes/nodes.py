@@ -3,12 +3,15 @@
 import json
 import os
 import secrets
+import shutil
+import subprocess
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field, model_validator
 
 from control_plane.audit.logger import AuditLogger
+from control_plane.device_access import parse_tailscale_status, validate_device_policy
 from control_plane.storage import get_store
 from control_plane.execution_placement import (
     is_control_plane_node,
@@ -79,7 +82,14 @@ def _node_token(node_id: str, authorization: str | None) -> str:
 
 @router.get("/nodes")
 def list_nodes(client: dict = Depends(require_scope("nodes:read"))):
-    nodes = [{**n, **placement_info(n)} for n in get_store().list_nodes()]
+    store = get_store()
+    nodes = []
+    for node in store.list_nodes():
+        policy = store.get_node_access_policy(node["node_id"]) or {
+            "access_level": "blocked", "device_role": "unassigned", "execution_enabled": False, "privilege_profile": "none"
+        }
+        node_view = {**node, "access_policy": policy}
+        nodes.append({**node_view, **placement_info(node_view)})
     online = online_execution_nodes(nodes)
     return {"nodes": nodes, "online_execution_nodes": [n["node_id"] for n in online],
             "execution_status": "ready" if online else "no_execution_nodes_online",
@@ -211,7 +221,10 @@ def get_node(node_id: str, client: dict = Depends(require_scope("nodes:read"))):
     node = get_store().get_node(node_id)
     if not node:
         raise HTTPException(404, "Node not registered")
-    return {**node, **placement_info(node)}
+    policy = get_store().get_node_access_policy(node_id) or {
+        "access_level": "blocked", "device_role": "unassigned", "execution_enabled": False, "privilege_profile": "none"
+    }
+    return {**node, **placement_info(node), "access_policy": policy}
 
 
 @router.delete("/nodes/{node_id}")
@@ -327,9 +340,27 @@ def node_heartbeat(
 @router.post("/nodes/{node_id}/tasks/next")
 def claim_node_task(node_id: str, authorization: str | None = Header(default=None)):
     _node_token(node_id, authorization)
+    from control_plane.device_access import execution_decision
+    if not execution_decision(get_store().get_node_access_policy(node_id))[0]:
+        raise HTTPException(403, "Node is not assigned as an execution node by owner policy")
     if is_control_plane_node(get_store().get_node(node_id)):
         raise HTTPException(403, PLACEMENT_ERROR)
     task = get_store().claim_next_task(node_id)
+    if task:
+        from control_plane.device_access import access_decision, capability_decision
+        op=task["operation"]; policy=get_store().get_node_access_policy(node_id)
+        if op in {"admin_exec"}:
+            permitted,why=access_decision(policy,privileged=True)
+        elif op in {"package_manage","service_restart"}:
+            permitted,why=capability_decision(policy,op)
+        else:
+            permitted,why=access_decision(policy,privileged=False)
+        if op=="remote_ssh_admin":
+            remote=get_store().get_remote_access_policy(str((task.get("payload") or {}).get("target") or ""))
+            permitted,why=access_decision(remote,privileged=bool((task.get("payload") or {}).get("privileged",True)))
+        if not permitted:
+            get_store().finish_task(task["task_id"],{"returncode":126,"failure_reason":"device_policy_revoked"},f"Owner device policy denied execution: {why}")
+            return None
     if task and task["operation"] in {"admin_exec", "package_manage", "remote_ssh_admin"}:
         from control_plane.worker_admin import signed_ticket
         try:
@@ -417,3 +448,72 @@ def report_task_result(
         },
     )
     return {"status": "recorded", "task": get_store().get_task(task_id)}
+
+
+class DevicePolicyBody(BaseModel):
+    access_level: Literal["blocked", "restricted", "full"]
+    device_role: Literal["unassigned", "execution", "project", "restricted_device", "control_plane"] = "unassigned"
+    execution_enabled: bool = False
+    privilege_profile: Literal["none", "limited", "full"] = "none"
+
+
+class ManualDeviceBody(BaseModel):
+    target_name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+    hostname: str = Field(min_length=1, max_length=255)
+    host: str = Field(min_length=1, max_length=253, pattern=r"^[A-Za-z0-9][A-Za-z0-9.:-]*$")
+    port: int = Field(default=22, ge=1, le=65535)
+
+
+@router.get("/device-access/devices")
+def list_device_access_policies(client: dict = Depends(require_scope("nodes:read"))):
+    return {"devices": get_store().list_device_policies()}
+
+
+@router.post("/device-access/refresh")
+def refresh_tailnet_inventory(client: dict = Depends(require_scope("nodes:admin"))):
+    executable = shutil.which("tailscale")
+    if not executable:
+        raise HTTPException(503, "Tailscale CLI is unavailable on the control plane")
+    try:
+        result = subprocess.run([executable, "status", "--json"], capture_output=True, text=True,
+                                timeout=8, check=True, env={"PATH": "/usr/bin:/bin", "LANG": "C"})
+        payload = json.loads(result.stdout)
+        devices = parse_tailscale_status(payload)
+    except (subprocess.SubprocessError, OSError, json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(503, f"Tailnet inventory refresh failed: {type(exc).__name__}") from exc
+    store = get_store()
+    for device in devices:
+        store.upsert_device_inventory(device)
+    return {"discovered": len(devices), "devices": store.list_device_policies(), "status": "refreshed"}
+
+
+@router.put("/device-access/devices/{device_id}/policy")
+def update_device_access_policy(device_id: str, body: DevicePolicyBody, request: Request,
+                                client: dict = Depends(require_scope("nodes:admin"))):
+    if not (device_id.startswith("ts_") or device_id.startswith("node:") or device_id.startswith("remote:")):
+        raise HTTPException(400, "Invalid device identifier")
+    try:
+        policy = validate_device_policy(body.model_dump())
+        updated = get_store().set_device_policy(device_id, policy, client.get("user", "owner"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not updated:
+        raise HTTPException(404, "Device not found; refresh inventory or register the external target first")
+    AuditLogger().log(client["client_id"], client["user"], device_id, "device_access:update", device_id,
+                      "not_required", "success", request.client.host if request.client else None)
+    return {"device": updated}
+
+
+@router.post("/device-access/remotes", status_code=201)
+def register_external_device(body: ManualDeviceBody, request: Request,
+                             client: dict = Depends(require_scope("nodes:admin"))):
+    from control_plane.execution_placement import CONTROL_PLANE_HOSTS
+    blocked_names = {"oracle", "oci-hermes", "hermes-network-vnic"}
+    candidates = {body.target_name.strip().lower(), body.hostname.strip().lower(), body.host.strip().lower().rstrip(".")}
+    if candidates.intersection(set(CONTROL_PLANE_HOSTS) | blocked_names):
+        raise HTTPException(403, "The Oracle control plane is permanently blocked from remote access")
+    store = get_store()
+    device_id = store.upsert_manual_device(body.target_name, body.hostname, body.host, body.port)
+    AuditLogger().log(client["client_id"], client["user"], device_id, "device_access:register_external", body.target_name,
+                      "not_required", "success", request.client.host if request.client else None)
+    return {"device": store.get_device_policy(device_id)}

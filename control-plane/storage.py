@@ -110,6 +110,16 @@ class SQLiteStore:
               tailscale_ip TEXT, node_token_hash TEXT, registered_at TEXT NOT NULL,
               last_seen TEXT, metadata_json TEXT NOT NULL DEFAULT '{}'
             );
+            CREATE TABLE IF NOT EXISTS device_access_policies (
+              device_id TEXT PRIMARY KEY, source TEXT NOT NULL, hostname TEXT NOT NULL,
+              dns_name TEXT NOT NULL DEFAULT '', os TEXT NOT NULL DEFAULT 'unknown',
+              tailscale_ips_json TEXT NOT NULL DEFAULT '[]', target_name TEXT, host TEXT, port INTEGER,
+              online INTEGER NOT NULL DEFAULT 0, last_seen TEXT, is_self INTEGER NOT NULL DEFAULT 0,
+              access_level TEXT NOT NULL DEFAULT 'blocked', device_role TEXT NOT NULL DEFAULT 'unassigned',
+              execution_enabled INTEGER NOT NULL DEFAULT 0, privilege_profile TEXT NOT NULL DEFAULT 'none',
+              updated_at TEXT NOT NULL, updated_by TEXT NOT NULL DEFAULT 'system'
+            );
+            CREATE INDEX IF NOT EXISTS idx_device_policy_target ON device_access_policies(target_name);
             CREATE TABLE IF NOT EXISTS tasks (
               task_id TEXT PRIMARY KEY, target_node TEXT NOT NULL, operation TEXT NOT NULL,
               payload_json TEXT NOT NULL, required_scope TEXT NOT NULL, client_id TEXT NOT NULL,
@@ -239,6 +249,16 @@ class SQLiteStore:
               updated_at TEXT NOT NULL
             );
             """)
+            # Owner-designated Pi5 full execution; Oracle is permanently blocked.
+            db.execute("""INSERT OR IGNORE INTO device_access_policies (device_id,source,hostname,access_level,device_role,execution_enabled,privilege_profile,updated_at,updated_by) VALUES('node:pi5','registered_node','raspberrypi','full','execution',1,'full',datetime('now'),'owner-migration')""")
+            db.execute("""INSERT OR IGNORE INTO device_access_policies (device_id,source,hostname,access_level,device_role,execution_enabled,privilege_profile,is_self,updated_at,updated_by) VALUES('node:oracle','control_plane','oracle','blocked','control_plane',0,'none',1,datetime('now'),'owner-migration')""")
+            for control_id in ("oci-hermes", "hermes-agent", "hermes-network-vnic"):
+                db.execute("""INSERT OR IGNORE INTO device_access_policies
+                    (device_id,source,hostname,access_level,device_role,execution_enabled,privilege_profile,is_self,updated_at,updated_by)
+                    VALUES(?,'control_plane',?,'blocked','control_plane',0,'none',1,datetime('now'),'owner-migration')""",(f"node:{control_id}",control_id))
+            db.execute("""INSERT OR IGNORE INTO device_access_policies
+                (device_id,source,hostname,target_name,host,port,access_level,device_role,execution_enabled,privilege_profile,updated_at,updated_by)
+                VALUES('remote:awarespan-training','manual','AWARESPAN training VM','awarespan-training','129.225.123.226',22,'blocked','project',0,'none',datetime('now'),'owner-migration')""")
             node_columns = {
                 row["name"] for row in db.execute("PRAGMA table_info(nodes)").fetchall()
             }
@@ -457,6 +477,82 @@ class SQLiteStore:
                     canonical_json(allowed_modes),
                 ),
             )
+            db.execute("""INSERT OR IGNORE INTO device_access_policies
+                (device_id,source,hostname,access_level,device_role,execution_enabled,privilege_profile,updated_at,updated_by)
+                VALUES(?,?,?,'blocked','unassigned',0,'none',?,'system-registration')""",
+                (f"node:{data['node_id']}","registered_node",data.get("hostname",data["node_id"]),now))
+
+    def upsert_device_inventory(self, device: dict[str, Any]) -> None:
+        from control_plane.device_access import validate_device_policy
+        did,ips=str(device["device_id"]),device.get("tailscale_ips") or []; self_device=bool(device.get("is_self"))
+        with self.connect() as db:
+            old=db.execute("SELECT * FROM device_access_policies WHERE device_id=?",(did,)).fetchone()
+            matched=None
+            if ips:
+                q=",".join("?" for _ in ips); matched=db.execute(f"SELECT node_id FROM nodes WHERE tailscale_ip IN ({q}) LIMIT 1",tuple(ips)).fetchone()
+            legacy=db.execute("SELECT * FROM device_access_policies WHERE device_id=?",(f"node:{matched['node_id']}",)).fetchone() if matched else None
+            prior=old or legacy
+            pol=({"access_level":"blocked","device_role":"control_plane","execution_enabled":False,"privilege_profile":"none"} if self_device else
+                 {"access_level":prior["access_level"],"device_role":prior["device_role"],"execution_enabled":bool(prior["execution_enabled"]),"privilege_profile":prior["privilege_profile"]} if prior else
+                 {"access_level":"blocked","device_role":"unassigned","execution_enabled":False,"privilege_profile":"none"})
+            pol=validate_device_policy(pol,is_control_plane=self_device)
+            db.execute("""INSERT INTO device_access_policies (device_id,source,hostname,dns_name,os,tailscale_ips_json,online,last_seen,is_self,access_level,device_role,execution_enabled,privilege_profile,updated_at,updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET source=excluded.source,hostname=excluded.hostname,dns_name=excluded.dns_name,os=excluded.os,tailscale_ips_json=excluded.tailscale_ips_json,online=excluded.online,last_seen=excluded.last_seen,is_self=excluded.is_self,access_level=CASE WHEN device_access_policies.is_self=1 THEN 'blocked' ELSE device_access_policies.access_level END,device_role=CASE WHEN device_access_policies.is_self=1 THEN 'control_plane' ELSE device_access_policies.device_role END,execution_enabled=CASE WHEN device_access_policies.is_self=1 THEN 0 ELSE device_access_policies.execution_enabled END,privilege_profile=CASE WHEN device_access_policies.is_self=1 THEN 'none' ELSE device_access_policies.privilege_profile END""",
+                (did,"tailscale",device.get("hostname","unknown"),device.get("dns_name",""),device.get("os","unknown"),canonical_json(ips),int(bool(device.get("online"))),device.get("last_seen"),int(self_device),pol["access_level"],pol["device_role"],int(pol["execution_enabled"]),pol["privilege_profile"],utcnow(),"system"))
+
+    def upsert_manual_device(self,target_name:str,hostname:str,host:str,port:int=22)->str:
+        did="remote:"+target_name
+        with self.connect() as db:
+            db.execute("""INSERT INTO device_access_policies (device_id,source,hostname,target_name,host,port,access_level,device_role,execution_enabled,privilege_profile,updated_at,updated_by) VALUES(?,'manual',?,?,?,?,'blocked','unassigned',0,'none',?,'owner') ON CONFLICT(device_id) DO UPDATE SET hostname=excluded.hostname,host=excluded.host,port=excluded.port""",(did,hostname,target_name,host,port,utcnow()))
+        return did
+
+    def set_device_policy(self,device_id:str,policy:dict[str,Any],updated_by:str)->dict[str,Any]|None:
+        from control_plane.device_access import validate_device_policy
+        with self.connect() as db:
+            row=db.execute("SELECT * FROM device_access_policies WHERE device_id=?",(device_id,)).fetchone()
+            if not row:return None
+            clean=validate_device_policy(policy,is_control_plane=bool(row["is_self"]) or row["device_role"]=="control_plane")
+            db.execute("UPDATE device_access_policies SET access_level=?,device_role=?,execution_enabled=?,privilege_profile=?,updated_at=?,updated_by=? WHERE device_id=?",(clean["access_level"],clean["device_role"],int(clean["execution_enabled"]),clean["privilege_profile"],utcnow(),updated_by,device_id))
+            if row["source"] == "tailscale":
+                ips=json.loads(row["tailscale_ips_json"])
+                if ips:
+                    marks=",".join("?" for _ in ips)
+                    nodes=db.execute(f"SELECT node_id FROM nodes WHERE tailscale_ip IN ({marks})",tuple(ips)).fetchall()
+                    for node in nodes:
+                        db.execute("UPDATE device_access_policies SET access_level=?,device_role=?,execution_enabled=?,privilege_profile=?,updated_at=?,updated_by=? WHERE device_id=?",
+                            (clean["access_level"],clean["device_role"],int(clean["execution_enabled"]),clean["privilege_profile"],utcnow(),updated_by,f"node:{node['node_id']}"))
+            elif row["source"] == "registered_node":
+                node=db.execute("SELECT tailscale_ip FROM nodes WHERE node_id=?",(device_id.removeprefix("node:"),)).fetchone()
+                if node and node["tailscale_ip"]:
+                    for peer in db.execute("SELECT device_id,tailscale_ips_json FROM device_access_policies WHERE source='tailscale'").fetchall():
+                        if node["tailscale_ip"] in json.loads(peer["tailscale_ips_json"]):
+                            db.execute("UPDATE device_access_policies SET access_level=?,device_role=?,execution_enabled=?,privilege_profile=?,updated_at=?,updated_by=? WHERE device_id=?",
+                                (clean["access_level"],clean["device_role"],int(clean["execution_enabled"]),clean["privilege_profile"],utcnow(),updated_by,peer["device_id"]))
+        return self.get_device_policy(device_id)
+
+    def get_device_policy(self,device_id:str)->dict[str,Any]|None:
+        with self.connect() as db: row=db.execute("SELECT * FROM device_access_policies WHERE device_id=?",(device_id,)).fetchone()
+        if not row:return None
+        out=dict(row);out["tailscale_ips"]=json.loads(out.pop("tailscale_ips_json"))
+        for k in ("online","is_self","execution_enabled"):out[k]=bool(out[k])
+        return out
+
+    def list_device_policies(self)->list[dict[str,Any]]:
+        with self.connect() as db: rows=db.execute("SELECT device_id FROM device_access_policies ORDER BY source,hostname,device_id").fetchall()
+        return [p for r in rows if (p:=self.get_device_policy(r["device_id"])) is not None]
+
+    def get_node_access_policy(self,node_id:str)->dict[str,Any]|None:
+        node=self.get_node(node_id)
+        direct=self.get_device_policy(f"node:{node_id}")
+        policy=direct
+        if policy is None and node and node.get("tailscale_ip"):
+            policy=next((p for p in self.list_device_policies() if node["tailscale_ip"] in p.get("tailscale_ips",[])),None)
+        if policy is not None and policy.get("access_level")=="restricted":
+            metadata=(node or {}).get("metadata") or {}
+            policy["restricted_executor_ready"]=metadata.get("restricted_executor_ready") is True
+        return policy
+
+    def get_remote_access_policy(self,target_name:str)->dict[str,Any]|None:
+        return next((p for p in self.list_device_policies() if p.get("target_name")==target_name),None)
 
     def verify_node_token(self, node_id: str, token: str) -> bool:
         now = utcnow()

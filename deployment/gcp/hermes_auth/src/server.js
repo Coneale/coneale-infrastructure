@@ -594,8 +594,9 @@ async function nodesPage(ctx){
     ...(reqBrowser?{require_browser:'true'}:{}),
     ...(reqDesktop?{require_desktop:'true'}:{}),
   });
-  const [data,preview]=await Promise.all([paiApi('/v1/nodes'),paiApi('/v1/nodes/placement-preview?'+previewQuery.toString())]);
+  const [data,preview,deviceData]=await Promise.all([paiApi('/v1/nodes'),paiApi('/v1/nodes/placement-preview?'+previewQuery.toString()),paiApi('/v1/device-access/devices')]);
   const nodes=data?.nodes||[];
+  const devices=deviceData?.devices||[];
   const cards=nodes.map(n=>{
     const m=n.metadata||{};
     const memAvail=m.memory_available_kb?Math.round(m.memory_available_kb/1024)+' MiB':'Unknown';
@@ -629,7 +630,23 @@ async function nodesPage(ctx){
     +(preview?'<p>Decision: '+statusPill(preview.reason_code)+' Selected: <span class="mono">'+escapeHtml(preview.selected_node||'none')+'</span> — '+escapeHtml(preview.explanation||'')+'</p>'
       +(preview.rejected_workers?.length?'<ul>'+preview.rejected_workers.map(r=>'<li><span class="mono">'+escapeHtml(r.node_id)+'</span> ('+escapeHtml(r.status)+'): '+escapeHtml((r.reasons||[]).join('; '))+'</li>').join('')+'</ul>':'')
       :'<p class="hint">Placement preview unavailable.</p>')+'</section>';
-  ownerPage(ctx,{title:'Execution nodes',subtitle:'Authoritative worker inventory, hardware utilization, workload eligibility, and placement preview.',body:ownerNavigation+previewBox+(nodes.length?'<div class="console-grid">'+cards+'</div>':'<p class="empty-state">No execution workers registered or API unavailable.</p>')});
+  const policyCards=devices.map(d=>{
+    const locked=Boolean(d.is_self)||d.device_role==='control_plane';
+    const opt=(value,current)=>'<option value=\"'+value+'\"'+(value===current?' selected':'')+'>'+value+'</option>';
+    const form='<form method=\"post\" action=\"/pi/auth/nodes/access-policy\"><input type=\"hidden\" name=\"csrf\" value=\"{{CSRF}}\"><input type=\"hidden\" name=\"device_id\" value=\"'+escapeHtml(d.device_id)+'\">'
+      +'<div class=\"inline-grid\"><div><label>Access</label><select name=\"access_level\">'+['blocked','restricted','full'].map(v=>opt(v,d.access_level)).join('')+'</select></div>'
+      +'<div><label>Role</label><select name=\"device_role\">'+['unassigned','execution','project','restricted_device'].map(v=>opt(v,d.device_role)).join('')+'</select></div>'
+      +'<div><label>Privilege</label><select name=\"privilege_profile\">'+['none','limited','full'].map(v=>opt(v,d.privilege_profile)).join('')+'</select></div>'
+      +'<div><label>Execution enabled</label><select name=\"execution_enabled\">'+opt('false',String(d.execution_enabled))+opt('true',String(d.execution_enabled))+'</select></div>'
+      +'<div><button class=\"primary\" '+(locked?'disabled':'')+'>Save policy</button></div></div></form>';
+    return '<article class=\"console-card\"><h3>'+escapeHtml(d.hostname)+' '+statusPill(d.online?'online':'offline')+'</h3><p class=\"mono\">'+escapeHtml(d.device_id)+' · '+escapeHtml(d.source)+'</p><p>'+escapeHtml((d.tailscale_ips||[]).join(', ')||d.host||'No address')+'</p><p>Access '+statusPill(d.access_level)+' · '+escapeHtml(d.device_role)+' · privilege '+escapeHtml(d.privilege_profile)+'</p>'+(locked?'<p>Control plane: permanently blocked.</p>':form)+'</article>';
+  }).join('');
+  const policyPanel='<section class=\"panel\" id=\"access-policies\"><h2>Tailnet &amp; device access policy</h2><p>Unknown devices default to blocked. Access, execution eligibility and privilege are separate owner-controlled settings.</p>'
+    +'<form method=\"post\" action=\"/pi/auth/nodes/refresh-tailnet\"><input type=\"hidden\" name=\"csrf\" value=\"{{CSRF}}\"><button class=\"secondary\">Refresh Tailnet inventory</button></form>'
+    +(devices.length?'<div class=\"console-grid\">'+policyCards+'</div>':'<p class=\"empty-state\">No Tailnet inventory. Refresh to discover devices.</p>')
+    +'<h3>Register external SSH target</h3><form method=\"post\" action=\"/pi/auth/nodes/register-remote\" class=\"inline-grid\"><input type=\"hidden\" name=\"csrf\" value=\"{{CSRF}}\">'
+    +'<div><label>Target ID</label><input name=\"target_name\" required placeholder=\"awarespan-training\"></div><div><label>Hostname</label><input name=\"hostname\" required></div><div><label>Host/IP</label><input name=\"host\" required></div><div><label>Port</label><input name=\"port\" type=\"number\" min=\"1\" max=\"65535\" value=\"22\"></div><div><button class=\"primary\">Register blocked target</button></div></form></section>';
+  ownerPage(ctx,{title:'Execution nodes',subtitle:'Authoritative worker inventory, hardware utilization, workload eligibility, and placement preview.',body:ownerNavigation+previewBox+policyPanel+(nodes.length?'<div class="console-grid">'+cards+'</div>':'<p class="empty-state">No execution workers registered or API unavailable.</p>')});
 }
 async function cloudPage(ctx,notice=''){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
@@ -742,6 +759,23 @@ async function settingsPage(ctx){
 }
 router.get('/auth/overview',overviewPage);
 router.get('/auth/nodes',nodesPage);
+router.post('/auth/nodes/refresh-tailnet',async ctx=>{
+  if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+  const result=await paiApi('/v1/device-access/refresh','POST',{});
+  ctx.redirect('/pi/auth/nodes?notice='+encodeURIComponent(result?'Tailnet inventory refreshed.':'Tailnet refresh failed.'));ctx.status=303;
+});
+router.post('/auth/nodes/access-policy',async ctx=>{
+  if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+  const b=ctx.request.body||{};const id=String(b.device_id||'');
+  const policy={access_level:String(b.access_level||''),device_role:String(b.device_role||'unassigned'),execution_enabled:b.execution_enabled==='true',privilege_profile:String(b.privilege_profile||'none')};
+  const result=await paiApi('/v1/device-access/devices/'+encodeURIComponent(id)+'/policy','PUT',policy);
+  ctx.redirect('/pi/auth/nodes?notice='+encodeURIComponent(result?'Device policy saved.':'Policy rejected or device not found.'));ctx.status=303;
+});
+router.post('/auth/nodes/register-remote',async ctx=>{
+  if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+  const b=ctx.request.body||{};const result=await paiApi('/v1/device-access/remotes','POST',{target_name:String(b.target_name||''),hostname:String(b.hostname||''),host:String(b.host||''),port:Number(b.port||22)});
+  ctx.redirect('/pi/auth/nodes?notice='+encodeURIComponent(result?'External target registered as blocked. Assign its policy below.':'External target registration failed.'));ctx.status=303;
+});
 router.get('/auth/cloud',ctx=>cloudPage(ctx));
 router.post('/auth/cloud',async ctx=>{
   if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
