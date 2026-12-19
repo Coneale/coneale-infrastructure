@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, model_validator
 
 from control_plane.audit.logger import AuditLogger
+from control_plane.device_access import access_decision, capability_decision, execution_decision
 from control_plane.authorization.scopes import (
     ScopeValidator,
     is_trusted_execution_client,
@@ -139,8 +140,17 @@ def submit_task(
         trusted_execution = False
     else:
         if resolved_target == "auto":
+            store = get_store()
+            candidates = []
+            for candidate in store.list_nodes():
+                policy = store.get_node_access_policy(candidate["node_id"]) or {
+                    "access_level": "blocked", "device_role": "unassigned", "execution_enabled": False, "privilege_profile": "none"
+                }
+                view = {**candidate, "access_policy": policy}
+                from control_plane.execution_placement import placement_info
+                candidates.append({**view, **placement_info(view)})
             decision = explain_worker_placement(
-                get_store().list_nodes(),
+                candidates,
                 target_node="auto",
                 required_capabilities=body.required_capabilities,
                 required_tools=body.required_tools,
@@ -164,6 +174,28 @@ def submit_task(
             raise HTTPException(403, PLACEMENT_ERROR)
         if not node:
             raise HTTPException(404, f"Target node '{resolved_target}' is not registered")
+        store = get_store()
+        node_policy = store.get_node_access_policy(resolved_target)
+        if node_policy is None:
+            raise HTTPException(403, "Target node has no owner-assigned device access policy")
+        if body.operation in {"exec", "shell", "service_status", "service_restart", "admin_exec", "package_manage", "remote_ssh_admin"}:
+            if body.operation in {"exec", "shell", "remote_ssh_admin"}:
+                allowed, policy_reason = execution_decision(node_policy)
+            elif body.operation in {"service_restart", "package_manage"}:
+                allowed, policy_reason = capability_decision(node_policy, body.operation)
+            else:
+                allowed, policy_reason = access_decision(node_policy, privileged=body.operation == "admin_exec")
+            if not allowed:
+                raise HTTPException(403, f"Device access policy denied operation: {policy_reason}")
+        if body.operation == "remote_ssh_admin":
+            remote_policy = store.get_remote_access_policy(str(body.payload.get("target") or ""))
+            allowed, policy_reason = access_decision(remote_policy, privileged=bool(body.payload.get("privileged", True)))
+            if not allowed:
+                raise HTTPException(403, f"Remote target access policy denied operation: {policy_reason}")
+            body.payload["device_access_policy"] = {
+                "access_level": remote_policy["access_level"],
+                "privilege_profile": remote_policy.get("privilege_profile", "none"),
+            }
         node_online = node.get("status") == "online"
         if not node_online and not body.allow_offline_queue:
             eligible = online_execution_nodes(get_store().list_nodes())
@@ -524,6 +556,16 @@ def approve_task(
         raise HTTPException(404, "Task not found")
     if not task["requires_approval"] or task["status"] != "approval_required":
         raise HTTPException(409, "Task is not awaiting approval")
+    if task.get("operation") != OPERATION:
+        store = get_store()
+        node_policy = store.get_node_access_policy(task["target_node"])
+        if not execution_decision(node_policy)[0]:
+            raise HTTPException(403, "Owner device policy no longer permits this execution node")
+        if task.get("operation") == "remote_ssh_admin":
+            remote_policy = store.get_remote_access_policy(str((task.get("payload") or {}).get("target") or ""))
+            allowed, policy_reason = access_decision(remote_policy, privileged=bool((task.get("payload") or {}).get("privileged", True)))
+            if not allowed:
+                raise HTTPException(403, f"Remote target policy no longer permits this task: {policy_reason}")
     if client["client_type"] != "admin" or not client["client_id"].startswith("owner-approval-bridge-"):
         raise HTTPException(403, "Owner decisions must come from the verified Telegram approval bridge")
     cutoff = (datetime.now(timezone.utc) - APPROVAL_TTL).isoformat()

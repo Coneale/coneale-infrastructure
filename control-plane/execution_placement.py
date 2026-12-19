@@ -34,7 +34,14 @@ def is_control_plane_node(node: Any) -> bool:
 
 def placement_info(node: dict[str, Any]) -> dict[str, Any]:
     blocked = is_control_plane_node(node)
-    return {"execution_allowed": not blocked, "execution_role": "control_plane_only" if blocked else "worker"}
+    policy = node.get("access_policy")
+    if policy is not None:
+        from control_plane.device_access import execution_decision
+        allowed, reason = execution_decision(policy)
+        blocked = blocked or not allowed
+    else:
+        reason = "control_plane_only" if blocked else "legacy_unmanaged"
+    return {"execution_allowed": not blocked, "execution_role": "control_plane_only" if is_control_plane_node(node) else ("worker" if not blocked else "not_assigned"), "execution_policy_reason": reason}
 
 PLACEMENT_POLICY = {
     "control_plane_only": "Oracle Hermes (hermes-network-vnic)",
@@ -46,7 +53,16 @@ PLACEMENT_POLICY = {
 
 
 def online_execution_nodes(nodes):
-    return [n for n in nodes if n.get("status") == "online" and not is_control_plane_node(n)]
+    from control_plane.device_access import execution_decision
+    result = []
+    for node in nodes:
+        if node.get("status") != "online" or is_control_plane_node(node):
+            continue
+        policy = node.get("access_policy")
+        if policy is not None and not execution_decision(policy)[0]:
+            continue
+        result.append(node)
+    return result
 
 
 def _worker_capabilities(node: dict[str, Any]) -> set[str]:
@@ -130,6 +146,15 @@ def explain_worker_placement(
         nid = str(node.get("node_id") or "")
         if is_control_plane_node(node):
             continue
+        policy = node.get("access_policy")
+        if policy is not None:
+            from control_plane.device_access import execution_decision
+            policy_allowed, policy_reason = execution_decision(policy)
+            if not policy_allowed:
+                if pinned:
+                    rejected.append({"node_id": nid, "status": "access_blocked", "reasons": [policy_reason]})
+                    missing_summary.add("device_access_policy")
+                continue
         if pinned and nid != target_node:
             continue
         status = str(node.get("status") or "offline")

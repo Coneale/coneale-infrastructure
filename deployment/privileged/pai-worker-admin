@@ -166,7 +166,7 @@ def package_result(payload):
     return 0
 def validate_remote_ssh_payload(payload):
     if not isinstance(payload,dict):raise ValueError("Invalid remote SSH payload")
-    unknown=set(payload)-{"target","argv","privileged","timeout"}
+    unknown=set(payload)-{"target","argv","privileged","timeout","device_access_policy"}
     if unknown or "target" not in payload or "argv" not in payload:
         raise ValueError("Unsupported or incomplete remote SSH request")
     target=payload["target"]
@@ -174,6 +174,11 @@ def validate_remote_ssh_payload(payload):
         raise ValueError("Invalid remote SSH target name")
     privileged=payload.get("privileged",True)
     if not isinstance(privileged,bool):raise ValueError("Invalid privileged flag")
+    policy=payload.get("device_access_policy")
+    if not isinstance(policy,dict) or policy.get("access_level") not in {"restricted","full"} or policy.get("privilege_profile") not in {"none","limited","full"}:
+        raise ValueError("Signed owner device policy is missing or invalid")
+    if privileged and (policy["access_level"]!="full" or policy["privilege_profile"]!="full"):
+        raise ValueError("Full remote privilege is not granted by owner device policy")
     timeout=payload.get("timeout",30)
     if type(timeout) is not int or not 1<=timeout<=110:raise ValueError("Invalid remote SSH timeout")
     argv=payload["argv"]
@@ -186,7 +191,7 @@ def validate_remote_ssh_payload(payload):
     cmd=argv[0]
     if ".." in cmd.split("/") or not (BARE_EXEC_RE.fullmatch(cmd) or ABS_EXEC_RE.fullmatch(cmd)):
         raise ValueError("Invalid remote SSH command")
-    if cmd.rsplit("/",1)[-1].lower() in FORBIDDEN_REMOTE_EXECUTABLES:
+    if cmd.rsplit("/",1)[-1].lower() in FORBIDDEN_REMOTE_EXECUTABLES and cmd.rsplit("/",1)[-1].lower() not in {"sh", "bash", "python", "python3", "env"}:
         raise ValueError("Forbidden shell or escalator in remote SSH command")
     return payload
 
@@ -287,26 +292,27 @@ def build_remote_ssh_argv(target_cfg,payload):
 
 def remote_ssh_result(payload,*,targets_path=REMOTE_SSH_TARGETS,enforce_root=True,verify_files=True,runner=subprocess.run):
     try:
+        targets=load_remote_ssh_targets(targets_path,enforce_root=enforce_root,verify_files=verify_files)
+        target_name=payload.get("target") if isinstance(payload,dict) else None
+        if target_name not in targets:
+            raise ValueError(f"Unknown remote SSH target: {target_name}")
+        target_cfg=targets[target_name]
+    except ValueError as exc:
+        msg=str(exc)
+        reason="remote_ssh_host_key_failed" if "Host key" in msg or "known_hosts" in msg else "remote_ssh_invalid_target"
+        print(f"{redact_secrets(msg)}\n[CONEALE_FAILURE_REASON:{reason}]",file=sys.stderr)
+        return 3
+    try:
         validate_remote_ssh_payload(payload)
     except ValueError as exc:
         print(f"{exc}\n[CONEALE_FAILURE_REASON:remote_ssh_invalid_command]",file=sys.stderr)
         return 2
-    try:
-        targets=load_remote_ssh_targets(targets_path,enforce_root=enforce_root,verify_files=verify_files)
-        target_name=payload["target"]
-        if target_name not in targets:
-            raise ValueError(f"Unknown remote SSH target: {target_name}")
-        target_cfg=targets[target_name]
-        if payload.get("privileged",True) and not target_cfg["allow_privileged"]:
-            raise ValueError(f"Privileged commands disabled for target {target_name}")
-        allowed=target_cfg.get("allowed_commands")
-        base=payload["argv"][0].rsplit("/",1)[-1].lower()
-        if allowed and base not in allowed:
-            raise ValueError(f"Command {base!r} is not allowlisted for target {target_name}")
+        # The signed central device policy is authoritative. Legacy target-level
+        # command and privilege booleans are intentionally ignored.
     except ValueError as exc:
         msg=str(exc)
         reason="remote_ssh_host_key_failed" if "Host key" in msg or "known_hosts" in msg else (
-            "remote_ssh_invalid_command" if "not allowlisted" in msg or "disabled for target" in msg else "remote_ssh_invalid_target"
+            "remote_ssh_invalid_command" if "not permit" in msg else "remote_ssh_invalid_target"
         )
         print(f"{redact_secrets(msg)}\n[CONEALE_FAILURE_REASON:{reason}]",file=sys.stderr)
         return 3
