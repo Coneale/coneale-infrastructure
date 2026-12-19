@@ -27,7 +27,7 @@ def validate_admin_request(payload):
     return payload
 
 
-def validate_operation(operation, payload):
+def validate_operation(operation, payload, *, temporary_policy=None):
     if operation == "admin_exec":
         return validate_admin_request(payload)
     if operation == "package_manage":
@@ -35,7 +35,7 @@ def validate_operation(operation, payload):
         return validate_package_request(payload)
     if operation == "remote_ssh_admin":
         from control_plane.remote_ssh import validate_remote_ssh_request
-        return validate_remote_ssh_request(payload)
+        return validate_remote_ssh_request(payload, temporary_policy=temporary_policy)
     raise ValueError("Unknown privileged operation")
 
 
@@ -73,11 +73,29 @@ def signer_ready(key=None):
         return False
 
 
-def signed_ticket(task, key=None):
+def signed_ticket(task, key=None, *, temp_access_path=None):
     key = SIGNING_KEY if key is None else Path(key)
-    if task.get("status") != "running" or task.get("approved") is not True or task.get("requires_approval") is not True:
+    temp_policy = None
+    temp_policy_id = task.get("temporary_policy_id")
+    if task.get("operation") == "remote_ssh_admin" and temp_policy_id:
+        from control_plane.remote_ssh import DEFAULT_TEMP_ACCESS_PATH, load_temporary_access_policy
+
+        temp_policy = load_temporary_access_policy(
+            target_name=(task.get("payload") or {}).get("target"),
+            node_id=task.get("target_node"),
+            client_id=task.get("client_id"),
+            user_identity=task.get("user_identity"),
+            policy_id=temp_policy_id,
+            path=DEFAULT_TEMP_ACCESS_PATH if temp_access_path is None else temp_access_path,
+        )
+        if temp_policy is None:
+            raise ValueError("Temporary AWARESPAN access policy expired or missing")
+    is_temp_authorized = bool(temp_policy and temp_policy.get("skip_per_command_approval"))
+    if task.get("status") != "running":
         raise ValueError("Independent owner approval required")
-    validate_operation(task["operation"], task["payload"])
+    if not is_temp_authorized and (task.get("approved") is not True or task.get("requires_approval") is not True):
+        raise ValueError("Independent owner approval required")
+    validate_operation(task["operation"], task["payload"], temporary_policy=temp_policy)
     computed_digest = task_approval_digest(task)
     stored_digest = task.get("approval_digest")
     if stored_digest and stored_digest != computed_digest:
@@ -86,7 +104,7 @@ def signed_ticket(task, key=None):
         raise ValueError("Owner approval digest missing")
     expires_at = task.get("approval_expires_at")
     if expires_at:
-        exp_dt = datetime.fromisoformat(expires_at)
+        exp_dt = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
         if exp_dt.tzinfo is None:
             exp_dt = exp_dt.replace(tzinfo=timezone.utc)
         if exp_dt <= datetime.now(timezone.utc):

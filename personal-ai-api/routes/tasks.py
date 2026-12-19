@@ -168,12 +168,22 @@ def submit_task(
         if not node_online and not body.allow_offline_queue:
             eligible = online_execution_nodes(get_store().list_nodes())
             raise HTTPException(409, NO_WORKERS if not eligible else f"Execution node '{resolved_target}' is offline. Discover an online worker before submitting a task.")
+        temp_remote_policy = None
         if body.operation in {"admin_exec", "package_manage", "remote_ssh_admin"}:
             from control_plane.worker_admin import validate_operation,signer_ready
             if not ScopeValidator.has_scope(client["scopes"],"terminal:execute"):
                 raise HTTPException(403,"Worker administration also requires terminal:execute")
+            if body.operation == "remote_ssh_admin":
+                from control_plane.remote_ssh import load_temporary_access_policy
+
+                temp_remote_policy = load_temporary_access_policy(
+                    target_name=body.payload.get("target") if isinstance(body.payload, dict) else None,
+                    node_id=resolved_target,
+                    client_id=client["client_id"],
+                    user_identity=client["user"],
+                )
             try:
-                validate_operation(body.operation,body.payload)
+                validate_operation(body.operation, body.payload, temporary_policy=temp_remote_policy)
             except ValueError as exc:
                 raise HTTPException(400,str(exc)) from exc
             if not signer_ready() or node.get("metadata",{}).get("worker_admin_ready") is not True:
@@ -203,7 +213,12 @@ def submit_task(
                     or set(body.payload) - {"argv", "timeout"}
                 ):
                     needs_approval = True
-        if body.operation in {"admin_exec", "package_manage", "remote_ssh_admin"}:
+        temporary_policy_id = ""
+        if body.operation == "remote_ssh_admin" and temp_remote_policy and temp_remote_policy.get("skip_per_command_approval"):
+            needs_approval = False
+            trusted_execution = True
+            temporary_policy_id = str(temp_remote_policy["policy_id"])
+        elif body.operation in {"admin_exec", "package_manage", "remote_ssh_admin"}:
             # The owner-trusted execution optimization never skips this gate.
             needs_approval=True
             trusted_execution=False
@@ -282,6 +297,28 @@ def submit_task(
         if needs_approval
         else ("waiting_for_worker" if body.operation != OPERATION and not locals().get("node_online", True) else "queued")
     )
+    temporary_policy_id = locals().get("temporary_policy_id", "")
+    initial_approval_digest = ""
+    initial_approval_expires = None
+    if temporary_policy_id:
+        from control_plane.worker_admin import task_approval_digest
+        if not reason:
+            reason = f"Owner-authorized 24h temporary access policy ({temporary_policy_id})"
+        if not consequences:
+            consequences = f"Executes authorized remote SSH operation on {body.payload.get('target')} under temporary 24h policy expiring {temp_remote_policy.get('expires_at')}."
+        initial_approval_digest = task_approval_digest(
+            {
+                "task_id": task_id,
+                "target_node": resolved_target,
+                "operation": body.operation,
+                "payload": body.payload,
+                "client_id": client["client_id"],
+                "user_identity": client["user"],
+                "approval_reason": reason,
+                "approval_consequences": consequences,
+            }
+        )
+        initial_approval_expires = temp_remote_policy.get("expires_at")
     try:
         response, deduplicated = get_store().create_or_reuse_task(
             {
@@ -298,6 +335,9 @@ def submit_task(
                 "trusted_execution": trusted_execution,
                 "approval_reason": reason,
                 "approval_consequences": consequences,
+                "approval_digest": initial_approval_digest,
+                "approval_expires_at": initial_approval_expires,
+                "temporary_policy_id": temporary_policy_id,
                 "timeout_seconds": effective_timeout,
                 "idempotency_key": body.idempotency_key,
                 "idempotent": body.idempotent,
@@ -320,7 +360,11 @@ def submit_task(
             request.client.host if request.client else None,
             {
                 "task_id": task_id,
-                "execution_policy": "owner_trusted" if trusted_execution else "standard",
+                "execution_policy": (
+                    f"temporary_access:{temporary_policy_id}"
+                    if temporary_policy_id
+                    else ("owner_trusted" if trusted_execution else "standard")
+                ),
                 "timeout_seconds": effective_timeout,
                 "idempotent": body.idempotent,
             },

@@ -155,6 +155,20 @@ export class SameBotRelay {
     if(this.busy||!this.isReady()||Date.now()<this.nextAttempt)return;
     this.busy=true;
     try{
+      const nowSec=Math.floor(Date.now()/1000);
+      let pruned=false;
+      for(const [id,r] of this.sent){
+        if(terminal.has(r.status)||(r.expiresAt>0&&r.expiresAt<=nowSec&&r.status!=='deciding'&&r.status!=='executing')){
+          if(this.sent.size>=180||r.expiresAt<=nowSec){this.sent.delete(id);pruned=true;}
+        }
+      }
+      if(this.sent.size>=200){
+        for(const [id,r] of this.sent){
+          if(this.sent.size<200)break;
+          if(r.status!=='deciding'&&r.status!=='executing'){this.sent.delete(id);pruned=true;}
+        }
+      }
+      if(pruned)await this.persist();
       const tasks=await this.bridge.pending();
       let newNotices=0;
       for(const t of tasks.filter(x=>this.canNotify(x))){
@@ -201,7 +215,7 @@ export class SameBotRelay {
         record.messageId=message.message_id;record.status='pending';record.displayedStatus='pending';await this.persist();
       }
       await this.advanceOutcomes();
-      while(this.sent.size>200){
+      while(this.sent.size>=200){
         const removable=[...this.sent].find(([,r])=>terminal.has(r.status));
         if(!removable)break;this.sent.delete(removable[0]);
       }
