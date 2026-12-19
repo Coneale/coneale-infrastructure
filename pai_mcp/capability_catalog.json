@@ -1,5 +1,5 @@
 {
-  "as_of": "2026-12-17",
+  "as_of": "2026-12-19",
   "description": "Central Coneale skill and capability catalogue maintained on Oracle. Discovery works centrally regardless of which workers are online; execution uses eligible enrolled workers matched to declared capabilities.",
   "capabilities": [
     {
@@ -1153,6 +1153,111 @@
         "instabox"
       ],
       "source_reference": "pai_mcp/shared_skills/coneale-motion-design/SKILL.md"
+    },
+    {
+      "id": "affectui",
+      "kind": "skill",
+      "scope": "context:read",
+      "access": "read_shared_skill; central Oracle skill catalog; Design and review AI agent interfaces, chat, tool traces, task runs and approvals.",
+      "state": "staged",
+      "dependencies": [],
+      "doc": "docs/deployment/design-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/affectui/SKILL.md"
+    },
+    {
+      "id": "make-interfaces-feel-better",
+      "kind": "skill",
+      "scope": "context:read",
+      "access": "read_shared_skill; central Oracle skill catalog; Polish interface interaction details, typography, hover and focus feedback.",
+      "state": "staged",
+      "dependencies": [],
+      "doc": "docs/deployment/design-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/make-interfaces-feel-better/SKILL.md"
+    },
+    {
+      "id": "thinkui",
+      "kind": "skill",
+      "scope": "context:read",
+      "access": "read_shared_skill; central Oracle skill catalog; Research real interface patterns before deciding on a design.",
+      "state": "staged",
+      "dependencies": [],
+      "doc": "docs/deployment/design-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/thinkui/SKILL.md"
+    },
+    {
+      "id": "web-design-guidelines",
+      "kind": "skill",
+      "scope": "context:read",
+      "access": "read_shared_skill; central Oracle skill catalog; Audit frontend usability, accessibility, responsiveness and interaction quality.",
+      "state": "staged",
+      "dependencies": [],
+      "doc": "docs/deployment/design-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/web-design-guidelines/SKILL.md"
+    },
+    {
+      "id": "anti-ui-slop",
+      "kind": "skill",
+      "scope": "context:read",
+      "access": "read_shared_skill; central Oracle skill catalog; Prevent generic AI-generated UI with a product-specific brief and finish review.",
+      "state": "staged",
+      "dependencies": [],
+      "doc": "docs/deployment/design-stack.md",
+      "version": "1.0.0",
+      "required_capabilities": [],
+      "runtime_dependencies": [],
+      "supported_platforms": [
+        "any"
+      ],
+      "preferred_worker": "auto",
+      "alternative_workers": [
+        "pi5",
+        "instabox"
+      ],
+      "source_reference": "pai_mcp/shared_skills/anti-ui-slop/SKILL.md"
     }
   ]
 }
