@@ -1,10 +1,10 @@
 {
   "kind": "coneale-authored-adapter",
+  "license": "MIT",
   "name": "beeper-cli",
-  "version": "1.1.1",
+  "review": "Coneale-authored Beeper adapter guidance updated for account-scoped chat search, partial filtered pagination, and verified attachment round trips; upstream Beeper CLI 0.6.4 command surface remains unchanged.",
+  "sha256": "cbc9d1b1e14a30210c666c0cebf8f5f0e091a295b3f6fa11ce0cd3f257ffb407",
   "upstream": "https://github.com/beeper/cli",
   "upstream_version": "0.6.4",
-  "license": "MIT",
-  "sha256": "24c2567d1413e084e0f732d9d38782962e62b0ebdf2b51de1eaa5c5cee2f8577",
-  "review": "Coneale-authored Beeper adapter guidance updated for account-scoped chat search, partial filtered pagination, and verified attachment round trips; upstream Beeper CLI 0.6.4 command surface remains unchanged."
+  "version": "1.1.1"
 }

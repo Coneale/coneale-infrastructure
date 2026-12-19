@@ -404,3 +404,78 @@ def test_attachment_cap_includes_base64_expansion(monkeypatch):
     with pytest.raises(m.RequestError) as exc:
         m.execute("download_attachment", {"url": "mxc://beeper/media-1"})
     assert exc.value.code == "result_too_large"
+
+
+def test_stage_chat_export_uses_full_cli_output_and_owner_scoped_chunks(monkeypatch, tmp_path):
+    import hashlib
+    import json
+    from integrations.beeper import cli_executor as m
+
+    argv = m.command("stage_chat_export", {
+        "chat_id": "!chat:beeper.local", "limit": 500, "owner_client_id": "client-a",
+    })
+    assert argv[:2] == ["messages", "export"]
+    assert "--chat=!chat:beeper.local" in argv
+    assert "--limit=500" in argv
+    assert "--output=-" in argv
+    assert "--full" in argv and "--read-only" in argv
+
+    monkeypatch.setattr(m, "IDEMPOTENCY_DB", tmp_path / "state" / "ops.sqlite3")
+    monkeypatch.setattr(m, "ARTIFACT_DIR", tmp_path / "artifacts")
+    payload = json.dumps({"chat_id": "!chat:beeper.local", "messages": [{"id": "m1"}]}).encode()
+    calls = []
+    monkeypatch.setattr(m, "_run", lambda command, timeout=60, binary=False: calls.append((command, timeout, binary)) or payload)
+
+    staged = m.execute("stage_chat_export", {
+        "chat_id": "!chat:beeper.local", "limit": 500, "owner_client_id": "client-a",
+    })
+    assert calls and calls[0][2] is True
+    assert staged["direction"] == "download"
+    assert staged["filename"].endswith(".json")
+    assert staged["sha256"] == hashlib.sha256(payload).hexdigest()
+    chunk = m.execute("read_artifact_chunk", {
+        "artifact_id": staged["artifact_id"], "chunk_index": 0, "owner_client_id": "client-a",
+    })
+    assert base64.b64decode(chunk["content_base64"]) == payload
+    assert chunk["file_sha256"] == staged["sha256"]
+    with pytest.raises(m.RequestError) as err:
+        m.execute("read_artifact_chunk", {
+            "artifact_id": staged["artifact_id"], "chunk_index": 0, "owner_client_id": "client-b",
+        })
+    assert err.value.code == "forbidden"
+    cleaned = m.execute("cleanup_artifact", {
+        "artifact_id": staged["artifact_id"], "owner_client_id": "client-a",
+    })
+    assert cleaned["status"] == "deleted"
+
+
+def test_stage_chat_export_rejects_unbounded_limits_and_extra_flags():
+    from integrations.beeper import cli_executor as m
+    with pytest.raises(m.RequestError):
+        m.command("stage_chat_export", {"chat_id": "chat", "limit": 10001})
+    with pytest.raises(m.RequestError):
+        m.command("stage_chat_export", {"chat_id": "chat", "limit": 100, "out": "/tmp/unsafe"})
+
+
+def test_send_message_reads_back_message_and_delivery_status_without_retry(monkeypatch, tmp_path):
+    import json
+    from integrations.beeper import cli_executor as m
+
+    monkeypatch.setattr(m, "IDEMPOTENCY_DB", tmp_path / "state" / "ops.sqlite3")
+    monkeypatch.setattr(m, "_cli_path", lambda: "/fixed/beeper")
+    cli_calls = []
+    monkeypatch.setattr(m, "_run", lambda argv, timeout=60, **kwargs: cli_calls.append(argv) or json.dumps({"messageID": "m-123"}).encode())
+    monkeypatch.setattr(m, "_desktop_target_config", lambda: ("http://127.0.0.1:23374", "token"))
+    read_calls = []
+    monkeypatch.setattr(m, "_execute_desktop_api", lambda tool, args, *target: read_calls.append((tool, args)) or {
+        "tool": "get_message",
+        "result": {"id": "m-123", "sendStatus": {"status": "SUCCESS", "deliveredToUsers": ["@recipient:beeper.local"]}},
+    })
+    result = m.execute("send_message", {
+        "chat_id": "!chat:beeper.local", "text": "authorized test", "request_id": str(uuid.uuid4()),
+    })
+    assert result["status"] == "sent" and result["verified"] is True
+    assert result["delivery_status"] == "SUCCESS"
+    assert result["delivered_to_users"] == ["@recipient:beeper.local"]
+    assert len(cli_calls) == 1
+    assert read_calls == [("get_message", {"chat_id": "!chat:beeper.local", "message_id": "m-123"})]

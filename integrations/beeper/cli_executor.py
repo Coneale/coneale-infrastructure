@@ -41,7 +41,7 @@ READ_TOOLS = frozenset({
     "get_accounts", "show_account", "list_chats", "get_chat", "search_chats",
     "list_messages", "search_messages", "get_message", "message_context",
     "list_contacts", "search_contacts", "get_contact", "download_attachment",
-    "stage_attachment", "read_artifact_chunk", "cleanup_artifact",
+    "stage_attachment", "stage_chat_export", "read_artifact_chunk", "cleanup_artifact",
 })
 # Ordinary conversation operations are available to clients explicitly granted
 # beeper:write. Account/profile/authentication changes and destructive deletion
@@ -271,6 +271,17 @@ def command(tool: str, args: dict[str, Any]) -> list[str]:
         if args.get("caption") is not None:
             out.append("--caption=" + _string(args["caption"], "caption", maximum=2000))
         return out
+    if tool == "stage_chat_export":
+        _only(args, {"chat_id", "limit", "owner_client_id", "ttl_seconds", "chunk_size"})
+        _string(args.get("chat_id"), "chat_id")
+        _export_limit(args.get("limit"))
+        _artifact_owner(args)
+        _artifact_ttl(args.get("ttl_seconds"))
+        _artifact_chunk_size(args.get("chunk_size"))
+        return ["messages", "export", "--chat=" + args["chat_id"],
+                "--limit=" + str(_export_limit(args.get("limit"))), "--output=-",
+                "--target=" + TARGET, "--quiet", "--read-only",
+                f"--timeout={READ_TIMEOUT_SECONDS}s", "--full"]
     if tool == "stage_attachment":
         _only(args, {"url", "owner_client_id", "ttl_seconds", "chunk_size"})
         url = _string(args.get("url"), "attachment URL", maximum=2048)
@@ -375,6 +386,14 @@ def _safe_filename(value: Any) -> str:
     return name
 
 
+def _export_limit(value: Any, default: int = 1000) -> int:
+    if value is None:
+        return default
+    if type(value) is not int or not 1 <= value <= 10000:
+        raise RequestError("invalid_argument", "export limit must be an integer between 1 and 10000")
+    return value
+
+
 def _artifact_total_bytes(value: Any) -> int:
     if type(value) is not int or not 1 <= value <= MAX_FILE:
         raise RequestError("invalid_argument", "total_bytes must be between 1 byte and 6 MiB")
@@ -476,6 +495,48 @@ def _execute_artifact_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     db = _artifact_db()
     try:
         _cleanup_expired_artifacts(db, now_ts)
+        if tool == "stage_chat_export":
+            chat_id = _string(args.get("chat_id"), "chat_id")
+            limit = _export_limit(args.get("limit"))
+            ttl = _artifact_ttl(args.get("ttl_seconds"))
+            chunk_size = _artifact_chunk_size(args.get("chunk_size"))
+            raw = _run(command(tool, args), timeout=READ_TIMEOUT_SECONDS + 5, binary=True)
+            if not raw or len(raw) > MAX_FILE:
+                raise RequestError("result_too_large", "Chat export must contain 1 byte through 6 MiB")
+            try:
+                json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise RequestError("invalid_cli_response", "Beeper chat export was not valid JSON") from None
+            digest = hashlib.sha256(raw).hexdigest()
+            artifact_id = "art_" + uuid.uuid4().hex[:24]
+            total_chunks = (len(raw) + chunk_size - 1) // chunk_size
+            expires_at = now_ts + ttl
+            art_dir = ARTIFACT_DIR / artifact_id
+            art_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            payload_path = art_dir / "payload.bin"
+            fd = os.open(payload_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+            filename = "chat-export-" + hashlib.sha256(chat_id.encode()).hexdigest()[:12] + ".json"
+            db.execute(
+                """INSERT INTO artifacts(
+                     artifact_id,owner_client_id,direction,filename,mime_type,total_bytes,
+                     expected_sha256,actual_sha256,chunk_size,total_chunks,status,source_url,
+                     request_id,request_hash,expires_at,created_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (artifact_id, owner, "download", filename, "application/json", len(raw),
+                 digest, digest, chunk_size, total_chunks, "ready",
+                 "beeper-chat-export:" + hashlib.sha256((chat_id + ":" + str(limit)).encode()).hexdigest(),
+                 None, None, expires_at, now_ts),
+            )
+            return {
+                "artifact_id": artifact_id, "direction": "download",
+                "filename": filename, "mime_type": "application/json",
+                "byte_length": len(raw), "sha256": digest,
+                "chunk_size": chunk_size, "total_chunks": total_chunks,
+                "expires_at": expires_at,
+            }
+
         if tool == "stage_attachment":
             url = _string(args.get("url"), "attachment URL", maximum=2048)
             ttl = _artifact_ttl(args.get("ttl_seconds"))
@@ -1271,7 +1332,7 @@ def execute(tool: str, args: dict[str, Any]) -> dict[str, Any]:
             raise RequestError("unavailable", "Beeper target configuration unavailable for health probe")
         return _desktop_health_probe(*target)
     argv = command(tool, args)
-    if tool in {"stage_attachment", "read_artifact_chunk", "cleanup_artifact", "begin_artifact_upload", "upload_artifact_chunk", "send_artifact"}:
+    if tool in {"stage_attachment", "stage_chat_export", "read_artifact_chunk", "cleanup_artifact", "begin_artifact_upload", "upload_artifact_chunk", "send_artifact"}:
         return _execute_artifact_tool(tool, args)
     if tool in _REST_READ_TOOLS and _run is _ORIGINAL_RUN:
         target = _desktop_target_config()
@@ -1312,6 +1373,31 @@ def execute(tool: str, args: dict[str, Any]) -> dict[str, Any]:
                 result["chat_id"] = str(chat)
             if tool == "upload_file":
                 result["filename"] = Path(args["filename"]).name
+            if tool == "send_message":
+                result["verified"] = False
+                if isinstance(chat_id, str) and isinstance(message_id, (str, int)):
+                    target = _desktop_target_config()
+                    if target is not None:
+                        try:
+                            check = _execute_desktop_api(
+                                "get_message",
+                                {"chat_id": chat_id, "message_id": str(message_id)},
+                                *target,
+                            )
+                            message = check.get("result") if isinstance(check, dict) else None
+                            if isinstance(message, dict) and str(message.get("id")) == str(message_id):
+                                result["verified"] = True
+                                send_status = message.get("sendStatus")
+                                if isinstance(send_status, dict):
+                                    if isinstance(send_status.get("status"), str):
+                                        result["delivery_status"] = send_status["status"]
+                                    delivered = send_status.get("deliveredToUsers")
+                                    if isinstance(delivered, list):
+                                        result["delivered_to_users"] = delivered
+                        except RequestError as exc:
+                            result["verification_error"] = exc.code
+                if not result["verified"]:
+                    result["verification"] = "send completed by CLI; read-back could not be confirmed"
             _finish_idempotent(db, request_id, "completed", result)
             return result
         except BaseException:

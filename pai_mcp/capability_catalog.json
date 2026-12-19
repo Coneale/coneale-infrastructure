@@ -81,7 +81,7 @@
     {
       "id": "beeper",
       "kind": "native-mcp",
-      "access": "Oracle-to-Beeper REST/CLI adapter with concurrency guard, bounded retries, and functional health telemetry.",
+      "access": "Oracle-to-Beeper REST/CLI adapter with 100-message cursor pagination, bounded chat-history export, owner-scoped artifacts, safe CLI sends, and health telemetry.",
       "scope": "beeper:read",
       "state": "live-oracle-rest-and-cli",
       "dependencies": [
@@ -90,7 +90,7 @@
         "restricted controller-to-Beeper SSH executor"
       ],
       "doc": "integrations/beeper/README.md",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "required_capabilities": [],
       "runtime_dependencies": [
         "Beeper Server 4.3.386",

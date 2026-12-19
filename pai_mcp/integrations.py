@@ -281,7 +281,7 @@ def _beeper_executor_ready() -> bool:
 
 
 _BEEPER_ARTIFACT_TOOLS = frozenset({
-    "stage_attachment", "read_artifact_chunk", "cleanup_artifact",
+    "stage_attachment", "stage_chat_export", "read_artifact_chunk", "cleanup_artifact",
     "begin_artifact_upload", "upload_artifact_chunk", "send_artifact",
 })
 
