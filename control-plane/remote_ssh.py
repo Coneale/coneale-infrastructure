@@ -1,6 +1,7 @@
 """Hardened remote SSH target validation, command policy, and output redaction."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 import pwd
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_TARGETS_PATH = Path("/etc/personal-ai/remote-ssh-targets.json")
+DEFAULT_TEMP_ACCESS_PATH = Path("/etc/personal-ai/remote-ssh-temporary-access.json")
 TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 BARE_EXEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 ABS_EXEC_RE = re.compile(r"^/[A-Za-z0-9._/+-]+$")
@@ -20,6 +22,8 @@ POSIX_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
 MAX_ARGV_LEN = 32
 MAX_ARG_LEN = 512
+MAX_TEMP_ARG_LEN = 4096
+MAX_TEMP_COMMAND_LEN = 8192
 MIN_TIMEOUT = 1
 MAX_TIMEOUT = 110
 DEFAULT_TIMEOUT = 30
@@ -53,31 +57,147 @@ def executable_basename(executable: str) -> str:
     return executable.rsplit("/", 1)[-1].lower()
 
 
-def validate_remote_ssh_request(payload: Any) -> dict[str, Any]:
-    """Validate a structured remote_ssh_admin request without shell passthrough."""
+def _parse_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def is_temporary_policy_active(policy: Any, *, now: datetime | None = None) -> bool:
+    if not isinstance(policy, dict) or not policy.get("unrestricted_shell"):
+        return False
+    exp = _parse_utc(policy.get("expires_at") or policy.get("unrestricted_expires_at"))
+    if exp is None:
+        return False
+    cur = now or datetime.now(timezone.utc)
+    return cur < exp
+
+
+def load_temporary_access_policy(
+    *,
+    target_name: str | None,
+    node_id: str | None = None,
+    client_id: str | None = None,
+    user_identity: str | None = None,
+    policy_id: str | None = None,
+    path: str | Path | None = None,
+    enforce_permissions: bool = True,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Load an active, unexpired owner-authorized temporary unrestricted SSH policy."""
+    if not isinstance(target_name, str) or not TARGET_NAME_RE.fullmatch(target_name):
+        return None
+    cfg_path = DEFAULT_TEMP_ACCESS_PATH if path is None else Path(path)
+    try:
+        st = cfg_path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if enforce_permissions:
+        if os.geteuid() == 0 and st.st_uid != 0:
+            return None
+        if stat.S_IMODE(st.st_mode) & 0o022:
+            return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("policies"), dict):
+        return None
+
+    cur = now or datetime.now(timezone.utc)
+    for pid, entry in data["policies"].items():
+        if policy_id and pid != policy_id:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("operation", "remote_ssh_admin") != "remote_ssh_admin":
+            continue
+        if entry.get("target") != target_name:
+            continue
+        if node_id is not None and entry.get("node_id") != node_id:
+            continue
+        exp = _parse_utc(entry.get("expires_at"))
+        if exp is None or cur >= exp:
+            continue
+        allowed_clients = entry.get("allowed_client_ids")
+        if client_id is not None and isinstance(allowed_clients, list) and client_id not in allowed_clients:
+            continue
+        allowed_users = entry.get("allowed_users")
+        if user_identity is not None and isinstance(allowed_users, list) and user_identity not in allowed_users:
+            continue
+        return {
+            "policy_id": pid,
+            "target": entry["target"],
+            "node_id": entry.get("node_id"),
+            "operation": "remote_ssh_admin",
+            "unrestricted_shell": bool(entry.get("unrestricted_shell", False)),
+            "skip_per_command_approval": bool(entry.get("skip_per_command_approval", False)),
+            "enabled_at": entry.get("enabled_at"),
+            "expires_at": entry.get("expires_at"),
+            "authorized_by": entry.get("authorized_by", "owner"),
+            "reason": entry.get("reason", ""),
+        }
+    return None
+
+
+def validate_remote_ssh_request(payload: Any, *, temporary_policy: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate a structured remote_ssh_admin request (or active temporary shell policy)."""
     if not isinstance(payload, dict):
         raise ValueError("Use a JSON object payload with target and argv")
-    allowed = {"target", "argv", "privileged", "timeout"}
+
+    target = payload.get("target")
+    if not isinstance(target, str) or not TARGET_NAME_RE.fullmatch(target):
+        raise ValueError("target must match an enrolled remote SSH target name")
+
+    temp_unrestricted = (
+        isinstance(temporary_policy, dict)
+        and temporary_policy.get("target") == target
+        and is_temporary_policy_active(temporary_policy)
+    )
+    allowed = {"target", "argv", "command", "privileged", "timeout"} if temp_unrestricted else {"target", "argv", "privileged", "timeout"}
     unknown = set(payload) - allowed
     if unknown:
         raise ValueError(
             "Unsupported remote_ssh_admin fields (caller SSH options/hosts are forbidden): "
             + ", ".join(sorted(unknown))
         )
-    if "target" not in payload or "argv" not in payload:
-        raise ValueError("remote_ssh_admin requires target and argv")
 
-    target = payload["target"]
-    if not isinstance(target, str) or not TARGET_NAME_RE.fullmatch(target):
-        raise ValueError("target must match an enrolled remote SSH target name")
-
-    privileged = payload.get("privileged", True)
+    privileged = payload.get("privileged", False if ("command" in payload and temp_unrestricted) else True)
     if not isinstance(privileged, bool):
         raise ValueError("privileged must be a boolean")
 
     timeout = payload.get("timeout", DEFAULT_TIMEOUT)
     if type(timeout) is not int or not (MIN_TIMEOUT <= timeout <= MAX_TIMEOUT):
         raise ValueError(f"timeout must be an integer between {MIN_TIMEOUT} and {MAX_TIMEOUT}")
+
+    if temp_unrestricted:
+        has_argv = "argv" in payload
+        has_cmd = "command" in payload
+        if has_argv == has_cmd:
+            raise ValueError("remote_ssh_admin requires exactly one of argv or command")
+        if has_cmd:
+            command = payload["command"]
+            if not isinstance(command, str) or not command.strip() or len(command) > MAX_TEMP_COMMAND_LEN or "\x00" in command:
+                raise ValueError(f"command must be a non-empty string up to {MAX_TEMP_COMMAND_LEN} chars")
+            return payload
+        argv = payload["argv"]
+        if not isinstance(argv, list) or not (1 <= len(argv) <= MAX_ARGV_LEN):
+            raise ValueError(f"argv must be a list of 1 to {MAX_ARGV_LEN} string arguments")
+        for index, arg in enumerate(argv):
+            if not isinstance(arg, str) or not arg or len(arg) > MAX_TEMP_ARG_LEN or "\x00" in arg:
+                raise ValueError(f"argv[{index}] must be a non-empty string up to {MAX_TEMP_ARG_LEN} chars")
+        return payload
+
+    if "target" not in payload or "argv" not in payload:
+        raise ValueError("remote_ssh_admin requires target and argv")
 
     argv = payload["argv"]
     if not isinstance(argv, list) or not (1 <= len(argv) <= MAX_ARGV_LEN):
@@ -229,6 +349,10 @@ def _validate_target_entry(name: str, raw: Any, *, verify_files: bool = True) ->
             raise ValueError(f"Configured known_hosts_file owner mismatch for target {name}")
         verify_pinned_host_key(host, port, kh_path)
 
+    unrestricted_admin = raw.get("unrestricted_admin", False)
+    if not isinstance(unrestricted_admin, bool):
+        raise ValueError(f"Invalid unrestricted_admin flag for remote SSH target {name}")
+
     return {
         "name": name,
         "host": host,
@@ -240,6 +364,10 @@ def _validate_target_entry(name: str, raw: Any, *, verify_files: bool = True) ->
         "connect_timeout": connect_timeout,
         "allow_privileged": allow_privileged,
         "allowed_commands": [c.lower() for c in allowed_commands] if allowed_commands else None,
+        "unrestricted_admin": unrestricted_admin,
+        "unrestricted_enabled_at": raw.get("unrestricted_enabled_at"),
+        "unrestricted_expires_at": raw.get("unrestricted_expires_at"),
+        "unrestricted_policy_note": raw.get("unrestricted_policy_note"),
     }
 
 
@@ -288,15 +416,32 @@ def resolve_target(
 
 
 def validate_target_command(target_cfg: dict[str, Any], payload: dict[str, Any]) -> None:
-    validate_remote_ssh_request(payload)
-    privileged = payload.get("privileged", True)
+    unrestricted = False
+    if target_cfg.get("unrestricted_admin") is True:
+        exp = _parse_utc(target_cfg.get("unrestricted_expires_at"))
+        if exp is None or datetime.now(timezone.utc) >= exp:
+            raise ValueError(f"Temporary unrestricted access expired for target {target_cfg['name']}")
+        unrestricted = True
+
+    temp_policy = (
+        {
+            "target": target_cfg["name"],
+            "unrestricted_shell": True,
+            "expires_at": target_cfg.get("unrestricted_expires_at"),
+        }
+        if unrestricted
+        else None
+    )
+    validate_remote_ssh_request(payload, temporary_policy=temp_policy)
+    privileged = payload.get("privileged", False if ("command" in payload and unrestricted) else True)
     if privileged and not target_cfg.get("allow_privileged", True):
         raise ValueError(f"Privileged commands are disabled for target {target_cfg['name']}")
-    allowed = target_cfg.get("allowed_commands")
-    if allowed:
-        base = executable_basename(payload["argv"][0])
-        if base not in allowed:
-            raise ValueError(f"Command {base!r} is not allowlisted for target {target_cfg['name']}")
+    if not unrestricted:
+        allowed = target_cfg.get("allowed_commands")
+        if allowed:
+            base = executable_basename(payload["argv"][0])
+            if base not in allowed:
+                raise ValueError(f"Command {base!r} is not allowlisted for target {target_cfg['name']}")
 
 
 def build_remote_command(argv: list[str], *, privileged: bool = True) -> str:
@@ -307,8 +452,17 @@ def build_remote_command(argv: list[str], *, privileged: bool = True) -> str:
 def build_ssh_argv(target_cfg: dict[str, Any], payload: dict[str, Any]) -> list[str]:
     """Construct locked-down OpenSSH client arguments for a validated target and payload."""
     validate_target_command(target_cfg, payload)
-    privileged = payload.get("privileged", True)
-    remote_cmd = build_remote_command(payload["argv"], privileged=privileged)
+    if "command" in payload:
+        privileged = payload.get("privileged", False)
+        shell_cmd = f"bash -lc {shlex.quote(payload['command'])}"
+        remote_cmd = f"sudo -n -- {shell_cmd}" if privileged else shell_cmd
+    else:
+        privileged = payload.get("privileged", True)
+        argv = payload["argv"]
+        if privileged and executable_basename(argv[0]) == "sudo":
+            remote_cmd = " ".join(shlex.quote(arg) for arg in argv)
+        else:
+            remote_cmd = build_remote_command(argv, privileged=privileged)
     return [
         "/usr/bin/ssh",
         "-F", "/dev/null",

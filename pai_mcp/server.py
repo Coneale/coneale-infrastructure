@@ -281,7 +281,17 @@ def _validate_task_payload(operation: str, payload: dict[str, Any]) -> None:
         return
     if operation in {"admin_exec", "package_manage", "remote_ssh_admin"}:
         from control_plane.worker_admin import validate_operation
-        validate_operation(operation, payload)
+        temp_policy = None
+        if operation == "remote_ssh_admin" and isinstance(payload, dict):
+            from control_plane.remote_ssh import load_temporary_access_policy
+
+            identity = auth_identity_var.get() or {}
+            temp_policy = load_temporary_access_policy(
+                target_name=payload.get("target"),
+                client_id=identity.get("client_id"),
+                user_identity=identity.get("user"),
+            )
+        validate_operation(operation, payload, temporary_policy=temp_policy)
         return
     if operation not in {"exec", "shell", "service_status", "service_restart"}:
         raise ValueError("operation must be exec, shell, service_status, service_restart, admin_exec, package_manage, remote_ssh_admin, or owner_maintenance")

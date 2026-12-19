@@ -164,18 +164,53 @@ def package_result(payload):
             return 4
         print(name+": "+("installed" if installed else "removed"))
     return 0
-def validate_remote_ssh_payload(payload):
+def _parse_utc_ts(value):
+    if not isinstance(value,str) or not value.strip():return None
+    from datetime import datetime, timezone
+    try:
+        dt=datetime.fromisoformat(value.strip().replace("Z","+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:dt=dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+def target_unrestricted_active(target_cfg,now=None):
+    if not target_cfg.get("unrestricted_admin"):return False
+    exp=_parse_utc_ts(target_cfg.get("unrestricted_expires_at"))
+    if exp is None:return False
+    cur=int(time.time()) if now is None else now
+    return cur<exp
+
+def validate_remote_ssh_payload(payload,*,allow_unrestricted=False):
     if not isinstance(payload,dict):raise ValueError("Invalid remote SSH payload")
-    unknown=set(payload)-{"target","argv","privileged","timeout"}
-    if unknown or "target" not in payload or "argv" not in payload:
+    allowed={"target","argv","command","privileged","timeout"} if allow_unrestricted else {"target","argv","privileged","timeout"}
+    unknown=set(payload)-allowed
+    if unknown or "target" not in payload:
         raise ValueError("Unsupported or incomplete remote SSH request")
     target=payload["target"]
     if not isinstance(target,str) or not TARGET_NAME_RE.fullmatch(target):
         raise ValueError("Invalid remote SSH target name")
-    privileged=payload.get("privileged",True)
+    default_priv=False if (allow_unrestricted and "command" in payload) else True
+    privileged=payload.get("privileged",default_priv)
     if not isinstance(privileged,bool):raise ValueError("Invalid privileged flag")
     timeout=payload.get("timeout",30)
     if type(timeout) is not int or not 1<=timeout<=110:raise ValueError("Invalid remote SSH timeout")
+    if allow_unrestricted:
+        has_argv="argv" in payload;has_cmd="command" in payload
+        if has_argv==has_cmd:raise ValueError("Specify exactly one of argv or command")
+        if has_cmd:
+            cmd_str=payload["command"]
+            if not isinstance(cmd_str,str) or not cmd_str.strip() or len(cmd_str)>8192 or "\x00" in cmd_str:
+                raise ValueError("Invalid remote SSH shell command")
+            return payload
+        argv=payload["argv"]
+        if not isinstance(argv,list) or not 1<=len(argv)<=32:raise ValueError("Invalid remote SSH argv")
+        for arg in argv:
+            if not isinstance(arg,str) or not arg or len(arg)>4096 or "\x00" in arg:
+                raise ValueError("Invalid remote SSH argument")
+        return payload
+    if "argv" not in payload:
+        raise ValueError("Unsupported or incomplete remote SSH request")
     argv=payload["argv"]
     if not isinstance(argv,list) or not 1<=len(argv)<=32:raise ValueError("Invalid remote SSH argv")
     for arg in argv:
@@ -231,11 +266,15 @@ def load_remote_ssh_targets(path=REMOTE_SSH_TARGETS,*,enforce_root=True,verify_f
             if not stat.S_ISREG(kh_st.st_mode) or stat.S_IMODE(kh_st.st_mode)&0o022 or kh_st.st_uid not in (0,local_uid):
                 raise ValueError(f"Unsafe or mismatched known_hosts_file for target {name}")
             verify_pinned_host_key(host,port,known_hosts_file)
+        unrestricted_admin=raw.get("unrestricted_admin",False)
+        if not isinstance(unrestricted_admin,bool):raise ValueError(f"Invalid unrestricted_admin flag for target {name}")
         targets[name]={
             "name":name,"host":host,"port":port,"remote_user":remote_user,"local_user":local_user,
             "identity_file":identity_file,"known_hosts_file":known_hosts_file,
             "connect_timeout":connect_timeout,"allow_privileged":allow_privileged,
             "allowed_commands":[c.lower() for c in allowed_commands] if allowed_commands else None,
+            "unrestricted_admin":unrestricted_admin,
+            "unrestricted_expires_at":raw.get("unrestricted_expires_at"),
         }
     return targets
 
@@ -261,8 +300,16 @@ def classify_ssh_failure(returncode,stderr):
     return "remote_ssh_command_failed"
 
 def build_remote_ssh_argv(target_cfg,payload):
-    quoted=" ".join(shlex.quote(arg) for arg in payload["argv"])
-    remote_cmd=f"sudo -n -- {quoted}" if payload.get("privileged",True) else quoted
+    if "command" in payload:
+        shell_cmd=f"bash -lc {shlex.quote(payload['command'])}"
+        remote_cmd=f"sudo -n -- {shell_cmd}" if payload.get("privileged",False) else shell_cmd
+    else:
+        quoted=" ".join(shlex.quote(arg) for arg in payload["argv"])
+        base=payload["argv"][0].rsplit("/",1)[-1].lower()
+        if payload.get("privileged",True) and base!="sudo":
+            remote_cmd=f"sudo -n -- {quoted}"
+        else:
+            remote_cmd=quoted
     return [
         "/usr/bin/ssh",
         "-F","/dev/null",
@@ -286,10 +333,8 @@ def build_remote_ssh_argv(target_cfg,payload):
     ]
 
 def remote_ssh_result(payload,*,targets_path=REMOTE_SSH_TARGETS,enforce_root=True,verify_files=True,runner=subprocess.run):
-    try:
-        validate_remote_ssh_payload(payload)
-    except ValueError as exc:
-        print(f"{exc}\n[CONEALE_FAILURE_REASON:remote_ssh_invalid_command]",file=sys.stderr)
+    if not isinstance(payload,dict) or not isinstance(payload.get("target"),str) or not TARGET_NAME_RE.fullmatch(payload["target"]):
+        print("Invalid remote SSH target request\n[CONEALE_FAILURE_REASON:remote_ssh_invalid_command]",file=sys.stderr)
         return 2
     try:
         targets=load_remote_ssh_targets(targets_path,enforce_root=enforce_root,verify_files=verify_files)
@@ -297,12 +342,9 @@ def remote_ssh_result(payload,*,targets_path=REMOTE_SSH_TARGETS,enforce_root=Tru
         if target_name not in targets:
             raise ValueError(f"Unknown remote SSH target: {target_name}")
         target_cfg=targets[target_name]
-        if payload.get("privileged",True) and not target_cfg["allow_privileged"]:
-            raise ValueError(f"Privileged commands disabled for target {target_name}")
-        allowed=target_cfg.get("allowed_commands")
-        base=payload["argv"][0].rsplit("/",1)[-1].lower()
-        if allowed and base not in allowed:
-            raise ValueError(f"Command {base!r} is not allowlisted for target {target_name}")
+        if target_cfg.get("unrestricted_admin") and not target_unrestricted_active(target_cfg):
+            raise ValueError(f"Temporary unrestricted access expired for target {target_name}")
+        allow_unrestricted=target_unrestricted_active(target_cfg)
     except ValueError as exc:
         msg=str(exc)
         reason="remote_ssh_host_key_failed" if "Host key" in msg or "known_hosts" in msg else (
@@ -310,6 +352,19 @@ def remote_ssh_result(payload,*,targets_path=REMOTE_SSH_TARGETS,enforce_root=Tru
         )
         print(f"{redact_secrets(msg)}\n[CONEALE_FAILURE_REASON:{reason}]",file=sys.stderr)
         return 3
+    try:
+        validate_remote_ssh_payload(payload,allow_unrestricted=allow_unrestricted)
+        default_priv=False if (allow_unrestricted and "command" in payload) else True
+        if payload.get("privileged",default_priv) and not target_cfg["allow_privileged"]:
+            raise ValueError(f"Privileged commands disabled for target {target_name}")
+        if not allow_unrestricted:
+            allowed=target_cfg.get("allowed_commands")
+            base=payload["argv"][0].rsplit("/",1)[-1].lower()
+            if allowed and base not in allowed:
+                raise ValueError(f"Command {base!r} is not allowlisted for target {target_name}")
+    except ValueError as exc:
+        print(f"{exc}\n[CONEALE_FAILURE_REASON:remote_ssh_invalid_command]",file=sys.stderr)
+        return 2
     ssh_argv=build_remote_ssh_argv(target_cfg,payload)
     cmd=["/usr/sbin/runuser","-u",target_cfg["local_user"],"--",*ssh_argv] if os.geteuid()==0 else ssh_argv
     try:

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createHmac } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -268,4 +269,35 @@ test('ambiguous Telegram delivery logs only a sanitized transport category and n
   assert.match(logged,/"failure_category":"transport_etimedout"/);
   assert.doesNotMatch(logged,/raw body|sensitive message text|credential|existing-primary-bot-token/);
  }finally{console.warn=original;await rm(dir,{recursive:true,force:true});}
+});
+
+test('prunes expired and completed entries when sent map reaches 200 capacity',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-approval-capacity-'));
+ const freshTask=newTask();
+ const stateRecords=[];
+ for(let i=0;i<200;i++){
+  stateRecords.push([
+   'task_'+String(i).padStart(24,'0'),
+   {messageId:i+1,digest:'d'+i,expiresAt:100,version:2,status:'completed',displayedStatus:'completed'}
+  ]);
+ }
+ await writeFile(join(dir,'state.json'),JSON.stringify({
+  keyTag:createHmac('sha256',key).update('same-bot-state-v2').digest('hex'),
+  records:stateRecords
+ }));
+ let sends=0;
+ const bridge={token:key,botToken:bot,chatId:owner,pending:async()=>[freshTask],status:async()=>({})};
+ const fetcher=async(url,opts)=>{
+  const method=url.split('/').at(-1);
+  if(method==='sendMessage'){sends++;return {status:200,json:async()=>({ok:true,result:{message_id:999,chat:{id:123}}})};}
+  const result=method==='getMe'?{id:botId,is_bot:true}:method==='getWebhookInfo'?{url:''}:method==='getChat'?{id:123,type:'private'}:true;
+  return {status:200,json:async()=>({ok:true,result})};
+ };
+ try{
+  const relay=new SameBotRelay({bridge,stateFile:join(dir,'state.json'),fetcher});
+  await relay.init();relay.lastPoll=Date.now();
+  await relay.notify();
+  assert.equal(sends,1,'new pending approval must still be sent after pruning capacity state');
+  assert.ok(relay.sent.has(freshTask.task_id));
+ }finally{await rm(dir,{recursive:true,force:true});}
 });

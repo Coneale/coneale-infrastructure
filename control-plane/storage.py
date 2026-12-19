@@ -279,6 +279,7 @@ class SQLiteStore:
                 ("exit_code", "INTEGER"),
                 ("approval_digest", "TEXT NOT NULL DEFAULT ''"),
                 ("approval_expires_at", "TEXT"),
+                ("temporary_policy_id", "TEXT NOT NULL DEFAULT ''"),
             ]
             for column, definition in additive_columns:
                 if column not in task_columns:
@@ -635,8 +636,8 @@ class SQLiteStore:
                 """INSERT INTO tasks(task_id,target_node,operation,payload_json,required_scope,client_id,
                    user_identity,status,requires_approval,approved,created_at,updated_at,trusted_execution,
                    approval_reason,approval_consequences,timeout_seconds,idempotency_key,idempotent,
-                   attempt,max_attempts,retry_backoff_seconds)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   attempt,max_attempts,retry_backoff_seconds,approval_digest,approval_expires_at,temporary_policy_id)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     task["task_id"],
                     task["target_node"],
@@ -659,6 +660,9 @@ class SQLiteStore:
                     int(task.get("attempt", 1)),
                     max(1, int(task.get("max_attempts", 1))),
                     max(1, int(task.get("retry_backoff_seconds", 5))),
+                    str(task.get("approval_digest", "")),
+                    task.get("approval_expires_at"),
+                    str(task.get("temporary_policy_id", "")),
                 ),
             )
 
@@ -701,8 +705,8 @@ class SQLiteStore:
                 """INSERT INTO tasks(task_id,target_node,operation,payload_json,required_scope,client_id,
                    user_identity,status,requires_approval,approved,created_at,updated_at,trusted_execution,
                    approval_reason,approval_consequences,timeout_seconds,idempotency_key,idempotent,
-                   attempt,max_attempts,retry_backoff_seconds)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   attempt,max_attempts,retry_backoff_seconds,approval_digest,approval_expires_at,temporary_policy_id)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     task["task_id"],
                     task["target_node"],
@@ -725,6 +729,9 @@ class SQLiteStore:
                     int(task.get("attempt", 1)),
                     max(1, int(task.get("max_attempts", 1))),
                     max(1, int(task.get("retry_backoff_seconds", 5))),
+                    str(task.get("approval_digest", "")),
+                    task.get("approval_expires_at"),
+                    str(task.get("temporary_policy_id", "")),
                 ),
             )
             created_row = db.execute(
@@ -1021,6 +1028,23 @@ class SQLiteStore:
                     return None
                 if row["operation"] in WORKER_ADMIN_OPERATIONS:
                     task_obj = self._task_dict(row)
+                    temp_pid = task_obj.get("temporary_policy_id") or ""
+                    if temp_pid and row["operation"] == "remote_ssh_admin":
+                        from control_plane.remote_ssh import load_temporary_access_policy
+
+                        active_temp = load_temporary_access_policy(
+                            target_name=(task_obj.get("payload") or {}).get("target"),
+                            node_id=task_obj.get("target_node"),
+                            client_id=task_obj.get("client_id"),
+                            user_identity=task_obj.get("user_identity"),
+                            policy_id=temp_pid,
+                        )
+                        if active_temp is None:
+                            db.execute(
+                                "UPDATE tasks SET status='expired',error='Temporary AWARESPAN access policy expired or revoked',failure_reason='temporary_access_expired',updated_at=?,completed_at=? WHERE task_id=?",
+                                (now, now, row["task_id"]),
+                            )
+                            continue
                     expected_digest = task_approval_digest(task_obj)
                     stored_digest = task_obj.get("approval_digest") or ""
                     expires_at = task_obj.get("approval_expires_at")

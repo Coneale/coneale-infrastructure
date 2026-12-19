@@ -411,7 +411,7 @@ def test_target_security_host_key_redaction_and_failure_classification(tmp_path,
         enforce_root=False,
         verify_files=True,
     )
-    assert rc == 3
+    assert rc == 2
     assert "remote_ssh_invalid_command" in capsys.readouterr().err
 
     # 9. Secret redaction + distinct SSH failure classifications.
@@ -576,5 +576,157 @@ def test_runner_extracts_failure_reason_and_external_brain_package_service_flow(
             assert svc.status_code == 202
             assert svc.json()["status"] == "approval_required"
             assert svc.json()["approval_level"] == "critical"
+    finally:
+        middleware.token_manager.store = previous_store
+
+
+def test_temporary_24h_awarespan_access_and_fail_closed_expiry(tmp_path, monkeypatch, ed25519_keys, ssh_target_fixture):
+    """Verify 24h scoped temporary unrestricted SSH access works without per-command approval and expires/isolates cleanly."""
+    private, public = ed25519_keys
+    from control_plane import remote_ssh, worker_admin
+    from control_plane.storage import get_store
+    from personal_ai_api.server.app import app
+    import personal_ai_api.auth.middleware as middleware
+
+    now = datetime.now(timezone.utc)
+    future_exp = (now + timedelta(hours=24)).isoformat()
+    temp_policy_file = tmp_path / "remote-ssh-temporary-access.json"
+    temp_policy_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "policies": {
+                    "awarespan-training-24h": {
+                        "target": "awarespan-training",
+                        "node_id": "pi5",
+                        "operation": "remote_ssh_admin",
+                        "unrestricted_shell": True,
+                        "skip_per_command_approval": True,
+                        "allowed_client_ids": ["authorized-awarespan-client"],
+                        "allowed_users": ["owner"],
+                        "enabled_at": now.isoformat(),
+                        "expires_at": future_exp,
+                        "authorized_by": "owner",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    temp_policy_file.chmod(0o640)
+
+    # Target config on worker with unrestricted_admin enabled + 24h expiry.
+    targets_cfg = json.loads(ssh_target_fixture["targets_file"].read_text(encoding="utf-8"))
+    targets_cfg["targets"]["awarespan-training"]["unrestricted_admin"] = True
+    targets_cfg["targets"]["awarespan-training"]["unrestricted_expires_at"] = future_exp
+    targets_cfg["targets"]["other-host"] = {
+        **targets_cfg["targets"]["awarespan-training"],
+        "unrestricted_admin": False,
+        "allowed_commands": ["uname"],
+    }
+    ssh_target_fixture["targets_file"].write_text(json.dumps(targets_cfg), encoding="utf-8")
+
+    db_path = str(tmp_path / "temp_access.sqlite3")
+    monkeypatch.setenv("PAI_DB_PATH", db_path)
+    monkeypatch.setenv("PAI_BOOTSTRAP_TOKEN", "test-admin-token")
+    monkeypatch.setenv("PAI_NODE_ENROLLMENT_TOKEN", "test-enrollment-token")
+    monkeypatch.setattr(remote_ssh, "DEFAULT_TEMP_ACCESS_PATH", temp_policy_file)
+    monkeypatch.setattr(worker_admin, "signer_ready", lambda key=None: True)
+    monkeypatch.setattr(worker_admin, "SIGNING_KEY", private)
+
+    previous_store = middleware.token_manager.store
+    store = get_store()
+    middleware.token_manager.store = store
+
+    try:
+        with TestClient(app) as client:
+            auth_tok = store.issue_token(
+                "authorized-awarespan-client",
+                "hermes",
+                "owner",
+                {"nodes:read", "terminal:execute", "services:manage"},
+            )
+            other_tok = store.issue_token(
+                "other-client",
+                "external-brain",
+                "owner",
+                {"nodes:read", "terminal:execute", "services:manage"},
+            )
+            reg = client.post(
+                "/v1/nodes/register",
+                headers={"X-Node-Enrollment-Token": "test-enrollment-token"},
+                json={"node_id": "pi5", "hostname": "pi5", "architecture": "aarch64", "ram_mb": 4096, "tier": "primary_worker", "capabilities": ["terminal"]},
+            )
+            node_headers = {"Authorization": f"Bearer {reg.json()['node_token']}"}
+            client.post("/v1/nodes/pi5/heartbeat", headers=node_headers, json={"worker_admin_ready": True})
+
+            # Authorized client skips per-command approval and allows pipes/redirects/sudo shell command.
+            submitted = client.post(
+                "/v1/tasks",
+                headers={"Authorization": f"Bearer {auth_tok}"},
+                json={
+                    "target_node": "pi5",
+                    "operation": "remote_ssh_admin",
+                    "payload": {
+                        "target": "awarespan-training",
+                        "command": "hostname && sudo -n true && ls /mnt/awarespan-training-data | head -n 3",
+                        "timeout": 30,
+                    },
+                },
+            )
+            assert submitted.status_code == 202, submitted.text
+            body = submitted.json()
+            assert body["status"] == "queued"
+            assert body["requires_approval"] is False
+            assert body["temporary_policy_id"] == "awarespan-training-24h"
+
+            claimed = client.post("/v1/nodes/pi5/tasks/next", headers=node_headers).json()["task"]
+            assert claimed is not None and claimed["task_id"] == body["task_id"]
+            claims = helper.verify_ticket(claimed["worker_admin_ticket"], public, "pi5")
+            assert claims["payload"]["command"].startswith("hostname && sudo -n true")
+
+            # Verify pai-worker-admin executes command via bash -lc with strict SSH flags intact.
+            captured_cmds = []
+            def fake_ssh(cmd, **kw):
+                captured_cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="awarespan-training\n", stderr="")
+            rc = helper.remote_ssh_result(
+                claimed["payload"],
+                targets_path=ssh_target_fixture["targets_file"],
+                enforce_root=False,
+                verify_files=True,
+                runner=fake_ssh,
+            )
+            assert rc == 0
+            assert "StrictHostKeyChecking=yes" in " ".join(captured_cmds[0])
+            assert "bash -lc" in captured_cmds[0][-1]
+
+            # Other client NOT in policy still requires approval and cannot submit shell command string.
+            blocked_other = client.post(
+                "/v1/tasks",
+                headers={"Authorization": f"Bearer {other_tok}"},
+                json={"target_node": "pi5", "operation": "remote_ssh_admin", "payload": {"target": "awarespan-training", "command": "id"}},
+            )
+            assert blocked_other.status_code == 400
+
+            # Other target NOT covered by policy rejects shell command even from authorized client.
+            other_target = client.post(
+                "/v1/tasks",
+                headers={"Authorization": f"Bearer {auth_tok}"},
+                json={"target_node": "pi5", "operation": "remote_ssh_admin", "payload": {"target": "other-host", "command": "id"}},
+            )
+            assert other_target.status_code == 400
+
+            # After policy expires, submission with command rejects and queued temp tasks fail closed at claim.
+            expired_policy = json.loads(temp_policy_file.read_text(encoding="utf-8"))
+            expired_policy["policies"]["awarespan-training-24h"]["expires_at"] = (now - timedelta(minutes=1)).isoformat()
+            temp_policy_file.write_text(json.dumps(expired_policy), encoding="utf-8")
+
+            after_exp = client.post(
+                "/v1/tasks",
+                headers={"Authorization": f"Bearer {auth_tok}"},
+                json={"target_node": "pi5", "operation": "remote_ssh_admin", "payload": {"target": "awarespan-training", "command": "id"}},
+            )
+            assert after_exp.status_code == 400
     finally:
         middleware.token_manager.store = previous_store
