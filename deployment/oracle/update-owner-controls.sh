@@ -222,6 +222,7 @@ backup=$(mktemp -d /var/backups/hermes-owner-controls.XXXXXX)
 chmod 700 "$backup"
 paths=("$authenv" "$apienv" "$approvalfile" "$consolefile" "$botfile" /usr/local/libexec/coneale-maintenance-executor.py /etc/systemd/system/coneale-maintenance-executor.service)
 paths+=("$maintenanceenv" "$mcpenv" /etc/hermes-auth/mcp-registry-key /etc/hermes-auth/mcp-registry-broker-token /etc/personal-ai/mcp-registry-broker-token)
+paths+=(/etc/personal-ai/remote-ssh-temporary-access.json)
 paths+=(/var/lib/hermes-auth/coneale-mcp-registry.enc)
 paths+=(/usr/local/libexec/coneale-sync-owner-soul.py /etc/systemd/system/coneale-owner-soul-sync.service /etc/systemd/system/coneale-owner-soul-sync.path /etc/systemd/system/personal-ai-mcp.service /var/lib/pai-mcp/owner/SOUL.md)
 if [[ -z "$approved_task_id" ]]; then
@@ -361,6 +362,11 @@ rollback() {
   exit 1
 }
 trap 'rollback "$?" "$LINENO"' ERR INT TERM
+
+# Install the permanent owner grant only for the dedicated AWARESPAN SSH
+# target. The helper preserves unrelated policies and writes atomically.
+phase=awarespan-ssh-policy
+python3 "$stage/deployment/oracle/awarespan_ssh_policy.py" --install /etc/personal-ai/remote-ssh-temporary-access.json
 
 # tailscale0 has no explicit firewalld zone on current Oracle Linux hosts, so
 # packets fall through the default public zone. Permit only the GCP Tailscale
