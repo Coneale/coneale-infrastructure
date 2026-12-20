@@ -79,3 +79,15 @@ test('owner approvals login and logout actions pass through the private ingress'
   assert.equal(response.headers.get('location'),'/pi/auth/approvals');
  }
 });
+
+test('legacy owner-console entry URLs redirect to the canonical private sign-in page',async()=>{
+ const assets={fetch:async()=>new Response('public asset',{status:200})};
+ for(const path of ['/pi/auth','/pi/auth/','/pi/auth/login']){
+  const response=await worker.fetch(new Request(origin+path),{ASSETS:assets});
+  assert.equal(response.status,303);
+  assert.equal(response.headers.get('location'),'/pi/auth/sessions');
+  assert.equal(response.headers.get('cache-control'),'no-store');
+ }
+ const post=await worker.fetch(new Request(origin+'/pi/auth/login',{method:'POST'}),{ASSETS:assets});
+ assert.equal(post.status,404);
+});

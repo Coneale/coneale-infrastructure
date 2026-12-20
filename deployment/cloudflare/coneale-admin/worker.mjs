@@ -26,6 +26,9 @@ function error(status){return new Response('Request unavailable',{status,headers
 export async function handle(request,upstreamFetch=fetch){
   const url=new URL(request.url);
   if(url.origin!==ORIGIN)return error(404);
+  if(request.method==='GET'&&!url.search&&['/pi/auth','/pi/auth/','/pi/auth/login'].includes(url.pathname)){
+    return new Response(null,{status:303,headers:{location:'/pi/auth/sessions','cache-control':'no-store','referrer-policy':'no-referrer'}});
+  }
   if(/^\/pi\/auth\/connections\/callback\/coneale-admin-[a-z][a-z0-9-]{1,31}$/.test(url.pathname)){
     if(request.method!=='GET'||url.search.length>8192)return error(400);
     const params=url.searchParams;
@@ -92,7 +95,7 @@ export async function handle(request,upstreamFetch=fetch){
 export default {
   async fetch(request,env) {
     const path=new URL(request.url).pathname;
-    if(path.startsWith('/pi/auth/'))return handle(request);
+    if(path==='/pi/auth'||path.startsWith('/pi/auth/'))return handle(request);
     return env.ASSETS.fetch(request);
   }
 };
