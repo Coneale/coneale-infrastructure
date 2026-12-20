@@ -14,6 +14,7 @@ const GET=new Set([
 const POST=new Set([
   '/pi/auth/sessions/login','/pi/auth/sessions/change','/pi/auth/sessions/logout',
   '/pi/auth/connections','/pi/auth/cloud','/pi/auth/tasks','/pi/auth/workflows','/pi/auth/browser',
+  '/pi/auth/approvals/login','/pi/auth/approvals/logout',
 ]);
 const SAFE_PATH_QUERIES={
   '/pi/auth/tasks': new Set(['task_id','status']),
@@ -45,7 +46,6 @@ export async function handle(request,upstreamFetch=fetch){
       return new Response(null,{status:303,headers:{location:url.pathname,'cache-control':'no-store','referrer-policy':'no-referrer'}});
     }
   }
-  if(url.pathname==='/'&&request.method==='GET')return new Response(null,{status:303,headers:{location:'/pi/auth/connections','cache-control':'no-store'}});
   const isGet=request.method==='GET'&&GET.has(url.pathname);
   const isPost=request.method==='POST'&&POST.has(url.pathname);
   if(!isGet&&!isPost)return error(404);
@@ -89,4 +89,10 @@ export async function handle(request,upstreamFetch=fetch){
   }
   return new Response(response.body,{status:response.status,headers:out});
 }
-export default {fetch:request=>handle(request)};
+export default {
+  async fetch(request,env) {
+    const path=new URL(request.url).pathname;
+    if(path.startsWith('/pi/auth/'))return handle(request);
+    return env.ASSETS.fetch(request);
+  }
+};

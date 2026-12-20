@@ -1,5 +1,5 @@
 :root {
-  color-scheme: dark light;
+  color-scheme: dark;
   --canvas: #000;
   --surface: #212121;
   --surface-raised: #292929;
@@ -8,16 +8,6 @@
   --border: rgb(229 231 235 / .16);
   --action: #0075ff;
   font: 400 16px/1.5 Inter, "IBM Plex Sans", Geist, system-ui, sans-serif;
-}
-@media (prefers-color-scheme: light) {
-  :root {
-    --canvas: #fff;
-    --surface: #f5f5f5;
-    --surface-raised: #e5e7eb;
-    --text: #212121;
-    --muted: #525252;
-    --border: rgb(33 33 33 / .16);
-  }
 }
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; }
@@ -28,6 +18,7 @@ body { margin: 0; background: var(--canvas); color: var(--text); }
 nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
 a { color: inherit; text-underline-offset: .25em; }
 nav a, .wordmark { text-decoration: none; }
+nav .console-link { padding: 7px 12px; border: 1px solid var(--border); border-radius: 7px; }
 a:hover { text-decoration: underline; }
 :focus-visible { outline: 2px solid var(--action); outline-offset: 4px; }
 .hero { padding-block: clamp(64px, 14vw, 144px) 24px; animation: enter .32s ease-out both; }
@@ -36,7 +27,7 @@ h1 { font-size: clamp(40px, 8vw, 72px); line-height: 1.08; letter-spacing: -.062
 h2 { font-size: clamp(30px, 5vw, 52px); line-height: 1.13; letter-spacing: -.048em; margin-bottom: 24px; }
 h1 span, h2 span, p, footer { color: var(--muted); }
 p { max-width: 64ch; }
-.action { background: var(--action); color: #080808; }
+.action { background: var(--action); color: #ffffff; }
 .action { display: inline-block; margin-top: 8px; padding: 10px 16px; border-radius: 7px; font-weight: 600; text-decoration: none; }
 section + section { margin-block: clamp(64px, 9vw, 96px); scroll-margin-top: 24px; }
 .panel { padding: clamp(16px, 3vw, 28px); background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }

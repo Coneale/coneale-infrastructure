@@ -1,11 +1,11 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {handle} from './worker.mjs';
+import worker, {handle} from './worker.mjs';
 const origin='https://coneale.bchbenjamin.in';
 test('admin ingress calls the Oracle origin directly and preserves cookie isolation',async()=>{
  let called=0;
  const fake=async(url,opts)=>{called++;assert.equal(url,'https://coneale-origin.bchbenjamin.in/pi/auth/connections');assert.equal(opts.headers.get('cookie'),'__Host-hermes-grant-admin=fixture');assert.equal(opts.headers.get('authorization'),null);return new Response('ok',{headers:{'set-cookie':'__Host-hermes-grant-admin=fixture; Secure; HttpOnly; Path=/','cache-control':'public'}})};
- assert.equal((await handle(new Request(origin+'/'))).status,303);
+ assert.equal((await handle(new Request(origin+'/'))).status,404);
  assert.equal((await handle(new Request(origin+'/pi/token/introspection'),fake)).status,404);
  assert.equal((await handle(new Request(origin+'/pi/mcp/mcp'),fake)).status,404);
  assert.equal((await handle(new Request(origin+'/pi/auth/connections',{method:'POST',headers:{origin:'https://attacker.example','content-type':'application/x-www-form-urlencoded'},body:'a=b'}),fake)).status,403);
@@ -57,4 +57,25 @@ test('admin ingress allows redesigned console sections',async()=>{
  const taskDetail=await handle(new Request(origin+'/pi/auth/tasks?task_id=task_0123456789abcdef01234567',{headers:{cookie:'__Host-hermes-grant-admin=fixture'}}),fake);
  assert.equal(taskDetail.status,200);
  assert.equal(await taskDetail.text(),'ok:/pi/auth/tasks?task_id=task_0123456789abcdef01234567');
+});
+
+
+test('public root and static assets are served independently from private admin routes',async()=>{
+ const seen=[];
+ const assets={fetch:async request=>{const path=new URL(request.url).pathname;seen.push(path);return new Response('asset:'+path,{status:200,headers:{'content-type':path.endsWith('.css')?'text/css':'text/html'}});}};
+ for(const path of ['/','/showcase.css','/showcase.js']){
+  const response=await worker.fetch(new Request(origin+path),{ASSETS:assets});
+  assert.equal(response.status,200);
+  assert.equal(await response.text(),'asset:'+path);
+ }
+ assert.deepEqual(seen,['/','/showcase.css','/showcase.js']);
+});
+
+test('owner approvals login and logout actions pass through the private ingress',async()=>{
+ for(const path of ['/pi/auth/approvals/login','/pi/auth/approvals/logout']){
+  const request=new Request(origin+path,{method:'POST',headers:{origin,'content-type':'application/x-www-form-urlencoded'},body:'csrf=fixture'});
+  const response=await handle(request,async()=>new Response(null,{status:303,headers:{location:'https://coneale-origin.bchbenjamin.in/pi/auth/approvals'}}));
+  assert.equal(response.status,303);
+  assert.equal(response.headers.get('location'),'/pi/auth/approvals');
+ }
 });
