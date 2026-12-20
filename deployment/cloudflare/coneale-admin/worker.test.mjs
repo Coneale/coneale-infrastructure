@@ -63,12 +63,12 @@ test('admin ingress allows redesigned console sections',async()=>{
 test('public root and static assets are served independently from private admin routes',async()=>{
  const seen=[];
  const assets={fetch:async request=>{const path=new URL(request.url).pathname;seen.push(path);return new Response('asset:'+path,{status:200,headers:{'content-type':path.endsWith('.css')?'text/css':'text/html'}});}};
- for(const path of ['/','/showcase.css','/showcase.js']){
+ for(const path of ['/','/showcase.css','/showcase.js','/favicon.svg']){
   const response=await worker.fetch(new Request(origin+path),{ASSETS:assets});
   assert.equal(response.status,200);
   assert.equal(await response.text(),'asset:'+path);
  }
- assert.deepEqual(seen,['/','/showcase.css','/showcase.js']);
+ assert.deepEqual(seen,['/','/showcase.css','/showcase.js','/favicon.svg']);
 });
 
 test('owner approvals login and logout actions pass through the private ingress',async()=>{

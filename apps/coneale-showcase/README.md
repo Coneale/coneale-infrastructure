@@ -4,7 +4,7 @@ This directory is the public, static Coneale website. It has no build step, sign
 
 ## Production routing
 
-The `coneale-admin` Cloudflare Worker serves this directory through its Static Assets binding. The public root (`/`) and local assets are served as static content. Only `/pi/auth/*` is configured to run through the Worker first; those requests are forwarded to the private Oracle-hosted owner console after strict method, path, cookie, query, and redirect checks.
+The `coneale-admin` Cloudflare Worker serves this directory through its Static Assets binding. The public root (`/`) and local assets (including the SVG favicon) are served as static content. Only `/pi/auth/*` is configured to run through the Worker first; those requests are forwarded to the private Oracle-hosted owner console after strict method, path, cookie, query, and redirect checks.
 
 The **Owner console** link is the explicit entry into that separate authenticated application. Do not make the public homepage depend on owner-console authentication, and do not route ordinary public pages through the private API.
 
