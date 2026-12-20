@@ -273,7 +273,11 @@ def get_node_status(node_id: str) -> dict[str, Any]:
     return _api("GET", f"/v1/nodes/{quote(node_id, safe='')}")
 
 
-def _validate_task_payload(operation: str, payload: dict[str, Any]) -> None:
+def _validate_task_payload(
+    operation: str,
+    payload: dict[str, Any],
+    node_id: str | None = None,
+) -> None:
     """Reject incorrect tool arguments before forwarding; API remains authority."""
     if operation == "owner_maintenance":
         from control_plane.owner_maintenance import validate_request
@@ -283,11 +287,19 @@ def _validate_task_payload(operation: str, payload: dict[str, Any]) -> None:
         from control_plane.worker_admin import validate_operation
         temp_policy = None
         if operation == "remote_ssh_admin" and isinstance(payload, dict):
-            from control_plane.remote_ssh import load_temporary_access_policy
+            from control_plane.remote_ssh import TARGET_NAME_RE, load_temporary_access_policy
 
+            target_name = payload.get("target")
+            if node_id == "auto":
+                # Persistent SSH policies pin an exact resolved node_id; let
+                # POST /v1/tasks resolve placement before running policy checks.
+                if not isinstance(target_name, str) or not TARGET_NAME_RE.fullmatch(target_name):
+                    raise ValueError("target must match an enrolled remote SSH target name")
+                return
             identity = auth_identity_var.get() or {}
             temp_policy = load_temporary_access_policy(
-                target_name=payload.get("target"),
+                target_name=target_name,
+                node_id=node_id,
                 client_id=identity.get("client_id"),
                 user_identity=identity.get("user"),
             )
@@ -358,7 +370,7 @@ def submit_task(
     builds, tests and ordinary work. Never use SSH as a fallback to Oracle.
     Production maintenance: owner_maintenance, node_id="oracle". Control-plane upgrades use payload={"action":"deploy_hermes_control_plane","release":"full reviewed Git SHA"}. Coneale Tasks upgrades use exactly {"action":"deploy_coneale_tasks","repository":"bchbenjamin/coneale-tasks","revision":"full main SHA","workflow_run_id":"successful native-preview run ID","artifact":"coneale-tasks-native-preview-x64","artifact_sha256":"full SHA-256"}. Both require deploy:execute and the independent single-click Telegram owner approval. The executor verifies the exact release/artifact, backs up production state, performs health checks and rolls back on failure. It accepts no shell command.
     """
-    _validate_task_payload(operation, payload)
+    _validate_task_payload(operation, payload, node_id=node_id)
     if timeout_seconds is not None:
         max_timeout = max_task_timeout_seconds()
         if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= max_timeout:

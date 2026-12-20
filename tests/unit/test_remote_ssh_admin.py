@@ -790,3 +790,112 @@ def test_persistent_awarespan_ssh_policy_is_exactly_target_node_client_and_user_
     assert "StrictHostKeyChecking=yes" in " ".join(captured[0])
     assert "bash -lc" in captured[0][-1]
     assert "sudo -n --" in captured[0][-1]
+
+
+def test_mcp_submit_task_honors_persistent_awarespan_policy_with_node_pin(tmp_path, monkeypatch):
+    from control_plane import remote_ssh
+    from pai_mcp import server as mcp_server
+
+    policy_path = tmp_path / "remote-ssh-temporary-access.json"
+    policy_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "policies": {
+                    "awarespan-training-owner-persistent": {
+                        "policy_mode": "persistent",
+                        "target": "awarespan-training",
+                        "node_id": "pi5",
+                        "operation": "remote_ssh_admin",
+                        "unrestricted_shell": True,
+                        "skip_per_command_approval": True,
+                        "allowed_client_ids": ["oauth-7555f9201071d30019d85cbc"],
+                        "allowed_users": ["hermes-owner"],
+                        "authorized_by": "owner",
+                        "reason": "Owner-approved persistent full SSH access for AWARESPAN training until revoked",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    policy_path.chmod(0o644)
+    orig_loader = remote_ssh.load_temporary_access_policy
+    monkeypatch.setattr(
+        remote_ssh,
+        "load_temporary_access_policy",
+        lambda **kw: orig_loader(**{**kw, "path": policy_path, "enforce_permissions": False}),
+    )
+
+    forwarded: list[tuple[str, str, dict[str, Any]]] = []
+
+    def fake_api(method: str, path: str, body=None):
+        forwarded.append((method, path, body))
+        return {"task_id": "task_mock", "status": "queued"}
+
+    monkeypatch.setattr(mcp_server, "_api", fake_api)
+
+    tok = mcp_server.auth_identity_var.set(
+        {"client_id": "oauth-7555f9201071d30019d85cbc", "user": "hermes-owner"}
+    )
+    try:
+        # 1. Explicit pinned worker (pi5) allows python argv and command payloads.
+        res_argv = mcp_server.submit_task(
+            node_id="pi5",
+            operation="remote_ssh_admin",
+            payload={
+                "target": "awarespan-training",
+                "argv": ["python", "-m", "ml_pipeline.training.train"],
+                "privileged": False,
+            },
+        )
+        assert res_argv["task_id"] == "task_mock"
+
+        res_cmd = mcp_server.submit_task(
+            node_id="pi5",
+            operation="remote_ssh_admin",
+            payload={
+                "target": "awarespan-training",
+                "command": "/mnt/awarespan-training-data/envs/awarespan-cpu311/bin/python -V",
+            },
+        )
+        assert res_cmd["task_id"] == "task_mock"
+
+        # 2. node_id='auto' defers policy resolution to POST /v1/tasks rather than rejecting locally.
+        res_auto = mcp_server.submit_task(
+            node_id="auto",
+            operation="remote_ssh_admin",
+            payload={"target": "awarespan-training", "argv": ["python", "-V"]},
+        )
+        assert res_auto["task_id"] == "task_mock"
+        assert len(forwarded) == 3
+
+        # 3. Wrong node or wrong target remains blocked locally.
+        with pytest.raises(ValueError, match="blocked in remote_ssh_admin"):
+            mcp_server.submit_task(
+                node_id="instabox",
+                operation="remote_ssh_admin",
+                payload={"target": "awarespan-training", "argv": ["python", "-V"]},
+            )
+        with pytest.raises(ValueError, match="blocked in remote_ssh_admin"):
+            mcp_server.submit_task(
+                node_id="pi5",
+                operation="remote_ssh_admin",
+                payload={"target": "other-host", "argv": ["python", "-V"]},
+            )
+    finally:
+        mcp_server.auth_identity_var.reset(tok)
+
+    # 4. Wrong client or wrong user remains blocked locally.
+    bad_tok = mcp_server.auth_identity_var.set(
+        {"client_id": "oauth-other", "user": "hermes-owner"}
+    )
+    try:
+        with pytest.raises(ValueError, match="blocked in remote_ssh_admin"):
+            mcp_server.submit_task(
+                node_id="pi5",
+                operation="remote_ssh_admin",
+                payload={"target": "awarespan-training", "argv": ["python", "-V"]},
+            )
+    finally:
+        mcp_server.auth_identity_var.reset(bad_tok)
