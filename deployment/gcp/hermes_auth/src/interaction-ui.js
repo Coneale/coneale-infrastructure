@@ -81,6 +81,22 @@ main:not(.login-layout) input:focus,main:not(.login-layout) select:focus{border-
  details[open]>:not(summary){animation:coneale-enter var(--motion-state) var(--motion-ease) both}
 }
 @media(prefers-reduced-motion:reduce){main:not(.login-layout) *{animation:none!important;transition:none!important;transform:none!important}}
+/* Live infrastructure health sparklines */
+.node-health-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.node-health-head h2{margin:0}
+.node-health-card{display:grid;gap:12px}
+.node-health-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.node-health-metrics>div{min-width:0;border:1px solid var(--border);background:var(--raised);border-radius:10px;padding:10px}
+.node-health-metrics span{display:block;font-size:12px;color:var(--muted)}
+.node-health-metrics strong{display:block;color:var(--white);font-size:21px;margin:2px 0}
+.health-spark{display:block;width:100%;height:42px;overflow:visible}
+.health-spark polyline{fill:none;stroke:var(--accent);stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round}
+.telemetry-empty{font-size:11px;color:var(--muted);margin:4px 0}
+.node-window-label{display:flex;align-items:center;gap:12px;margin:0}
+.node-window-label select{max-width:160px;min-height:38px;font-size:14px}
+.node-health-heading{display:flex;justify-content:space-between;align-items:end;gap:16px;margin-bottom:14px}
+.node-health-heading h2{margin-bottom:4px}
+@media(max-width:480px){.node-health-metrics{grid-template-columns:1fr}.node-health-heading{display:block}}
 /* Shared integration layout: stable provider rows and state feedback. */
 #integrations,.integration-review,.integration-connect,#native-connectors{max-width:none;min-width:0}
 .integration-list{display:grid;gap:10px;margin:22px 0}
@@ -337,6 +353,80 @@ for(const f of document.querySelectorAll('form')){
  f.addEventListener('submit',event=>{f.setAttribute('aria-busy','true');if(event.submitter?.name){event.submitter.setAttribute('aria-busy','true');}if(b){b.disabled=true;b.textContent=b.dataset.pending||'Continuing…';}const status=document.getElementById('status');if(status){status.textContent='Processing your request…';clearTimeout(timer);timer=setTimeout(()=>{status.textContent='The authorization is taking longer than expected. If it does not complete, return to the requesting application and start a new sign-in. Do not submit this request twice.';},20000);}});
  window.addEventListener('pageshow',event=>{if(event.persisted){f.removeAttribute('aria-busy');clearTimeout(timer);if(b){b.disabled=false;b.textContent=original;}const status=document.getElementById('status');if(status)status.textContent='';}});
 }
+
+const nodeHealthCards=[...document.querySelectorAll('[data-node-health]')];
+if(nodeHealthCards.length){
+ const metricKeys=['cpu_percent','memory_used_percent','storage_used_percent'];
+ const metricLabels={cpu_percent:'CPU',memory_used_percent:'RAM',storage_used_percent:'Disk'};
+ const svgNS='http://www.w3.org/2000/svg';
+ const numeric=value=>typeof value==='number'&&Number.isFinite(value);
+ const renderMetric=(card,key,samples)=>{
+  let wrap=card.querySelector('[data-metric="'+key+'"]')?.parentElement;
+  if(!wrap)return;
+  const values=samples.map(sample=>sample[key]).filter(numeric);
+  let value=wrap.querySelector('strong');
+  if(!value){value=document.createElement('strong');value.dataset.metric=key;wrap.insertBefore(value,wrap.firstChild);}
+  value.textContent=values.length?values[values.length-1].toFixed(1)+'%':'—';
+  let svg=wrap.querySelector('svg.health-spark');
+  if(!svg){svg=document.createElementNS(svgNS,'svg');svg.setAttribute('viewBox','0 0 260 52');svg.setAttribute('role','img');svg.classList.add('health-spark');wrap.append(svg);}
+  svg.replaceChildren();
+  svg.setAttribute('aria-label',metricLabels[key]+' utilization history');
+  wrap.querySelector('.telemetry-empty')?.remove();
+  if(values.length<2){
+   const note=document.createElement('p');note.className='telemetry-empty';
+   note.textContent=values.length?'One sample received; collecting history…':'No telemetry samples received';
+   wrap.append(note);return;
+  }
+  const low=Math.min(...values),span=Math.max(1,Math.max(...values)-low);
+  const points=values.map((value,index)=>(index/(values.length-1)*260).toFixed(1)+','+(44-(value-low)/span*36).toFixed(1)).join(' ');
+  const line=document.createElementNS(svgNS,'polyline');line.setAttribute('points',points);svg.append(line);
+ };
+ const refreshNodeCard=async card=>{
+  const node=card.dataset.nodeId;
+  const windowKey=card.querySelector('[data-node-window]')?.value||'1h';
+  const url='/pi/auth/cloud/node-metrics?node='+encodeURIComponent(node)+'&window='+encodeURIComponent(windowKey);
+  try{
+   const response=await fetch(url,{credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'}});
+   if(!response.ok)throw new Error('HTTP '+response.status);
+   const data=await response.json();
+   const samples=Array.isArray(data.metrics)?data.metrics:[];
+   let charts=card.querySelector('.node-health-metrics');
+   if(!charts&&samples.length){
+    card.querySelector('.empty-state')?.remove();
+    charts=document.createElement('div');charts.className='node-health-metrics';
+    card.insertBefore(charts,card.querySelector('.node-window-label'));
+    for(const key of metricKeys){
+     const column=document.createElement('div'),label=document.createElement('span'),strong=document.createElement('strong');
+     label.textContent=metricLabels[key];strong.dataset.metric=key;column.append(label,strong);charts.append(column);
+    }
+   }
+   for(const key of metricKeys)renderMetric(card,key,samples);
+   const latest=samples[samples.length-1]||{};
+   for(const key of ['load1','load5']){
+    const target=card.querySelector('[data-metric="'+key+'"]');
+    if(target)target.textContent=numeric(latest[key])?latest[key].toFixed(2):'—';
+   }
+   const heartbeat=card.querySelector('[data-node-seen]');
+   if(heartbeat&&latest.recorded_at)heartbeat.textContent=new Date(latest.recorded_at).toLocaleString();
+   card.dataset.telemetryState=samples.length?'reporting':'no-data';
+  }catch{
+   card.dataset.telemetryState='error';
+   let note=card.querySelector('[data-telemetry-error]');
+   if(!note){note=document.createElement('p');note.className='hint';note.dataset.telemetryError='true';card.append(note);}
+   note.textContent='Telemetry refresh unavailable; last displayed sample retained.';
+  }
+ };
+ for(const card of nodeHealthCards){
+  card.querySelector('[data-node-window]')?.addEventListener('change',()=>refreshNodeCard(card));
+  refreshNodeCard(card);
+ }
+ const refreshLabel=document.querySelector('[data-last-refresh]');
+ const refreshAll=async()=>{
+  await Promise.all(nodeHealthCards.map(refreshNodeCard));
+  if(refreshLabel)refreshLabel.textContent='Last refreshed '+new Date().toLocaleTimeString()+' · next in 15 seconds';
+ };
+ window.setInterval(refreshAll,15000);
+}
 `;
 const LABELS = {
  'beeper:read':['Read connected messages','Read data made available by the Beeper integration.'],
@@ -386,7 +476,7 @@ export function renderInteraction({title,subtitle,body,csrf='',clientId=''}) {
   // Use only the exact pre-registered callback for each portfolio client; never
   // interpolate an arbitrary request-supplied redirect URI into CSP.
   const callback = clientId === 'portfolio-admin' ? PORTFOLIO_REDIRECT : clientId === 'portfolio-agent' ? PORTFOLIO_AGENT_REDIRECT : 'https://chatgpt.com';
-  const policy=`default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; form-action 'self' ${callback}; base-uri 'none'; frame-ancestors 'none'`;
+  const policy=`default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; form-action 'self' ${callback}; base-uri 'none'; frame-ancestors 'none'`;
   const owner=body.includes('nav aria-label="Administration"');
   const wrappedBody=owner&&!body.includes('class="console-shell"')&&body.includes('</nav>')
     ? '<div class="console-shell">'+body.replace('</nav>','</nav><div class="console-main">')+'</div></div>'

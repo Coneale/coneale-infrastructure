@@ -633,27 +633,74 @@ async function nodesPage(ctx){
 }
 async function cloudPage(ctx,notice=''){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  const [summary,cliData,resData]=await Promise.all([paiApi('/v1/cloud/summary'),paiApi('/v1/cloud/cli-status?run_auth_check=false'),paiApi('/v1/cloud/resources?limit=100')]);
-  const providers=summary?.providers||[];
-  const clis=cliData?.clis||[];
-  const resources=resData?.resources||[];
+  const [summary,cliData,resData,nodeData]=await Promise.all([paiApi('/v1/cloud/summary'),paiApi('/v1/cloud/cli-status?run_auth_check=false'),paiApi('/v1/cloud/resources?limit=100'),paiApi('/v1/nodes')]);
+  const providers=(summary?.providers||[]).filter(p=>['oci','gcp'].includes(p.provider));
+  const clis=(cliData?.clis||[]).filter(c=>['oci','gcp'].includes(c.provider));
+  const resources=(resData?.resources||[]).filter(r=>['oci','gcp'].includes(r.provider));
+  const nodes=nodeData?.nodes||[];
+  const nodeTelemetry=await Promise.all(nodes.map(async node=>{
+    const metrics=await paiApi('/v1/nodes/'+encodeURIComponent(node.node_id)+'/metrics?window=1h');
+    return {node,metrics:metrics?.metrics||[]};
+  }));
+  const nodeCards=nodeTelemetry.map(({node,metrics})=>{
+    const latest=metrics[metrics.length-1]||{};
+    const spark=(key)=>{
+      const values=metrics.map(sample=>sample[key]).filter(value=>typeof value==='number'&&Number.isFinite(value));
+      if(values.length<2)return '<p class="telemetry-empty">Collecting samples…</p>';
+      const low=Math.min(...values), span=Math.max(1,Math.max(...values)-low);
+      const points=values.map((value,index)=>(index/(values.length-1)*260).toFixed(1)+','+(44-(value-low)/span*36).toFixed(1)).join(' ');
+      return '<svg class="health-spark" viewBox="0 0 260 52" role="img" aria-label="'+escapeHtml(key.replaceAll('_',' '))+' last hour"><polyline points="'+points+'"/></svg>';
+    };
+    const percent=value=>typeof value==='number'?value.toFixed(1)+'%':'—';
+    const seen=node.last_seen?new Date(node.last_seen).toLocaleString():'Never';
+    return '<article class="console-card node-health-card" data-node-health data-node-id="'+escapeHtml(node.node_id)+'" data-metrics-url="/pi/auth/cloud/node-metrics?node='+encodeURIComponent(node.node_id)+'&amp;window=1h">'
+      +'<div class="node-health-head"><h2>'+escapeHtml(node.hostname||node.node_id)+'</h2>'+statusPill(node.status||'unknown')+'</div>'
+      +'<p class="hint mono">'+escapeHtml(node.node_id)+' · '+escapeHtml(node.architecture||'architecture unknown')+'</p>'
+      +'<p class="hint">Last heartbeat: <span data-node-seen>'+escapeHtml(seen)+'</span></p>'
+      +(metrics.length
+        ?'<div class="node-health-metrics"><div><span>CPU</span><strong data-metric="cpu_percent">'+percent(latest.cpu_percent)+'</strong>'+spark('cpu_percent')+'</div>'
+          +'<div><span>RAM</span><strong data-metric="memory_used_percent">'+percent(latest.memory_used_percent)+'</strong>'+spark('memory_used_percent')+'</div>'
+          +'<div><span>Disk</span><strong data-metric="storage_used_percent">'+percent(latest.storage_used_percent)+'</strong>'+spark('storage_used_percent')+'</div></div>'
+          +'<p class="hint">Load average: <span data-metric="load1">'+(latest.load1!=null?escapeHtml(String(latest.load1)):'—')+'</span> / <span data-metric="load5">'+(latest.load5!=null?escapeHtml(String(latest.load5)):'—')+'</span></p>'
+        :'<p class="empty-state">Telemetry not reporting yet. This node needs to send CPU, memory and storage heartbeat samples before graphs can be drawn.</p>')
+      +'<label class="node-window-label">History <select data-node-window><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="24h">24 hours</option><option value="7d">7 days</option></select></label>'
+      +'</article>';
+  }).join('');
+  const nodeSection='<section id="infrastructure-health"><div class="node-health-heading"><div><h2>Live infrastructure health</h2><p class="hint">Measured heartbeat telemetry from registered nodes. New nodes appear automatically; missing telemetry is never filled with estimates.</p></div><span class="hint" data-last-refresh>Auto-refresh every 15 seconds</span></div>'
+    +(nodeCards?'<div class="console-grid">'+nodeCards+'</div>':'<p class="empty-state">No registered nodes are reporting yet.</p>')+'</section>';
+  const gcpProvider=providers.find(provider=>provider.provider==='gcp');
+  const additionalSources=[
+    {name:'Oracle control-plane VM',state:'not_reporting',detail:'The control-plane host is not yet publishing host-level metrics to the node history store.'},
+    {name:'AWARESPAN training VM',state:'ssh_verified',detail:'Pi-to-Oracle SSH and remote root execution are verified. A telemetry-only heartbeat agent has not been installed on this VM.'},
+    {name:'Google Cloud compute',state:gcpProvider?.auth_state||'not_connected',detail:'Connect GCP and grant Cloud Monitoring read access before VM CPU/RAM/disk history can be collected.'},
+  ];
+  const coverageSection='<section id="monitoring-coverage"><div class="node-health-heading"><div><h2>Additional monitoring sources</h2><p class="hint">These machines are in the initial monitoring scope but do not yet have a reporting source. They will get graphs when telemetry is connected.</p></div></div><div class="console-grid">'
+    +additionalSources.map(source=>'<article class="console-card"><div class="node-health-head"><h3>'+escapeHtml(source.name)+'</h3>'+statusPill(source.state)+'</div><p class="hint">'+escapeHtml(source.detail)+'</p></article>').join('')
+    +'</div></section>';
   const providerCards=providers.map(p=>'<article class="console-card"><h2>'+escapeHtml(p.display_name||p.provider)+' '+statusPill(p.auth_state)+'</h2>'
-    +'<p>Account: '+escapeHtml(p.account_name||p.account_id||'Unknown')+'</p>'
+    +'<p>Account: '+escapeHtml(p.account_name||p.account_id||'Not configured')+'</p>'
     +'<p>Last sync: '+escapeHtml(p.last_synced_at||'Not synced yet')+'</p>'
     +'<p>Capabilities: '+escapeHtml((p.capabilities||[]).join(', ')||'None synced')+'</p>'
     +'<p>Estimated / actual cost: '+escapeHtml(String(p.expenditure?.estimated||'unknown')+' / '+String(p.expenditure?.actual||'unknown'))+'</p>'
     +(p.missing_permissions?.length?'<p class="hint">Missing permissions: '+escapeHtml(p.missing_permissions.join(', '))+'</p>':'')
     +(p.error?'<p class="hint">'+escapeHtml(p.error)+'</p>':'')
-    +'<form method="post" action="/pi/auth/cloud"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="provider" value="'+escapeHtml(p.provider)+'"><div class="actions"><button class="secondary" name="action" value="sync">Sync inventory</button>'+(p.auth_state==='revoked'?'<button class="secondary" name="action" value="connect">Re-check auth</button>':'<button class="secondary" name="action" value="revoke">Revoke</button>')+'</div></form></article>').join('');
+    +'<form method="post" action="/pi/auth/cloud"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="provider" value="'+escapeHtml(p.provider)+'">'
+    +'<label>Account name <input name="account_name" maxlength="128" value="'+escapeHtml(p.account_name||'')+'" placeholder="Optional display name"></label>'
+    +'<label>Account / project ID <input name="account_id" maxlength="128" value="'+escapeHtml(p.account_id||'')+'" placeholder="Optional account or project ID"></label>'
+    +'<label>Credential file path <input name="credential_path" maxlength="256" value="'+escapeHtml(p.config?.credential_path||'')+'" placeholder="/etc/personal-ai/cloud/'+escapeHtml(p.provider)+'-credential"></label>'
+    +'<p class="hint">Store the secret in the protected Oracle credential directory first. This form sends only the file path, not the secret.</p>'
+    +'<div class="actions"><button class="primary" name="action" value="connect">Authenticate / configure</button><button class="secondary" name="action" value="sync">Test &amp; sync</button><button class="secondary" name="action" value="revoke">Revoke</button></div></form></article>').join('');
   const cliRows=clis.map(c=>'<tr><td>'+escapeHtml(c.cli)+'</td><td>'+escapeHtml(c.provider)+'</td><td>'+escapeHtml((c.node_id||'control-plane')+' · '+(c.availability_scope||c.installation_scope||'system'))+'</td><td>'+statusPill(c.status)+'</td><td class="mono">'+escapeHtml(c.version||'—')+'</td><td class="mono">'+escapeHtml(c.path||'—')+'</td><td>'+escapeHtml(c.detail||'')+'</td></tr>').join('');
   const resRows=resources.slice(0,40).map(r=>'<tr><td>'+escapeHtml(r.provider)+'</td><td>'+escapeHtml(r.resource_type)+'</td><td>'+escapeHtml(r.name)+'</td><td>'+escapeHtml(r.region||'unknown')+'</td><td>'+statusPill(r.health)+'</td></tr>').join('');
   const guidance='<section class="panel"><h2>Central Oracle cloud credentials</h2><p>Place scoped provider credentials on Oracle under <span class="mono">/etc/personal-ai/cloud/</span> (<span class="mono">0640 root:pai-api</span>, e.g. <span class="mono">cloudflare-api.token</span>, <span class="mono">render-api.key</span>, <span class="mono">github-token</span>, <span class="mono">neon-api.key</span>, <span class="mono">turso-token</span>) so central sync works even while workers are offline.</p></section>';
   const body=ownerNavigation+(notice?'<p class="admin-feedback" role="status">'+escapeHtml(notice)+'</p>':'')
+    +nodeSection
+    +coverageSection
     +guidance
     +(providers.length?'<section><h2>Cloud providers</h2><div class="console-grid">'+providerCards+'</div></section>':'<p class="empty-state">Cloud inventory unavailable.</p>')
     +(clis.length?'<section><h2>Native CLI capabilities</h2><div class="console-table-wrap"><table class="console-table"><thead><tr><th>CLI</th><th>Provider</th><th>Node / Scope</th><th>Status</th><th>Version</th><th>Path</th><th>Detail</th></tr></thead><tbody>'+cliRows+'</tbody></table></div></section>':'')
     +(resources.length?'<section><h2>Central resource inventory ('+resources.length+')</h2><div class="console-table-wrap"><table class="console-table"><thead><tr><th>Provider</th><th>Type</th><th>Name</th><th>Region</th><th>Health</th></tr></thead><tbody>'+resRows+'</tbody></table></div></section>':'<p class="empty-state">No cloud resources synced yet. Run Sync inventory on a connected provider.</p>');
-  ownerPage(ctx,{title:'Cloud management',subtitle:'Central Oracle provider connections, CLI readiness, quotas, and resource inventory.',body});
+  ownerPage(ctx,{title:'Cloud & infrastructure',subtitle:'OCI and Google Cloud inventory plus live health telemetry for enrolled infrastructure nodes.',body});
 }
 async function tasksPage(ctx,notice=''){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
@@ -742,21 +789,37 @@ async function settingsPage(ctx){
 }
 router.get('/auth/overview',overviewPage);
 router.get('/auth/nodes',nodesPage);
+router.get('/auth/cloud/node-metrics',async ctx=>{
+  if(!adminActive(ctx)){ctx.status=401;return;}
+  const node=String(ctx.query?.node||'').trim();
+  const windowKey=String(ctx.query?.window||'1h');
+  if(!/^[a-zA-Z0-9._-]{1,80}$/.test(node)||!['1h','6h','24h','7d'].includes(windowKey)){ctx.status=400;ctx.body={error:'Invalid node or telemetry window.'};return;}
+  const result=await paiApi('/v1/nodes/'+encodeURIComponent(node)+'/metrics?window='+windowKey);
+  ctx.set('Cache-Control','no-store');
+  ctx.body=result||{node_id:node,window:windowKey,metrics:[],sample_count:0,telemetry_available:false,message:'Telemetry API unavailable.'};
+});
 router.get('/auth/cloud',ctx=>cloudPage(ctx));
 router.post('/auth/cloud',async ctx=>{
   if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
   const provider=String(ctx.request.body?.provider||'').replace(/[^a-z0-9-]/g,'');
+  const returnToConnections=ctx.request.body?.return_to==='connections';
+  const renderResult=message=>returnToConnections?connectionsPage(ctx,message):cloudPage(ctx,message);
   if(ctx.request.body?.action==='sync'&&provider){
     const res=await paiApi('/v1/cloud/providers/'+encodeURIComponent(provider)+'/sync','POST');
-    return cloudPage(ctx,res?'Synced '+provider+' ('+(res.resources_synced??0)+' resources).':'Cloud sync failed or API unavailable.');
+    return renderResult(res?'Synced '+provider+' ('+(res.resources_synced??0)+' resources).':'Cloud sync failed. Check owner permission and central Oracle credentials.');
   }
   if(ctx.request.body?.action==='connect'&&provider){
-    const res=await paiApi('/v1/cloud/providers/'+encodeURIComponent(provider)+'/connect','POST',{});
-    return cloudPage(ctx,res?'Checked '+provider+' -> '+res.auth_state:'Provider check unavailable.');
+    const body={
+      account_id:String(ctx.request.body?.account_id||'').trim()||null,
+      account_name:String(ctx.request.body?.account_name||'').trim()||null,
+      credential_path:String(ctx.request.body?.credential_path||'').trim()||null,
+    };
+    const res=await paiApi('/v1/cloud/providers/'+encodeURIComponent(provider)+'/connect','POST',body);
+    return renderResult(res?'Configured '+provider+' -> '+res.auth_state+(res.error?': '+res.error:''):'Provider authentication/configuration failed. Check the central credential path, file permissions and owner/deploy scope.');
   }
   if(ctx.request.body?.action==='revoke'&&provider){
     const res=await paiApi('/v1/cloud/providers/'+encodeURIComponent(provider)+'/revoke','POST');
-    return cloudPage(ctx,res?'Revoked '+provider+' connection.':'Provider revocation unavailable.');
+    return renderResult(res?'Revoked '+provider+' connection.':'Provider revocation unavailable.');
   }
   ctx.redirect('/pi/auth/cloud');ctx.status=303;
 });
@@ -804,10 +867,11 @@ router.get('/auth/settings',settingsPage);
 router.get('/auth/skills',skillsPage);
 async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativeNotice='',previewUrl='',manualAuth=false,failed=false,oauthState=null){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  const [overview,skills,entries,nativeData,grants,beeperHealth]=await Promise.all([
+  const [overview,skills,entries,nativeData,grants,beeperHealth,cloudSummary]=await Promise.all([
     overviewSections(),sharedSkills(),mcpRegistry?.adminList().catch(()=>null),nativeRequest({operation:'list'}).catch(()=>null),
-    listGrants(db,process.env.HERMES_OWNER_USER_ID).catch(()=>[]),mcpApi('/beeper/health')
+    listGrants(db,process.env.HERMES_OWNER_USER_ID).catch(()=>[]),mcpApi('/beeper/health'),paiApi('/v1/cloud/summary')
   ]);
+  const serviceProviders=(cloudSummary?.providers||[]).filter(p=>!['oci','gcp'].includes(p.provider));
   const builtinPanel='<section class="panel"><h2>Core &amp; provider integrations</h2><div class="console-grid">'
     +'<article class="console-card"><h3>Beeper (Oracle VM) '+(beeperHealth?statusPill(beeperHealth.state):statusPill('unknown'))+'</h3>'
     +'<p>Latency: '+escapeHtml(beeperHealth?.latency_ms!=null?beeperHealth.latency_ms+' ms':'Unknown')+' · Accounts: '+escapeHtml(String(beeperHealth?.account_count??'Unknown'))+'</p>'
@@ -821,8 +885,19 @@ async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativ
     +'<form method="post" action="/pi/auth/connections"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="url" value="https://api.instabox.sh/mcp"><button class="secondary" name="operation" value="discover">Discover / Enter key</button></form></article>'
     +'</div></section>';
   const nativePanel=renderNative(nativeData,nativePreview,nativeNotice,{showAdd:!!nativeNotice});
+  const cloudProviderPanel='<section id="cloud-integrations"><h2>Cloud and developer service connections</h2><p class="hint">These are service providers, not compute infrastructure. Configure their credentials on the Oracle control plane, then verify them here.</p><div class="console-grid">'
+    +serviceProviders.map(p=>'<article class="console-card provider-connection-card"><h3>'+escapeHtml(p.display_name||p.provider)+' '+statusPill(p.auth_state)+'</h3>'
+      +'<p>Account: '+escapeHtml(p.account_name||p.account_id||'Not configured')+'</p>'
+      +(p.error?'<p class="hint">'+escapeHtml(p.error)+'</p>':'')
+      +'<form method="post" action="/pi/auth/cloud"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="provider" value="'+escapeHtml(p.provider)+'"><input type="hidden" name="return_to" value="connections">'
+      +'<label>Account name <input name="account_name" maxlength="128" value="'+escapeHtml(p.account_name||'')+'" placeholder="Optional display name"></label>'
+      +'<label>Account / project ID <input name="account_id" maxlength="128" value="'+escapeHtml(p.account_id||'')+'" placeholder="Optional account or project ID"></label>'
+      +'<label>Credential file path <input name="credential_path" maxlength="256" value="'+escapeHtml(p.config?.credential_path||'')+'" placeholder="/etc/personal-ai/cloud/provider-token"></label>'
+      +'<p class="hint">Credential paths are read by the Oracle API. Do not paste secrets here; store the secret in the protected Oracle credential directory first.</p>'
+      +'<div class="actions"><button class="primary" name="action" value="connect">Authenticate / configure</button><button class="secondary" name="action" value="sync">Test &amp; sync</button><button class="secondary" name="action" value="revoke">Revoke</button></div></form></article>').join('')
+    +'</div></section>';
   const clientLabel=id=>{try{const host=new URL(id).hostname.replace(/^www\./,'');if(/chatgpt\.com$/.test(host))return 'ChatGPT';if(/claude\.ai$/.test(host))return 'Claude';if(/gemini\.google\.com$/.test(host))return 'Gemini';return host;}catch{return 'Connected application';}};
-  if(!entries)return ownerPage(ctx,{title:'Integrations',body:ownerNavigation+'<section id="integrations"><h2>Integrations</h2><p role="alert">The central encrypted integration registry is unavailable. Existing sessions are preserved.</p></section><details class="advanced-admin"><summary>Existing runtime sessions</summary>'+nativePanel+'</details><details class="advanced-admin"><summary>System overview and shared skills</summary>'+overview+skills+'</details>'});
+  if(!entries)return ownerPage(ctx,{title:'Integrations',body:ownerNavigation+cloudProviderPanel+'<section id="integrations"><h2>Integrations</h2><p role="alert">The central encrypted integration registry is unavailable. Existing sessions are preserved.</p></section><details class="advanced-admin"><summary>Existing runtime sessions</summary>'+nativePanel+'</details><details class="advanced-admin"><summary>System overview and shared skills</summary>'+overview+skills+'</details>'});
   const rows=entries.map(r=>{let provider='MCP integration',host='';try{host=new URL(r.url).hostname.replace(/^www\./,'');provider=host;}catch{}const last=r.last_success_at?'Last successful connection '+r.last_success_at:r.last_error?'Needs attention · '+r.last_error:'Not connected yet';return '<article class="integration-row"><div class="integration-mark" aria-hidden="true">'+escapeHtml((host.split('.')[0]||'M').slice(0,2).toUpperCase())+'</div><div class="integration-summary"><h2>'+escapeHtml(provider)+'</h2><p>'+escapeHtml(r.url)+'</p><p><span class="status-dot '+(r.enabled?'is-enabled':'is-disabled')+'"></span>'+(r.enabled?'Enabled':'Disabled')+' · '+r.tools.length+' tools · '+r.clients.length+' clients · '+(r.credential_configured?'Provider credential stored':'No bearer credential stored')+'</p><p class="integration-health">'+escapeHtml(last)+'</p></div><details><summary>Permissions and diagnostics</summary><ul>'+r.tools.map(t=>'<li>'+escapeHtml(t.name)+' · '+(t.read_only?'read-capable':'write requires review')+'</li>').join('')+'</ul>'+r.clients.map(client=>'<section class="client-permissions"><h3>'+escapeHtml(clientLabel(client.client))+'</h3><form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="name" value="'+escapeHtml(r.name)+'"><input type="hidden" name="client" value="'+escapeHtml(client.client)+'"><input type="hidden" name="operation" value="grant"><div class="integration-tool-grants">'+r.tools.map(t=>'<label><input type="checkbox" name="read" value="'+escapeHtml(t.name)+'" '+((client.read_tools||[]).includes(t.name)?'checked':'')+' '+(!t.read_only?'disabled':'')+'> Read · '+escapeHtml(t.name)+'</label><label><input type="checkbox" name="write" value="'+escapeHtml(t.name)+'" '+((client.write_tools||[]).includes(t.name)?'checked':'')+'> Write · '+escapeHtml(t.name)+'</label>').join('')+'</div><label class="write-review"><input type="checkbox" name="write_ack" value="yes"> Confirm reviewed write permissions</label><label class="write-review"><input type="checkbox" name="use_owner_credential" value="yes" '+(client.uses_owner_credential?'checked':'')+'> Allow this client to use the owner-authorized provider session</label><button class="secondary">Save '+escapeHtml(clientLabel(client.client))+' access</button></form></section>').join('')+'</details>'
     +'</p><form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}">'
     +'<input type="hidden" name="name" value="'+escapeHtml(r.name)+'"><div class="actions">'
@@ -842,7 +917,7 @@ async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativ
   const setup=results||authFallback
     ? results+authFallback+'<a href="'+connectionsPath+'">Use a different server URL</a>'
     : connectForm;
-  ownerPage(ctx,{title:'Integrations',body:ownerNavigation+feedback+builtinPanel+setup+'<section id="integrations" class="integration-list"><h2>Connected integrations</h2>'+(rows||'<p>No integrations connected.</p>')+'</section>'+legacyNative+'<details class="advanced-admin"><summary>System overview and shared skills</summary>'+overview+skills+'</details>'});
+  ownerPage(ctx,{title:'Integrations',body:ownerNavigation+feedback+builtinPanel+cloudProviderPanel+setup+'<section id="integrations" class="integration-list"><h2>Connected integrations</h2>'+(rows||'<p>No integrations connected.</p>')+'</section>'+legacyNative+'<details class="advanced-admin"><summary>System overview and shared skills</summary>'+overview+skills+'</details>'});
 }
 router.get('/auth/connections',ctx=>{
   if(ctx.query.view==='overview')return overviewPage(ctx);

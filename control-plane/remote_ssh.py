@@ -70,14 +70,18 @@ def _parse_utc(value: Any) -> datetime | None:
 
 
 def is_temporary_policy_active(policy: Any, *, now: datetime | None = None) -> bool:
+    """Check temporary or explicitly persistent unrestricted SSH trust."""
     if not isinstance(policy, dict) or not policy.get("unrestricted_shell"):
+        return False
+    if policy.get("policy_mode") == "persistent":
+        return not (policy.get("expires_at") or policy.get("unrestricted_expires_at"))
+    if policy.get("policy_mode", "temporary") != "temporary":
         return False
     exp = _parse_utc(policy.get("expires_at") or policy.get("unrestricted_expires_at"))
     if exp is None:
         return False
     cur = now or datetime.now(timezone.utc)
     return cur < exp
-
 
 def load_temporary_access_policy(
     *,
@@ -90,7 +94,7 @@ def load_temporary_access_policy(
     enforce_permissions: bool = True,
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
-    """Load an active, unexpired owner-authorized temporary unrestricted SSH policy."""
+    """Load an owner-authorized SSH policy pinned to target and requester."""
     if not isinstance(target_name, str) or not TARGET_NAME_RE.fullmatch(target_name):
         return None
     cfg_path = DEFAULT_TEMP_ACCESS_PATH if path is None else Path(path)
@@ -116,25 +120,38 @@ def load_temporary_access_policy(
     for pid, entry in data["policies"].items():
         if policy_id and pid != policy_id:
             continue
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("operation", "remote_ssh_admin") != "remote_ssh_admin":
+        if not isinstance(entry, dict) or entry.get("operation", "remote_ssh_admin") != "remote_ssh_admin":
             continue
         if entry.get("target") != target_name:
             continue
+        mode = entry.get("policy_mode", "temporary")
+        if mode not in ("temporary", "persistent"):
+            continue
         if node_id is not None and entry.get("node_id") != node_id:
             continue
-        exp = _parse_utc(entry.get("expires_at"))
-        if exp is None or cur >= exp:
-            continue
-        allowed_clients = entry.get("allowed_client_ids")
-        if client_id is not None and isinstance(allowed_clients, list) and client_id not in allowed_clients:
-            continue
-        allowed_users = entry.get("allowed_users")
-        if user_identity is not None and isinstance(allowed_users, list) and user_identity not in allowed_users:
-            continue
+        clients = entry.get("allowed_client_ids")
+        users = entry.get("allowed_users")
+        if mode == "persistent":
+            # Permanent shell trust requires every identity pin; no wildcards.
+            if not node_id or entry.get("node_id") != node_id:
+                continue
+            if not isinstance(clients, list) or not clients or client_id not in clients:
+                continue
+            if not isinstance(users, list) or not users or user_identity not in users:
+                continue
+            if entry.get("expires_at") or not entry.get("unrestricted_shell"):
+                continue
+        else:
+            exp = _parse_utc(entry.get("expires_at"))
+            if exp is None or cur >= exp:
+                continue
+            if client_id is not None and isinstance(clients, list) and client_id not in clients:
+                continue
+            if user_identity is not None and isinstance(users, list) and user_identity not in users:
+                continue
         return {
             "policy_id": pid,
+            "policy_mode": mode,
             "target": entry["target"],
             "node_id": entry.get("node_id"),
             "operation": "remote_ssh_admin",
@@ -146,7 +163,6 @@ def load_temporary_access_policy(
             "reason": entry.get("reason", ""),
         }
     return None
-
 
 def validate_remote_ssh_request(payload: Any, *, temporary_policy: dict[str, Any] | None = None) -> dict[str, Any]:
     """Validate a structured remote_ssh_admin request (or active temporary shell policy)."""
@@ -350,8 +366,14 @@ def _validate_target_entry(name: str, raw: Any, *, verify_files: bool = True) ->
         verify_pinned_host_key(host, port, kh_path)
 
     unrestricted_admin = raw.get("unrestricted_admin", False)
+    unrestricted_policy_mode = raw.get("unrestricted_policy_mode", "temporary")
+    unrestricted_expires_at = raw.get("unrestricted_expires_at")
     if not isinstance(unrestricted_admin, bool):
         raise ValueError(f"Invalid unrestricted_admin flag for remote SSH target {name}")
+    if unrestricted_policy_mode not in ("temporary", "persistent"):
+        raise ValueError(f"Invalid unrestricted_policy_mode for target {name}")
+    if unrestricted_policy_mode == "persistent" and (not unrestricted_admin or unrestricted_expires_at):
+        raise ValueError(f"Invalid persistent unrestricted policy for target {name}")
 
     return {
         "name": name,
@@ -365,8 +387,9 @@ def _validate_target_entry(name: str, raw: Any, *, verify_files: bool = True) ->
         "allow_privileged": allow_privileged,
         "allowed_commands": [c.lower() for c in allowed_commands] if allowed_commands else None,
         "unrestricted_admin": unrestricted_admin,
+        "unrestricted_policy_mode": unrestricted_policy_mode,
         "unrestricted_enabled_at": raw.get("unrestricted_enabled_at"),
-        "unrestricted_expires_at": raw.get("unrestricted_expires_at"),
+        "unrestricted_expires_at": unrestricted_expires_at,
         "unrestricted_policy_note": raw.get("unrestricted_policy_note"),
     }
 
@@ -417,20 +440,28 @@ def resolve_target(
 
 def validate_target_command(target_cfg: dict[str, Any], payload: dict[str, Any]) -> None:
     unrestricted = False
+    policy_mode = target_cfg.get("unrestricted_policy_mode", "temporary")
     if target_cfg.get("unrestricted_admin") is True:
-        exp = _parse_utc(target_cfg.get("unrestricted_expires_at"))
-        if exp is None or datetime.now(timezone.utc) >= exp:
-            raise ValueError(f"Temporary unrestricted access expired for target {target_cfg['name']}")
-        unrestricted = True
+        if policy_mode == "persistent":
+            if target_cfg.get("unrestricted_expires_at"):
+                raise ValueError(f"Invalid persistent unrestricted policy for target {target_cfg['name']}")
+            unrestricted = True
+        elif policy_mode == "temporary":
+            exp = _parse_utc(target_cfg.get("unrestricted_expires_at"))
+            if exp is None or datetime.now(timezone.utc) >= exp:
+                raise ValueError(f"Temporary unrestricted access expired for target {target_cfg['name']}")
+            unrestricted = True
+        else:
+            raise ValueError(f"Invalid unrestricted policy mode for target {target_cfg['name']}")
 
     temp_policy = (
         {
             "target": target_cfg["name"],
             "unrestricted_shell": True,
+            "policy_mode": policy_mode,
             "expires_at": target_cfg.get("unrestricted_expires_at"),
         }
-        if unrestricted
-        else None
+        if unrestricted else None
     )
     validate_remote_ssh_request(payload, temporary_policy=temp_policy)
     privileged = payload.get("privileged", False if ("command" in payload and unrestricted) else True)
@@ -442,7 +473,6 @@ def validate_target_command(target_cfg: dict[str, Any], payload: dict[str, Any])
             base = executable_basename(payload["argv"][0])
             if base not in allowed:
                 raise ValueError(f"Command {base!r} is not allowlisted for target {target_cfg['name']}")
-
 
 def build_remote_command(argv: list[str], *, privileged: bool = True) -> str:
     quoted = " ".join(shlex.quote(arg) for arg in argv)

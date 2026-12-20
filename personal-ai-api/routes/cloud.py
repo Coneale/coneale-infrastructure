@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from typing import Any
+import os
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -212,6 +214,22 @@ def connect_cloud_provider(
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
     config = body.model_dump(exclude_none=True)
+    if body.credential_path:
+        central_dir = Path(os.environ.get("CONEALE_CLOUD_CREDENTIALS_DIR", "/etc/personal-ai/cloud")).resolve()
+        credential = Path(body.credential_path).expanduser()
+        try:
+            parent = credential.parent.resolve(strict=True)
+        except OSError as exc:
+            raise HTTPException(400, "Credential directory is unavailable.") from exc
+        if (
+            not credential.is_absolute()
+            or parent != central_dir
+            or credential.is_symlink()
+            or not credential.name
+            or credential.name in (".", "..")
+        ):
+            raise HTTPException(400, "Credential path must be a regular file directly under the protected Oracle cloud directory.")
+        config["credential_path"] = str(credential)
     state, detail = adapter.detect_auth_state(config)
     saved = get_store().upsert_cloud_provider(
         {

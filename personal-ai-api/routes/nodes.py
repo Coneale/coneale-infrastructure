@@ -3,6 +3,7 @@
 import json
 import os
 import secrets
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -84,6 +85,42 @@ def list_nodes(client: dict = Depends(require_scope("nodes:read"))):
     return {"nodes": nodes, "online_execution_nodes": [n["node_id"] for n in online],
             "execution_status": "ready" if online else "no_execution_nodes_online",
             "message": None if online else NO_WORKERS}
+
+
+@router.get("/nodes/{node_id}/metrics")
+def get_node_metrics(
+    node_id: str,
+    window: Literal["1h", "6h", "24h", "7d"] = "1h",
+    client: dict = Depends(require_scope("nodes:read")),
+):
+    store = get_store()
+    node = next((item for item in store.list_nodes() if item.get("node_id") == node_id), None)
+    if not node:
+        raise HTTPException(404, "Node not found")
+    seconds = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}[window]
+    since = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+    samples = store.list_node_metrics(node_id, since=since, limit=2000)
+    intervals = []
+    for previous, current in zip(samples, samples[1:]):
+        try:
+            delta = (
+                datetime.fromisoformat(current["recorded_at"])
+                - datetime.fromisoformat(previous["recorded_at"])
+            ).total_seconds()
+            if delta > 0:
+                intervals.append(delta)
+        except (KeyError, TypeError, ValueError):
+            continue
+    observed_interval = round(sum(intervals) / len(intervals), 1) if intervals else None
+    return {
+        "node_id": node_id,
+        "window": window,
+        "sample_interval_seconds": observed_interval,
+        "sample_count": len(samples),
+        "metrics": samples,
+        "telemetry_available": bool(samples),
+        "message": None if samples else "No telemetry samples have been received for this node in the selected window.",
+    }
 
 
 @router.get("/nodes/placement-preview")

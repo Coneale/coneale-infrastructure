@@ -176,6 +176,10 @@ def _parse_utc_ts(value):
 
 def target_unrestricted_active(target_cfg,now=None):
     if not target_cfg.get("unrestricted_admin"):return False
+    mode=target_cfg.get("unrestricted_policy_mode","temporary")
+    if mode=="persistent":
+        return not bool(target_cfg.get("unrestricted_expires_at"))
+    if mode!="temporary":return False
     exp=_parse_utc_ts(target_cfg.get("unrestricted_expires_at"))
     if exp is None:return False
     cur=int(time.time()) if now is None else now
@@ -267,14 +271,21 @@ def load_remote_ssh_targets(path=REMOTE_SSH_TARGETS,*,enforce_root=True,verify_f
                 raise ValueError(f"Unsafe or mismatched known_hosts_file for target {name}")
             verify_pinned_host_key(host,port,known_hosts_file)
         unrestricted_admin=raw.get("unrestricted_admin",False)
+        unrestricted_policy_mode=raw.get("unrestricted_policy_mode","temporary")
+        unrestricted_expires_at=raw.get("unrestricted_expires_at")
         if not isinstance(unrestricted_admin,bool):raise ValueError(f"Invalid unrestricted_admin flag for target {name}")
+        if unrestricted_policy_mode not in ("temporary","persistent"):
+            raise ValueError(f"Invalid unrestricted_policy_mode for target {name}")
+        if unrestricted_policy_mode=="persistent" and (not unrestricted_admin or unrestricted_expires_at):
+            raise ValueError(f"Invalid persistent unrestricted policy for target {name}")
         targets[name]={
             "name":name,"host":host,"port":port,"remote_user":remote_user,"local_user":local_user,
             "identity_file":identity_file,"known_hosts_file":known_hosts_file,
             "connect_timeout":connect_timeout,"allow_privileged":allow_privileged,
             "allowed_commands":[c.lower() for c in allowed_commands] if allowed_commands else None,
             "unrestricted_admin":unrestricted_admin,
-            "unrestricted_expires_at":raw.get("unrestricted_expires_at"),
+            "unrestricted_policy_mode":unrestricted_policy_mode,
+            "unrestricted_expires_at":unrestricted_expires_at,
         }
     return targets
 

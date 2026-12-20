@@ -110,6 +110,25 @@ class SQLiteStore:
               tailscale_ip TEXT, node_token_hash TEXT, registered_at TEXT NOT NULL,
               last_seen TEXT, metadata_json TEXT NOT NULL DEFAULT '{}'
             );
+            CREATE TABLE IF NOT EXISTS node_metrics (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              node_id TEXT NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
+              recorded_at TEXT NOT NULL,
+              cpu_percent REAL,
+              cpu_count INTEGER,
+              load1 REAL,
+              load5 REAL,
+              memory_total_kb INTEGER,
+              memory_available_kb INTEGER,
+              memory_used_percent REAL,
+              storage_total_mb INTEGER,
+              storage_available_mb INTEGER,
+              storage_used_percent REAL,
+              uptime_seconds INTEGER,
+              source TEXT NOT NULL DEFAULT 'node-heartbeat'
+            );
+            CREATE INDEX IF NOT EXISTS idx_node_metrics_node_time
+              ON node_metrics(node_id, recorded_at DESC);
             CREATE TABLE IF NOT EXISTS tasks (
               task_id TEXT PRIMARY KEY, target_node TEXT NOT NULL, operation TEXT NOT NULL,
               payload_json TEXT NOT NULL, required_scope TEXT NOT NULL, client_id TEXT NOT NULL,
@@ -483,18 +502,86 @@ class SQLiteStore:
     def heartbeat(self, node_id: str, metadata: dict[str, Any] | None = None) -> bool:
         now = utcnow()
         with self.connect() as db:
+            meta = metadata or {}
             cur = db.execute(
                 """UPDATE nodes SET last_seen=?,metadata_json=?,tailscale_ip=COALESCE(?,tailscale_ip)
                    WHERE node_id=? AND (expires_at IS NULL OR expires_at > ?)""",
                 (
                     now,
-                    canonical_json(metadata or {}),
-                    (metadata or {}).get("tailscale_ip"),
+                    canonical_json(meta),
+                    meta.get("tailscale_ip"),
                     node_id,
                     now,
                 ),
             )
+            if cur.rowcount:
+                def finite_number(key, cast=float):
+                    value = meta.get(key)
+                    if isinstance(value, bool) or value is None:
+                        return None
+                    try:
+                        number = cast(value)
+                        if isinstance(number, float) and (number != number or abs(number) == float("inf")):
+                            return None
+                        return number
+                    except (TypeError, ValueError, OverflowError):
+                        return None
+                total_mem = finite_number("memory_total_kb", int)
+                available_mem = finite_number("memory_available_kb", int)
+                total_disk = finite_number("storage_total_mb", int)
+                available_disk = finite_number("storage_available_mb", int)
+                mem_used = (
+                    round(max(0.0, min(100.0, (1 - available_mem / total_mem) * 100)), 1)
+                    if total_mem and available_mem is not None and total_mem > 0 else None
+                )
+                disk_used = (
+                    round(max(0.0, min(100.0, (1 - available_disk / total_disk) * 100)), 1)
+                    if total_disk and available_disk is not None and total_disk > 0 else None
+                )
+                db.execute(
+                    """INSERT INTO node_metrics(
+                        node_id,recorded_at,cpu_percent,cpu_count,load1,load5,
+                        memory_total_kb,memory_available_kb,memory_used_percent,
+                        storage_total_mb,storage_available_mb,storage_used_percent,
+                        uptime_seconds,source
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        node_id, now,
+                        finite_number("cpu_percent"), finite_number("cpu_count", int),
+                        finite_number("load1"), finite_number("load5"),
+                        total_mem, available_mem, mem_used,
+                        total_disk, available_disk, disk_used,
+                        finite_number("uptime_seconds", int), "node-heartbeat",
+                    ),
+                )
+                # Retain at most 30 days and 2,000 samples per node.
+                db.execute(
+                    "DELETE FROM node_metrics WHERE node_id=? AND recorded_at < datetime('now','-30 days')",
+                    (node_id,),
+                )
+                db.execute(
+                    "DELETE FROM node_metrics WHERE node_id=? AND id NOT IN (SELECT id FROM node_metrics WHERE node_id=? ORDER BY recorded_at DESC LIMIT 2000)",
+                    (node_id, node_id),
+                )
             return cur.rowcount > 0
+
+    def list_node_metrics(
+        self, node_id: str, *, since: str | None = None, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        """Return real heartbeat-derived utilization history for one enrolled node."""
+        safe_limit = max(1, min(int(limit), 2000))
+        with self.connect() as db:
+            if since:
+                rows = db.execute(
+                    "SELECT * FROM node_metrics WHERE node_id=? AND recorded_at>=? ORDER BY recorded_at ASC LIMIT ?",
+                    (node_id, since, safe_limit),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM (SELECT * FROM node_metrics WHERE node_id=? ORDER BY recorded_at DESC LIMIT ?) ORDER BY recorded_at ASC",
+                    (node_id, safe_limit),
+                ).fetchall()
+        return [dict(row) for row in rows]
 
     def list_nodes(self) -> list[dict[str, Any]]:
         with self.connect() as db:

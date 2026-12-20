@@ -22,8 +22,11 @@ from control_plane.remote_ssh import (
     build_ssh_argv,
     classify_ssh_failure,
     is_read_only_remote_ssh,
+    load_temporary_access_policy,
+    load_target_registry,
     redact_secrets,
     validate_remote_ssh_request,
+    validate_target_command,
 )
 from control_plane.storage import SQLiteStore
 from control_plane.worker_admin import sign_claims, signed_ticket, task_approval_digest, validate_operation
@@ -730,3 +733,60 @@ def test_temporary_24h_awarespan_access_and_fail_closed_expiry(tmp_path, monkeyp
             assert after_exp.status_code == 400
     finally:
         middleware.token_manager.store = previous_store
+
+
+def test_persistent_awarespan_ssh_policy_is_exactly_target_node_client_and_user_scoped(tmp_path, ssh_target_fixture):
+    from control_plane.remote_ssh import is_temporary_policy_active
+
+    policy_path = tmp_path / "remote-ssh-owner-policy.json"
+    policy_path.write_text(json.dumps({
+        "version": 1,
+        "policies": {
+            "awarespan-training-persistent": {
+                "policy_mode": "persistent", "target": "awarespan-training",
+                "node_id": "pi5", "operation": "remote_ssh_admin",
+                "unrestricted_shell": True, "skip_per_command_approval": True,
+                "allowed_client_ids": ["oauth-7555f9201071d30019d85cbc"],
+                "allowed_users": ["hermes-owner"], "enabled_at": "2026-12-20T09:00:00+00:00",
+                "authorized_by": "owner", "reason": "Persistent AWARESPAN access until revoked",
+            }
+        },
+    }), encoding="utf-8")
+    policy_path.chmod(0o640)
+    client_id = "oauth-7555f9201071d30019d85cbc"
+    policy = load_temporary_access_policy(
+        target_name="awarespan-training", node_id="pi5", client_id=client_id,
+        user_identity="hermes-owner", path=policy_path, enforce_permissions=False,
+    )
+    assert policy and policy["policy_mode"] == "persistent" and policy["expires_at"] is None
+    assert policy["skip_per_command_approval"] is True
+    assert is_temporary_policy_active(policy)
+    payload = {"target": "awarespan-training", "command": "hostname && sudo -n true", "privileged": True}
+    assert validate_remote_ssh_request(payload, temporary_policy=policy)["command"] == payload["command"]
+
+    for kwargs in (
+        {"target_name":"awarespan-training","node_id":"pi5","client_id":"other-client","user_identity":"hermes-owner"},
+        {"target_name":"awarespan-training","node_id":"pi5","client_id":client_id,"user_identity":"other-user"},
+        {"target_name":"awarespan-training","node_id":"instabox","client_id":client_id,"user_identity":"hermes-owner"},
+        {"target_name":"other-host","node_id":"pi5","client_id":client_id,"user_identity":"hermes-owner"},
+    ):
+        assert load_temporary_access_policy(**kwargs,path=policy_path,enforce_permissions=False) is None
+
+    cfg = json.loads(ssh_target_fixture["targets_file"].read_text(encoding="utf-8"))
+    cfg["targets"]["awarespan-training"].update({
+        "unrestricted_admin": True, "unrestricted_policy_mode": "persistent",
+        "unrestricted_expires_at": None, "allowed_commands": None,
+    })
+    ssh_target_fixture["targets_file"].write_text(json.dumps(cfg), encoding="utf-8")
+    target = load_target_registry(ssh_target_fixture["targets_file"],enforce_permissions=False,verify_files=True)["awarespan-training"]
+    validate_target_command(target,payload)
+    pi_target = helper.load_remote_ssh_targets(path=ssh_target_fixture["targets_file"],enforce_root=False,verify_files=True)["awarespan-training"]
+    assert helper.target_unrestricted_active(pi_target)
+    captured=[]
+    def fake_ssh(argv, **kwargs):
+        captured.append(argv)
+        return subprocess.CompletedProcess(argv,0,stdout="awarespan-training\n",stderr="")
+    assert helper.remote_ssh_result(payload,targets_path=ssh_target_fixture["targets_file"],enforce_root=False,verify_files=True,runner=fake_ssh)==0
+    assert "StrictHostKeyChecking=yes" in " ".join(captured[0])
+    assert "bash -lc" in captured[0][-1]
+    assert "sudo -n --" in captured[0][-1]

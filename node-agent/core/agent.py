@@ -48,6 +48,7 @@ class NodeAgent:
         self._active_task_id: str | None = None
         self._lock = threading.Lock()
         self._helper_probe_cache: tuple[float, dict[str, Any]] | None = None
+        self._last_cpu_sample: tuple[int, int] | None = None
 
     def _headers(self) -> dict[str, str]:
         if not self.node_token:
@@ -274,6 +275,25 @@ class NodeAgent:
 
     def get_node_status(self) -> dict[str, Any]:
         mem_total = mem_available = 0
+        cpu_percent = None
+        try:
+            fields = Path("/proc/stat").read_text().splitlines()[0].split()[1:]
+            values = [int(value) for value in fields[:8]]
+            idle = values[3] + values[4]
+            total = sum(values)
+            previous = self._last_cpu_sample
+            self._last_cpu_sample = (total, idle)
+            if previous:
+                total_delta = total - previous[0]
+                idle_delta = idle - previous[1]
+                if total_delta > 0:
+                    cpu_percent = round(max(0.0, min(100.0, (1 - idle_delta / total_delta) * 100)), 1)
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            load1, load5, _ = os.getloadavg()
+        except (AttributeError, OSError):
+            load1 = load5 = None
         try:
             for line in Path("/proc/meminfo").read_text().splitlines():
                 if line.startswith("MemTotal:"):
@@ -306,6 +326,9 @@ class NodeAgent:
             "architecture": platform.machine(),
             "platform": platform.platform(),
             "cpu_count": os.cpu_count() or 1,
+            "cpu_percent": cpu_percent,
+            "load1": round(load1, 2) if load1 is not None else None,
+            "load5": round(load5, 2) if load5 is not None else None,
             "memory_total_kb": mem_total,
             "memory_available_kb": mem_available,
             "storage_total_mb": storage_total_mb,
