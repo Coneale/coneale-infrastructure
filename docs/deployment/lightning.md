@@ -1,6 +1,6 @@
 # Oracle-managed Lightning CPU node
 
-Updated 21 December2026. Source implementation is **not production-ready** until
+Updated 22 December 2026 (Asia/Kolkata). Source implementation is **not production-ready** until
 provider authorization, account free admission and all live execution/stop tests pass.
 No paid credits, GPU, additional storage or repeated free entitlement are authorized.
 
@@ -198,3 +198,66 @@ upstream text. It requires the next exact-release approval to install.
 Cloudflare Worker/domain changes have not been deployed; dashboard stop POST and
 actual authenticated browser acceptance remain gated. Do not claim completed live
 execution, persistence, artifact transfer, free admission or automatic shutdown.
+
+
+## Verified deployment and handoff — 22 December 2026
+
+The corrected control-plane release is **74b41233f639924492a58d8f4a1204fcfe540ce3**.
+CI verification 50869136320 and secret scan 50869136256 passed. Independently
+approved deployment `task_daf14233bbb9e1b4840ebc15` completed at
+2026-12-21T18:31:03Z with exit code 0. Installed provider module and MCP server
+SHA-256 hashes match this checkout. API, MCP, auth, maintenance executor and
+provider socket were active after deployment. Native profile installation remains
+`owner_install_required`; this deployment does not establish native acceptance.
+
+An actual external MCP Python execution request for `lightning-01` was rejected:
+
+```
+lightning_management_disabled: Lightning management is disabled until provider
+authorization and free billing eligibility are verified.
+```
+
+This verifies fail-closed external admission and the corrected error path. It does
+**not** verify Lightning execution. The earlier malformed request using `command`
+instead of `argv` was correctly rejected as invalid input, not counted as execution.
+
+The existing `coneale-admin` Worker received only the nodes POST allowlist change
+using Cloudflare's content-only update endpoint; current source containing the
+separately gated Gateway hostname migration was not deployed wholesale.
+
+- Deployment: `039ba445-bf16-46ad-816e-405eb4ec4711` at 18:30:13Z.
+- Active version: `babad7a5-1db0-4de7-b8e3-75807b57f08b`.
+- Rollback version: `f973b024-5c06-49e8-8088-292728dfc924` (deploy at 100%).
+- Existing domains, upstream, bindings and static assets preserved; no DNS changes.
+- Retrieved deployed code confirms POST route present and original origins retained.
+- Production unauthenticated nodes POST returns 403; no owner session was fabricated.
+- Landing content checksum before/after is identical after stripping per-request
+  Cloudflare challenge injection: `0dda4994b0b63de786def2d7b8c7a9171975950381bcf609831b0280c66baa58`.
+- Local deployed-module fixture verifies forwarding and cross-origin refusal.
+
+Resource snapshot after deployment: Oracle 945 MiB RAM, 315 MiB available,
+689 MiB swap used. Provider bridge was idle with no resident service process;
+its independent socket remains active and service MemoryMax is 64 MiB. This is
+an observation, not a measured before/after performance claim.
+
+### Remaining dependency order
+
+1. Owner authenticates on **Oracle as opc**, not Pi or chat:
+   `ssh -t oci-hermes '/home/opc/.local/bin/lightning login --no-browser --no-keychain'`.
+   Complete the official browser flow and enter its return code only in that terminal.
+2. Recheck auth and official Studio metadata. Last checks remain auth exit 9
+   UNAUTHENTICATED and metadata exit 10 TEMPORARILY_UNAVAILABLE. Provider recovery
+   is a separate dependency; do not bypass it through undocumented endpoints.
+3. Map and test authoritative account-specific free admission and session evidence.
+   Current native adapter intentionally cannot start; public pricing and available
+   credits are insufficient. Do not enable policy merely because login succeeds.
+4. Verify actual Studio cgroups, user service support, scoped worker enrollment,
+   persistent storage allowance and file persistence. Then complete real wake,
+   workload, concurrent-start, cancellation, artifact/checksum, idle stop and provider
+   confirmation tests. No repeated free entitlement is assumed.
+5. Complete authenticated graphical and external task/result acceptance; test controller
+   restart and simulated deadline while restoring production timing. Leave Studio stopped.
+
+Shared handoff: `doc_713b5529119b1e5e` (owner-shared), following initial checkpoint
+`doc_8d5328db7ad7b779`. No Studio was started and no paid credit was consumed by
+this implementation. Full production readiness remains **BLOCKED**, not completed.
