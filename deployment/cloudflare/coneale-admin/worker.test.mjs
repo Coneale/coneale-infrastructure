@@ -85,9 +85,9 @@ test('legacy owner-console entry URLs redirect to the canonical private sign-in 
  for(const path of ['/pi/auth','/pi/auth/','/pi/auth/login']){
   const response=await worker.fetch(new Request(origin+path),{ASSETS:assets});
   assert.equal(response.status,303);
-  assert.equal(response.headers.get('location'),'/pi/auth/sessions');
+  assert.equal(response.headers.get('location'),'https://ai.bchbenjamin.in'+path);
   assert.equal(response.headers.get('cache-control'),'no-store');
  }
  const post=await worker.fetch(new Request(origin+'/pi/auth/login',{method:'POST'}),{ASSETS:assets});
- assert.equal(post.status,404);
+ assert.equal(post.status,410);
 });

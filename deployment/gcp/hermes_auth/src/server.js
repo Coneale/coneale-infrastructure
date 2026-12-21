@@ -1,4 +1,5 @@
 import Koa from 'koa';
+import {renderGatewaySettings} from './gateway-settings.js';
 import { Registry, broker, resolveDestination } from './mcp-registry.js';
 import {
   buildAuthorizationUrl,
@@ -405,12 +406,13 @@ router.post('/auth/sessions/logout',ctx=>{
   ctx.redirect('/pi/auth/sessions');ctx.status=303;
 });
 
-const ADMIN_ORIGIN='https://coneale.bchbenjamin.in';
+const ADMIN_ORIGIN='https://ai.bchbenjamin.in';
+const LEGACY_ADMIN_ORIGIN='https://coneale.bchbenjamin.in';
 const CENTRAL_OAUTH_CALLBACK=`${ADMIN_ORIGIN}/pi/auth/connections/oauth/callback`;
 const pendingMcpOAuthFlows=new Map();
 const pendingMcpOAuthTokens=new Map();
 function prunePendingOAuth(){const now=Date.now();for(const [k,v] of pendingMcpOAuthFlows)if(v.expiresAt<=now)pendingMcpOAuthFlows.delete(k);for(const [k,v] of pendingMcpOAuthTokens)if(v.expiresAt<=now)pendingMcpOAuthTokens.delete(k);}
-function adminSameOrigin(ctx){return sameOrigin(ctx)||ctx.get('origin')===ADMIN_ORIGIN;}
+function adminSameOrigin(ctx){return sameOrigin(ctx)||ctx.get('origin')===ADMIN_ORIGIN||ctx.get('origin')===LEGACY_ADMIN_ORIGIN;}
 let mcpRegistry=null,registryBroker=null;
 if(!testMode){
   try{
@@ -437,7 +439,6 @@ const ownerNavigation='<nav aria-label="Administration">'
   +'<a href="/pi/auth/connections">Integrations</a>'
   +'<a href="/pi/auth/skills">Skills</a>'
   +'<a href="/pi/auth/workflows">Workflows</a>'
-  +'<a href="/pi/auth/gateway">AI gateway</a>'
   +'<a href="/pi/auth/sessions">Security &amp; access</a>'
   +'<a href="/pi/auth/browser">Browser sessions</a>'
   +'<a href="/pi/auth/approvals">Approvals</a>'
@@ -763,24 +764,16 @@ async function browserPage(ctx,notice=''){
 }
 async function gatewayPage(ctx){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  let gwStatus='unknown';
-  try{
-    const r=await fetch('https://ai.bchbenjamin.in/health',{redirect:'manual',signal:AbortSignal.timeout(4000)});
-    gwStatus='HTTP '+r.status;await r.body?.cancel();
-  }catch{gwStatus='unreachable';}
-  const body=ownerNavigation+'<div class="console-grid">'
-    +'<article class="console-card"><h2>Public gateway endpoint</h2><p class="mono">https://ai.bchbenjamin.in</p><p>Live probe: '+statusPill(gwStatus)+'</p><p>Current DNS target: <span class="mono">ai-agent-qgm1.onrender.com</span> (Cloudflare HTTP 403 ahead of Render origin).</p></article>'
-    +'<article class="console-card"><h2>Oracle GoModel staging</h2><p>State: '+statusPill('staged_awaiting_cutover_auth')+'</p><p>Staged under <span class="mono">/opt/ai-gateway-staging/</span> (<span class="mono">gomodel</span> + <span class="mono">gateway-compat</span>, CI verified in <span class="mono">bchbenjamin/ai-agent</span> PR #7). Cutover awaits explicit owner authorization for legacy Turso <span class="mono">aiida</span> database and DNS switch.</p></article>'
-    +'<article class="console-card"><h2>Expected upstream providers</h2><p>General Compute · DeepSeek · NVIDIA NIM · OpenRouter · OrcaRouter. Live model routing telemetry activates once cutover is authorized.</p></article>'
-    +'</div>';
-  ownerPage(ctx,{title:'AI inference gateway',subtitle:'Layer 1 model routing health, providers, and Oracle migration prerequisites.',body});
+  const status=await paiApi('/v1/gateway/status');
+  const body=ownerNavigation+renderGatewaySettings(status);
+  ownerPage(ctx,{title:'Coneale Gateway',subtitle:'Settings',body});
 }
 async function settingsPage(ctx){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
   const [depsData,diagData]=await Promise.all([paiApi('/v1/deployments?limit=8'),paiApi('/v1/diagnostics')]);
   const depRows=(depsData?.deployments||[]).map(d=>'<li><span class="mono">'+escapeHtml(String(d.release||d.revision||d.task_id))+'</span> · '+statusPill(d.status)+' · '+escapeHtml(d.completed_at||d.created_at||'')+'</li>').join('');
   const warnRows=(diagData?.findings||[]).slice(0,8).map(f=>'<li>'+statusPill(f.category)+' '+escapeHtml(f.component+': '+f.detail)+'</li>').join('');
-  const body=ownerNavigation+'<div class="console-grid">'
+  const body=ownerNavigation+'<section><h2>Coneale Gateway</h2><p>Manage the inference component without changing controller identity or execution settings.</p><a href="/pi/auth/settings/gateway">Open Gateway settings</a></section><div class="console-grid">'
     +'<article class="console-card"><h2>Platform revision &amp; placement</h2><dl><dt>Auth &amp; Console</dt><dd>owner-controls-v9</dd><dt>Default placement</dt><dd>auto (prefers eligible pi5; falls back to compatible online workers without moving pinned tasks)</dd><dt>Control-plane DB</dt><dd class="mono">/var/lib/pai-api/control-plane.sqlite3</dd><dt>MCP registry</dt><dd class="mono">/var/lib/hermes-auth/coneale-mcp-registry.enc</dd><dt>Oracle / Pi backups</dt><dd class="mono">/var/backups/hermes-owner-controls* · /var/backups/coneale/</dd></dl></article>'
     +'<article class="console-card"><h2>Deployment history</h2>'+(depRows?'<ul>'+depRows+'</ul>':'<p>No deployments recorded.</p>')+'</article>'
     +'<article class="console-card"><h2>Diagnostics &amp; worker enrollment</h2>'+(warnRows?'<ul>'+warnRows+'</ul>':'<p>No open warnings.</p>')+'<p>Linux enrollment: <span class="mono">deployment/install/provision-linux-worker.sh</span> · Windows: <span class="mono">deployment/install/enroll-windows-worker.ps1</span>.</p></article>'
@@ -862,7 +855,8 @@ router.post('/auth/browser',async ctx=>{
   }
   ctx.redirect('/pi/auth/browser');ctx.status=303;
 });
-router.get('/auth/gateway',gatewayPage);
+router.get('/auth/gateway',ctx=>{ctx.redirect('/pi/auth/settings/gateway');ctx.status=303;});
+router.get('/auth/settings/gateway',gatewayPage);
 router.get('/auth/settings',settingsPage);
 router.get('/auth/skills',skillsPage);
 async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativeNotice='',previewUrl='',manualAuth=false,failed=false,oauthState=null){

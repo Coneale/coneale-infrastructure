@@ -1,14 +1,15 @@
 // Dedicated Coneale admin ingress. No OAuth issuer, introspection or MCP proxy.
-const ORIGIN='https://coneale.bchbenjamin.in';
+const LEGACY_ORIGIN='https://coneale.bchbenjamin.in';
+const APP_ORIGIN='https://ai.bchbenjamin.in';
 // Call the Oracle tunnel origin directly. Routing this Worker back through the
 // public relay re-enters the relay's path Worker and can fail with Cloudflare
 // error 1033 instead of reaching the admin application.
 const UPSTREAM='https://coneale-origin.bchbenjamin.in';
-const ALLOWED_REDIRECT_ORIGINS=new Set([UPSTREAM,'https://relay-gcp.bchbenjamin.in']);
+const ALLOWED_REDIRECT_ORIGINS=new Set([UPSTREAM,'https://relay-gcp.bchbenjamin.in',LEGACY_ORIGIN,APP_ORIGIN]);
 const GET=new Set([
   '/pi/auth/sessions','/pi/auth/connections','/pi/auth/connections/oauth/callback',
   '/pi/auth/overview','/pi/auth/nodes','/pi/auth/cloud','/pi/auth/tasks',
-  '/pi/auth/workflows','/pi/auth/browser','/pi/auth/gateway','/pi/auth/settings',
+  '/pi/auth/workflows','/pi/auth/browser','/pi/auth/gateway','/pi/auth/settings','/pi/auth/settings/gateway',
   '/pi/auth/skills','/pi/auth/approvals',
 ]);
 const POST=new Set([
@@ -23,7 +24,8 @@ const SAFE_PATH_QUERIES={
 };
 const COOKIES=new Set(['__Host-hermes-grant-admin','__Host-hermes-grant-admin.sig','__Host-hermes-owner-csrf','__Host-hermes-owner-csrf.sig']);
 function error(status){return new Response('Request unavailable',{status,headers:{'cache-control':'no-store','content-type':'text/plain;charset=utf-8'}});}
-export async function handle(request,upstreamFetch=fetch){
+export async function handle(request,upstreamFetch=fetch,ORIGIN=LEGACY_ORIGIN){
+  if(![LEGACY_ORIGIN,APP_ORIGIN].includes(ORIGIN))return error(404);
   const url=new URL(request.url);
   if(url.origin!==ORIGIN)return error(404);
   if(request.method==='GET'&&!url.search&&['/pi/auth','/pi/auth/','/pi/auth/login'].includes(url.pathname)){
@@ -95,7 +97,12 @@ export async function handle(request,upstreamFetch=fetch){
 export default {
   async fetch(request,env) {
     const path=new URL(request.url).pathname;
-    if(path==='/pi/auth'||path.startsWith('/pi/auth/'))return handle(request);
+    if(path==='/pi/auth'||path.startsWith('/pi/auth/')){
+      // Keep already-registered provider callbacks alive during the transition.
+      if(path==='/pi/auth/connections/oauth/callback'||/^\/pi\/auth\/connections\/callback\/coneale-admin-[a-z][a-z0-9-]{1,31}$/.test(path))return handle(request);
+      if(request.method==='GET')return new Response(null,{status:303,headers:{location:APP_ORIGIN+path+new URL(request.url).search,'cache-control':'no-store'}});
+      return error(410);
+    }
     return env.ASSETS.fetch(request);
   }
 };

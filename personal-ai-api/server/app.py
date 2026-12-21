@@ -16,6 +16,7 @@ from ..routes.browser import router as browser_router
 from ..routes.cloud import router as cloud_router
 from ..routes.context import router as context_router
 from ..routes.health import router as health_router
+from ..routes.gateway import router as gateway_router
 from ..routes.nodes import router as nodes_router
 from ..routes.tasks import router as tasks_router
 
@@ -92,6 +93,7 @@ app.include_router(tasks_router, prefix="/v1", tags=["Tasks"])
 app.include_router(context_router, prefix="/v1", tags=["Context"])
 app.include_router(cloud_router, prefix="/v1", tags=["Cloud"])
 app.include_router(browser_router, prefix="/v1", tags=["Browser"])
+app.include_router(gateway_router, prefix="/v1", tags=["Gateway"])
 
 
 @app.get("/")

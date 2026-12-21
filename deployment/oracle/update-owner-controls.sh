@@ -85,6 +85,7 @@ api_files=(
  personal-ai-api/server/app.py
  personal-ai-api/routes/cloud.py
  personal-ai-api/routes/browser.py
+ personal-ai-api/routes/gateway.py
  personal-ai-api/routes/nodes.py
  personal-ai-api/routes/tasks.py
  personal-ai-api/routes/context.py
@@ -146,7 +147,7 @@ done
 for f in deployment/oracle/sync-owner-soul.py deployment/oracle/coneale-owner-soul-sync.service deployment/oracle/coneale-owner-soul-sync.path deployment/systemd/personal-ai-mcp.service; do
  [[ -f "$stage/$f" && ! -L "$stage/$f" ]] || { echo "Reviewed release is missing required owner-profile component: $f" >&2; exit 1; }
 done
-auth_files=(approval-bridge.js same-bot-relay.js same-bot-startup.js interaction-ui.js policy.js mcp-oauth.js mcp-upstream.js mcp-registry.js native-mcp-admin.js grant-control.js pg-adapter.js server.js)
+auth_files=(gateway-settings.js approval-bridge.js same-bot-relay.js same-bot-startup.js interaction-ui.js policy.js mcp-oauth.js mcp-upstream.js mcp-registry.js native-mcp-admin.js grant-control.js pg-adapter.js server.js)
 for f in "${api_files[@]}"; do [[ -f "$stage/$f" && ! -L "$stage/$f" ]]; done
 for f in "${auth_files[@]}"; do
  [[ -f "$stage/deployment/gcp/hermes_auth/src/$f" && ! -L "$stage/deployment/gcp/hermes_auth/src/$f" ]]
