@@ -1,5 +1,6 @@
 import Koa from 'koa';
-import {renderGatewaySettings} from './gateway-settings.js';
+import {renderGatewaySettings, gatewaySections} from './gateway-settings.js';
+import {gatewayManagement, gatewayForm} from './gateway-client.js';
 import { Registry, broker, resolveDestination } from './mcp-registry.js';
 import {
   buildAuthorizationUrl,
@@ -762,10 +763,14 @@ async function browserPage(ctx,notice=''){
     +'<section><h2>Authorized browser sessions</h2>'+(sessions.length?'<div class="console-grid">'+sessionCards+'</div>':'<p class="empty-state">No active consent-based browser sessions. Install the Coneale Browser Bridge extension to connect a tab.</p>')+'</section>';
   ownerPage(ctx,{title:'Browser sessions',subtitle:'Explicit, consent-based browser connections and Wayland worker availability.',body});
 }
-async function gatewayPage(ctx){
+async function gatewayPage(ctx,notice='',issued=null){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  const status=await paiApi('/v1/gateway/status');
-  const body=ownerNavigation+renderGatewaySettings(status);
+  const section=ctx.params?.section||'overview';
+  if(!gatewaySections.includes(section)){ctx.status=404;return;}
+  const operations={providers:'providers',models:'models',routes:'routes',keys:'keys',usage:'usage',failures:'failures',health:'health',releases:'release'};
+  const status=section==='overview'?await paiApi('/v1/gateway/status'):null;
+  const result=operations[section]?await gatewayManagement(operations[section]):null;
+  const body=ownerNavigation+renderGatewaySettings(status,{section,result,notice,issued});
   ownerPage(ctx,{title:'Coneale Gateway',subtitle:'Settings',body});
 }
 async function settingsPage(ctx){
@@ -856,7 +861,19 @@ router.post('/auth/browser',async ctx=>{
   ctx.redirect('/pi/auth/browser');ctx.status=303;
 });
 router.get('/auth/gateway',ctx=>{ctx.redirect('/pi/auth/settings/gateway');ctx.status=303;});
-router.get('/auth/settings/gateway',gatewayPage);
+router.get('/auth/settings/gateway',ctx=>gatewayPage(ctx));
+router.get('/auth/settings/gateway/:section',ctx=>gatewayPage(ctx));
+router.post('/auth/settings/gateway',async ctx=>{
+  if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+  let command;
+  try{command=gatewayForm(ctx.request.body);}catch{ctx.status=400;ctx.body='Invalid Gateway operation or missing confirmation';return;}
+  const result=await gatewayManagement(command.action,command.payload);
+  await audit(db,'owner_gateway_'+command.action,process.env.HERMES_OWNER_USER_ID,null,result.ok?'success':'failed',requestId(ctx));
+  ctx.params={section:command.action.startsWith('provider')||command.action==='test'?'providers':command.action.startsWith('route')?'routes':'keys'};
+  // No persistent storage of issued API keys in the auth server; no redirect that would lose the one-time secret.
+  await gatewayPage(ctx,result.ok?'Gateway operation completed. Verify affected clients before removing their previous configuration.':result.error,command.action==='keyCreate'&&result.ok?result.data:null);
+  if(!result.ok)ctx.status=result.status>=500?503:400;
+});
 router.get('/auth/settings',settingsPage);
 router.get('/auth/skills',skillsPage);
 async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativeNotice='',previewUrl='',manualAuth=false,failed=false,oauthState=null){

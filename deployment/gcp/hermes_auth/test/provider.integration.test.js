@@ -20,6 +20,7 @@ let testIntrospectionSecret;
 const portfolioAdminSecret=randomBytes(32).toString("base64url"),portfolioAgentSecret=randomBytes(32).toString("base64url"),portfolioIntrospectionSecret=randomBytes(32).toString("base64url");
 const portfolioResource="https://admin.bchbenjamin.in/mcp",portfolioCallback="https://admin.bchbenjamin.in/oauth/callback",agentCallback="http://127.0.0.1:53682/callback";
 let approvalApi;
+const gatewayServiceToken='g'.repeat(32);let gatewayCalls=0;
 let invalidateApi;
 let invalidateCalls=0;
 let invalidateFailRemaining=0;
@@ -69,6 +70,13 @@ before(async () => {
   const passwordHash = `${passwordSalt.toString('hex')}:${scryptSync(testPassword, passwordSalt, 64, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }).toString('hex')}`;
   approvalApi=createHttpServer((req,res)=>{
     res.setHeader('content-type','application/json');
+    if(req.url.startsWith('/management/')){
+      if(req.headers.authorization!=='Bearer '+gatewayServiceToken){res.statusCode=401;res.end('{}');return;}
+      gatewayCalls++;
+      if(req.method==='POST'&&req.url==='/management/keys'){res.statusCode=201;res.end(JSON.stringify({id:'issued-fixture',value:'one-time-fixture-value'}));return;}
+      if(req.url==='/management/providers'){res.end(JSON.stringify([{name:'Acceptance fixture',type:'openai',models:['fixture-model'],managed:true,enabled:false}]));return;}
+      res.end(JSON.stringify([]));return;
+    }
     if(req.headers.authorization!=='Bearer approval-test-only'){res.statusCode=403;res.end('{}');return;}
     if(req.method==='GET'&&req.url==='/v1/tasks/owner-overview'){
       res.end(JSON.stringify({workers:[{node_id:'pi-fixture',status:'online',last_seen:'recent'}],pending:2,operations:[]}));return;
@@ -93,9 +101,12 @@ before(async () => {
     res.statusCode=200;res.end('{"cleared":true}');
   });
   await new Promise(resolve=>invalidateApi.listen(0,'127.0.0.1',resolve));
+  const gatewayTokenPath=join(temp,'gateway-token');await writeFile(gatewayTokenPath,gatewayServiceToken,{mode:0o600});
   const env = {
     ...process.env,
     PAI_APPROVAL_TOKEN_FILE:approvalTokenPath,
+    CONEALE_GATEWAY_MANAGEMENT_TOKEN_FILE:gatewayTokenPath,
+    CONEALE_TEST_GATEWAY_BASE:'http://127.0.0.1:'+approvalApi.address().port,
     PAI_TEST_APPROVAL_API_BASE:'http://127.0.0.1:'+approvalApi.address().port,
     PAI_TEST_INVALIDATE_URL:'http://127.0.0.1:'+invalidateApi.address().port,
     PAI_APPROVAL_TELEGRAM_BOT_TOKEN:'',
@@ -459,6 +470,23 @@ test('owner session manager requires authenticated cookie and CSRF', async () =>
  assert.match(overviewHtml,/Pending Telegram approvals<\/dt><dd>2<\/dd>/);
  assert.equal((await call('/pi/auth/sessions/change',{csrf:'forged',operation:'revoke',grant:'x'})).status,403);
  const current=managerHtml.match(/name="csrf" value="([^"]+)"/)[1];
+ const beforeGateway=gatewayCalls;
+ assert.equal((await call('/pi/auth/settings/gateway',{csrf:'forged',action:'keyCreate',name:'fixture'})).status,403);
+ assert.equal(gatewayCalls,beforeGateway);
+ assert.equal((await call('/pi/auth/settings/gateway',{csrf:current,action:'keyCreate',name:'fixture'},'https://evil.invalid')).status,403);
+ assert.equal(gatewayCalls,beforeGateway);
+ const keyPage=await call('/pi/auth/settings/gateway/keys');assert.equal(keyPage.status,200);
+ const keyHtml=await keyPage.text();assert.match(keyHtml,/Inference API keys/);
+ if(process.env.CONEALE_CAPTURE_GATEWAY_DIR){
+  const providerHtml=await (await call('/pi/auth/settings/gateway/providers')).text();
+  await writeFile(join(process.env.CONEALE_CAPTURE_GATEWAY_DIR,'providers.html'),providerHtml,{mode:0o600});
+  await writeFile(join(process.env.CONEALE_CAPTURE_GATEWAY_DIR,'keys.html'),keyHtml,{mode:0o600});
+ }
+
+ const issue=await call('/pi/auth/settings/gateway',{csrf:current,action:'keyCreate',name:'fixture'});
+ assert.equal(issue.status,200);assert.match(await issue.text(),/one-time-fixture-value/);
+ assert.doesNotMatch(await (await call('/pi/auth/settings/gateway/keys')).text(),/one-time-fixture-value/);
+
  assert.equal((await call('/pi/auth/sessions/logout',{csrf:current})).status,303);
  assert.match(await (await call('/pi/auth/sessions')).text(),/Sign in to Coneale/);
 });

@@ -46,9 +46,9 @@ unit names and paths retain their compatibility names.
 - Loopback origin route and narrowly scoped SELinux port label for adapter18102.
   Native GoModel administration18101 remains private.
 
-Provider/model/key CRUD is **not integrated into the owner console by this change**.
-It requires a narrowly authorized gateway management API. The Settings page states
-that limitation. Existing standalone dashboard source remains as a component and
+Provider/model/key management is implemented by the subsequent dedicated management
+API integration. See [current scope and activation gates](coneale-gateway-management.md).
+Its runtime remains unprovisioned; production management is not yet accepted. Existing standalone dashboard source remains as a component and
 local reference; do not deploy it over the new main app root.
 
 ## Owner deployment sequence

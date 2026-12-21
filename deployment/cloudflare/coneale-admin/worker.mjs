@@ -6,14 +6,16 @@ const APP_ORIGIN='https://ai.bchbenjamin.in';
 // error 1033 instead of reaching the admin application.
 const UPSTREAM='https://coneale-origin.bchbenjamin.in';
 const ALLOWED_REDIRECT_ORIGINS=new Set([UPSTREAM,'https://relay-gcp.bchbenjamin.in',LEGACY_ORIGIN,APP_ORIGIN]);
-const GET=new Set([
+const GATEWAY_SECTIONS=['overview','providers','models','routes','keys','usage','failures','health','releases'];
+const GET=new Set(GATEWAY_SECTIONS.map(s=>'/pi/auth/settings/gateway/'+s));
+for(const p of [
   '/pi/auth/sessions','/pi/auth/connections','/pi/auth/connections/oauth/callback',
   '/pi/auth/overview','/pi/auth/nodes','/pi/auth/cloud','/pi/auth/tasks',
   '/pi/auth/workflows','/pi/auth/browser','/pi/auth/gateway','/pi/auth/settings','/pi/auth/settings/gateway',
   '/pi/auth/skills','/pi/auth/approvals',
-]);
+])GET.add(p);
 const POST=new Set([
-  '/pi/auth/sessions/login','/pi/auth/sessions/change','/pi/auth/sessions/logout',
+  '/pi/auth/settings/gateway','/pi/auth/sessions/login','/pi/auth/sessions/change','/pi/auth/sessions/logout',
   '/pi/auth/connections','/pi/auth/cloud','/pi/auth/tasks','/pi/auth/workflows','/pi/auth/browser',
   '/pi/auth/approvals/login','/pi/auth/approvals/logout',
 ]);
