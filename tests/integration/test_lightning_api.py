@@ -66,3 +66,15 @@ def test_mcp_uses_existing_submit_and_rejects_arbitrary_lifecycle_fields(monkeyp
     server._validate_task_payload(
         "node_lifecycle", {"action": "stop"}, node_id="lightning-01"
     )
+
+
+def test_mcp_preserves_only_allowlisted_lifecycle_errors(monkeypatch):
+    import httpx,pytest
+    from pai_mcp import server
+    monkeypatch.setattr(server,'_token',lambda:'fixture')
+    class Client:
+        def request(self,*args,**kwargs):return httpx.Response(409,json={'detail':{'reason_code':'free_eligibility_unknown','message':'private-upstream-secret'}})
+    monkeypatch.setattr(server,'_sync_api_client',lambda:Client())
+    with pytest.raises(RuntimeError) as e:server._api('POST','/v1/tasks',{})
+    assert 'free_eligibility_unknown' in str(e.value)
+    assert 'private-upstream-secret' not in str(e.value)

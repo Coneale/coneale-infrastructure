@@ -173,3 +173,28 @@ Official references:
  contains the separately gated Gateway hostname migration. After backend approval,
  patch only the existing deployed Worker's nodes POST allowlist (with a captured
  rollback version), retaining current domains/routes/assets until Gateway cutover.
+
+## Production checkpoint (guarded installation)
+
+Release1f98282229bfd38c758d24c6fe9a46c321f90da1 passed CI50867882932 and secret
+scan50867882844. Tasktask_ceb0e08437587e10e4cf79e4 was independently approved through
+Telegram message346 and completed2026-12-21T18:24:23Z, returncode0. Installer reports
+backup and API verification; native profile remains owner_install_required, not verified.
+API/MCP/auth/maintenance and the new provider socket are active; socket is enabled.
+The installed policy has enabled=false, auto_wake=false and3h45 stop timing.
+
+Authenticated external MCP list_nodes returned lightning-01, cpu-4, UNKNOWN,
+free_only, remaining time null, auto_wake=false, unverified cgroups/GPU/storage.
+Actual opc socket calls: auth_status -> provider_login_required; status ->
+provider_temporarily_unavailable; ssh_ready -> studio_stopped; eligibility -> unknown;
+start -> refused, account_free_admission_contract_unverified. No Studio startup.
+A root socket peer was denied; existing opc and API identities use the narrow interface.
+
+External Pi regression tasktask_5c3e85b371a635a12ea22b56 completed with exit0 and
+hostname raspberrypi. Lightning execution was refused, but a live test exposed the
+old MCP409 handler masking the billing/disabled reason as generic node unavailable.
+A follow-up source fix returns only allowlisted, static lifecycle errors; never raw
+upstream text. It requires the next exact-release approval to install.
+Cloudflare Worker/domain changes have not been deployed; dashboard stop POST and
+actual authenticated browser acceptance remain gated. Do not claim completed live
+execution, persistence, artifact transfer, free admission or automatic shutdown.

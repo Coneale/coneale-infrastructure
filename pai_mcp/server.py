@@ -252,6 +252,17 @@ def _api(
                 detail = response.json().get("detail")
             except ValueError:
                 detail = None
+            managed_reasons={
+                "lightning_management_disabled":"Lightning management is disabled until provider authorization and free billing eligibility are verified.",
+                "automatic_wake_disabled":"Lightning automatic wake is disabled. Use an explicitly authorized lifecycle request.",
+                "free_eligibility_unknown":"Lightning free-session eligibility is unverified; no paid credits are authorized.",
+                "provider_or_authentication_unavailable":"Lightning provider access or authentication is unavailable. No startup was authorized.",
+                "insufficient_free_session_time":"Insufficient free-session time remains for the full task timeout.",
+                "lightning_not_accepting_work":"Lightning is draining, stopping or requires attention; new work is blocked.",
+            }
+            if isinstance(detail,dict) and detail.get("reason_code") in managed_reasons:
+                code=detail["reason_code"]
+                raise RuntimeError(f"{code}: {managed_reasons[code]}")
             if detail == NO_WORKERS:
                 raise RuntimeError(NO_WORKERS)
             raise RuntimeError("Target execution node is unavailable. Discover online workers before retrying.")
