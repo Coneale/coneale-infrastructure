@@ -1,0 +1,175 @@
+# Oracle-managed Lightning CPU node
+
+Updated 21 December2026. Source implementation is **not production-ready** until
+provider authorization, account free admission and all live execution/stop tests pass.
+No paid credits, GPU, additional storage or repeated free entitlement are authorized.
+
+## Identity and placement
+
+Node `lightning-01` / Studio `scratch-studio-devbox` / teamspace `default-project`.
+Oracle is the lifecycle/SSH hub; Pi5 is only a development worker, never a network hop.
+The provider socket runs as the existing Oracle `opc` identity. It uses the existing
+SSH identity and pinned known-hosts file, without copying private keys into API, MCP,
+Studio or browser. `pai-api` communicates through a mode0660 Unix socket; Linux peer
+credentials are checked. No new externally accessible server or shared credential.
+
+The existing outbound node-agent executes ordinary approved work, streams logs,
+returns results and implements cancellation/timeouts. The adapter only wakes/stops
+and probes its provider; it is not a second shell execution engine. One-time worker
+enrollment must use the reviewed existing installer with
+`CONEALE_NODE_TRANSPORT=ssh_public` and the verified HTTPS Oracle API URL. Default
+Pi enrollment still requires Tailscale. A scoped node credential is sent securely via
+SSH/stdin or the existing enrollment interface, never chat or command arguments.
+The worker's user systemd service must be verified on the actual Studio before enabling
+wake. A non-systemd Studio needs an officially supported persistent startup mechanism;
+that path has not been verified or silently invented.
+
+## Verified observations (actual Oracle)
+
+- Native official CLI `lightning2026.12.16` is already installed at opc's local bin.
+  SHA-256 `575232e5496ec008c03fb5b4be280801b51add3df0156ea700c8579b8dedd1e6`
+  matches the binary extracted from Lightning-AI/sdk v2026.12.16's published archive,
+  whose published SHA-256 was checked. No replacement or redundant installation.
+- `lightning auth status -o json` exits9/UNAUTHENTICATED.
+- `lightning studio get scratch-studio-devbox --teamspace default-project -o json`
+  exits10/TEMPORARILY_UNAVAILABLE and refers to https://platform.lightning.ai/recovery.
+  This is distinct from authentication and is never bypassed through another API.
+- Oracle's strict-key SSH command reports Studio not running, then publickey denial.
+  Sleeping classification now takes precedence over the appended generic denial.
+- Owner-reported4vCPU/15GiB RAM and filesystem capacity remain historical observations;
+  effective cgroup limits, GPU and persistent storage allowance are not live verified.
+
+Current supported native CLI syntax was read from installed help and official docs:
+
+```
+lightning auth status -o json
+lightning teamspace list -o json
+lightning studio get scratch-studio-devbox --teamspace default-project -o json
+LIGHTNING_TEAMSPACE=default-project lightning studio start scratch-studio-devbox --machine cpu-4 -o json
+LIGHTNING_TEAMSPACE=default-project lightning studio stop scratch-studio-devbox -o json
+```
+
+Do not use the obsolete --name form. Never use --create, GPU, machine switching or
+--no-max-runtime in automatic execution. The actual start adapter is deliberately
+blocked until the account-admission evidence contract is verified. Public price lists
+or a15-credit balance do not prove account eligibility. Start syntax is documented,
+not evidence that it ran successfully.
+
+## Billing and lifecycle implementation
+
+Disabled policy is installed by default; no Studio is started during deployment.
+State and event history live in the existing Oracle SQLite database, in additive
+managed-node tables; no separate lifecycle database or resident worker is introduced.
+The existing Oracle scheduler runs lifecycle ticks. The provider bridge is socket
+activated and exits when idle. Fixed operations only; no arbitrary CLI flags/commands.
+
+A tracked start persists a conservative request-time session deadline BEFORE issuing
+provider start. Never use Studio created_at as session start. Unknown manually started
+session age causes refusal of new work and a provider-stop attempt. Defaults:
+
+| Phase | Deadline |
+|---|---|
+| Drain, refuse new work |3h30m|
+| Record checkpoint/task references and request artifact finalization |3h40m|
+| Mandatory provider stop, cancel active task through existing mechanism |3h45m|
+| Maximum provider free window |4h; never a4.9h threshold|
+| Idle stop |10minutes|
+
+Retries are bounded3 with backoff and provider confirmation; unknown outcomes are
+never reported as stopped. Failure sets owner_attention_required and sends a warning
+through the existing owner Telegram relay. No new Telegram poller. Ambiguous sends
+are persisted/deduplicated and do not establish delivery. Stop failure remains visible
+in lifecycle history and the dashboard. Controller restart preserves original deadlines;
+clock rollback triggers conservative stop. Ambiguous starts are not blindly repeated.
+Worker claims are independently gated by the tracked session deadline, conservative
+full task timeout and drain state. No silent device fallback or non-idempotent replay.
+Automatic placement initially excludes the external provider; use an explicit target,
+so sensitive work is not silently moved to Lightning.
+
+**Limits:** checkpoint task references are durable, but workload-specific checkpoint
+writing and artifact synchronization are not claimed successful merely because a phase
+was reached (`artifact_sync_verified=false`). Actual Studio file persistence, transfers,
+job resumption and cgroup telemetry require live acceptance. The generic node agent now
+reports cgroup-v2 CPU/memory ceilings and bounds reported memory accordingly. Never
+interpret df capacity as the account's free persistent allowance. No GPU is advertised.
+
+## Provider admission blocker
+
+The native CLI get schema advertises Studio creation time, not the active instance's
+start time, and no verified account-level free-start admission field. The current
+bridge returns unknown free eligibility and refuses start. A tested adapter must map
+actual authenticated, authoritative provider account/session evidence before this
+can be enabled: exact Studio ID, CPU4, free admission, repeated-session entitlement,
+fresh verification and expiry. Synthetic tests exercise that contract; they do not
+prove Lightning currently exposes those fields. Never accept a client-supplied
+eligible=true flag, manually fabricated provider response or an undocumented guessed
+field. Do not restart to evade provider limits.
+
+## API, MCP and dashboard
+
+Existing list_nodes/get_node_status include managed_lifecycle. Read-only
+GET /v1/nodes/lightning-01/lifecycle requires nodes:read. Existing submit_task accepts
+node_lifecycle with exactly action=start or action=stop, services:manage and independent
+owner approval. It accepts no machine/GPU/credit/SSH override. Ordinary execution keeps
+its existing scopes, task IDs, approval, timeout/cancellation and result retrieval.
+Cached external clients need a supported tool-schema refresh for the new operation;
+server registration is not external acceptance. Existing list_nodes remains compatible.
+
+The Nodes page shows provider state, session time, billing, SSH health, idle policy,
+event history and warnings. Start is visibly unavailable until account admission is
+verified. Stop submits an approval-bound task and cannot claim execution from submission.
+Automatic-wake/policy settings remain operator-managed while the admission contract is
+blocked; no fake working toggles are displayed.
+
+## Deployment, rollback and required owner action
+
+The existing exact-release Telegram-approved control-plane updater includes the module,
+socket/service, default disabled policy and UI. Its existing backup covers SQLite and
+all changed files; rollback restores previous files and prior socket activation state.
+The installer preserves existing policy, credentials, sessions, tasks and every other
+worker. Enabling the socket does not start a Studio. It does not install a toolchain
+or new heavy runtime on Oracle. Request approval only after CI passes, then inspect
+actual deployment result and external discovery; do not stop at task submission.
+
+Owner-only authentication, on Oracle:
+
+```
+ssh -t oci-hermes '/home/opc/.local/bin/lightning login --no-browser --no-keychain'
+```
+
+Complete the official browser flow and paste its returned code ONLY in that terminal,
+not chat. No new generic infrastructure authorization is required. Provider recovery
+and the authenticated free-admission check remain separate blockers even after login.
+Keep enabled=false and auto_wake=false until those gates pass. Afterwards complete:
+stopped discovery; free admission; approved cold task; SSH/agent readiness; Python;
+artifact SHA-256; concurrent startup; timeout/cancellation; shortened idle-stop;
+confirmed provider stop; persistence across a second permitted free start; simulated
+deadline/drain/unknown billing/controller recovery; UI; external MCP; other nodes.
+Restore3h30/3h40/3h45 timing and leave the Studio stopped.
+
+Official references:
+- https://lightning.ai/docs/platform/developers/reference/cli
+- https://lightning.ai/docs/platform/developers/reference/cli/login
+- https://lightning.ai/docs/platform/developers/reference/cli/studio
+- https://lightning.ai/docs/platform/build/ai-studio/start-and-stop-studio
+- https://lightning.ai/pricing (free Studio with4-hour restarts; account eligibility still required)
+
+## Local verification ledger
+
+-448 Python tests passed;6 skipped (existing environment-dependent checks).
+-72 auth/UI tests passed, including persistent provider-alert deduplication.
+-18 edge tests passed; shell syntax and targeted Python Ruff/compile checks passed.
+-Source dashboard fixtures inspected at390/768/1280px, light/dark. These are not
+ authenticated production browser acceptance.
+-Reviewed source hash manifest for the pre-existing motion skill was refreshed after
+ commit10a7487 changed its instructions without updating UPSTREAM.json; content and
+ authorship were preserved, and the registry's pinned-file checks now pass.
+-Actual Oracle SSH sleeping response, CLI version/hash, unauthenticated auth status
+ and provider TEMPORARILY_UNAVAILABLE response were checked. No paid/CPU start,
+ Studio file change, storage allocation or provider-account mutation occurred.
+-The complete live start→execute→artifact→stop acceptance remains blocked; no such
+ test is counted among the local fixture tests.
+-Do not deploy the current coneale-admin Worker wholesale for this task: it also
+ contains the separately gated Gateway hostname migration. After backend approval,
+ patch only the existing deployed Worker's nodes POST allowlist (with a captured
+ rollback version), retaining current domains/routes/assets until Gateway cutover.

@@ -22,12 +22,20 @@ assert p.hostname and not p.username and not p.password and not p.query and not 
 assert p.scheme=="https" or (p.scheme=="http" and private_tailnet), "Use HTTPS or a verified private Tailscale IPv4 endpoint"
 PYURL
 api="${api%/}"
-command -v tailscale >/dev/null
+transport=${CONEALE_NODE_TRANSPORT:-tailscale}
+if [[ "$transport" == ssh_public ]]; then
+ [[ "$node" == lightning-01 && "$api" == https://* ]] || { echo 'Public SSH enrollment is restricted to the reviewed Lightning node and HTTPS API.' >&2; exit 2; }
+ ip=""
+elif [[ "$transport" == tailscale ]]; then
+ command -v tailscale >/dev/null
+ ip="$(tailscale ip -4 | head -1)"
+ [[ -n "$ip" ]] || { echo "Connect Tailscale first." >&2; exit 2; }
+else
+ echo 'Unsupported worker transport' >&2; exit 2
+fi
 command -v python3 >/dev/null
 command -v systemctl >/dev/null
 command -v git >/dev/null
-ip="$(tailscale ip -4 | head -1)"
-[[ -n "$ip" ]] || { echo "Connect Tailscale first." >&2; exit 2; }
 # Do not accidentally replace a working enrollment.
 [[ ! -e "$cfg/node-token" ]] || { echo "Existing worker credential preserved; use its current service." >&2; exit 2; }
 mkdir -p "$base" "$cfg/pending-results" "$HOME/.config/systemd/user"
@@ -35,7 +43,7 @@ chmod 700 "$base" "$cfg" "$cfg/pending-results"
 git -C "$repo" archive HEAD node-agent node_agent control-plane control_plane | tar -xf - -C "$base"
 python3 -m venv "$base/.venv"
 "$base/.venv/bin/python" -m pip install 'httpx>=0.27,<1'
-read -rsp 'Node credential issued on the Pi: ' token
+read -rsp 'Node credential issued by the Oracle controller: ' token
 echo
 [[ "$token" =~ ^pai_node_[A-Za-z0-9_-]{40,100}$ ]] || { echo "Invalid credential format" >&2; exit 2; }
 printf '%s\n' "$token" > "$cfg/node-token"

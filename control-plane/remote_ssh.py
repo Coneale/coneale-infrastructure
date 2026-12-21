@@ -533,6 +533,8 @@ def classify_ssh_failure(returncode: int, stderr: str) -> str:
     """Classify SSH transport, host-key, authentication, sudo, or remote command failures."""
     if returncode == 0:
         return ""
+    if 'Studio "' in stderr and "is not running" in stderr:
+        return "remote_ssh_studio_stopped"
     low = (stderr or "").lower()
     if returncode == 124:
         return "execution_timeout"

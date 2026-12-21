@@ -79,6 +79,7 @@ class TaskCreate(BaseModel):
 
 def _required_scope(operation: str, requested: str | None) -> str:
     mapping = {
+        "node_lifecycle": "services:manage",
         "exec": "terminal:execute",
         "shell": "terminal:execute",
         "service_status": "nodes:read",
@@ -164,8 +165,20 @@ def submit_task(
             raise HTTPException(403, PLACEMENT_ERROR)
         if not node:
             raise HTTPException(404, f"Target node '{resolved_target}' is not registered")
+        if resolved_target == "lightning-01":
+            from control_plane.cloud.lightning import manager
+            managed = manager(get_store())
+            if managed is None: raise HTTPException(409,"Lightning lifecycle is not configured")
+            if body.operation == "node_lifecycle":
+                if set(body.payload)!={"action"} or body.payload["action"] not in {"start","stop"}:raise HTTPException(400,"Lifecycle accepts only action=start or action=stop")
+            else:
+                duration=body.timeout_seconds or body.payload.get("timeout_seconds",body.payload.get("timeout",default_task_timeout_seconds()))
+                if type(duration) is not int or duration<1 or duration>max_task_timeout_seconds():raise HTTPException(400,"Invalid managed task duration")
+                issue=managed.admission(duration)
+                if issue:raise HTTPException(409,{"reason_code":issue,"message":"Lightning cannot accept this workload under the free-only policy"})
+        elif body.operation == "node_lifecycle":raise HTTPException(400,"This lifecycle adapter manages lightning-01 only")
         node_online = node.get("status") == "online"
-        if not node_online and not body.allow_offline_queue:
+        if not node_online and not body.allow_offline_queue and resolved_target != "lightning-01":
             eligible = online_execution_nodes(get_store().list_nodes())
             raise HTTPException(409, NO_WORKERS if not eligible else f"Execution node '{resolved_target}' is offline. Discover an online worker before submitting a task.")
         temp_remote_policy = None
@@ -213,6 +226,7 @@ def submit_task(
                     or set(body.payload) - {"argv", "timeout"}
                 ):
                     needs_approval = True
+        if body.operation == "node_lifecycle":needs_approval=True;trusted_execution=False
         temporary_policy_id = ""
         if body.operation == "remote_ssh_admin" and temp_remote_policy and temp_remote_policy.get("skip_per_command_approval"):
             needs_approval = False
@@ -481,6 +495,19 @@ def get_owner_overview(client: dict = Depends(require_scope("tasks:approve"))):
     native = {r["client_id"]:{"client_id":r["client_id"],"client_type":r["client_type"]}
               for r in candidates if "context:read" in json.loads(r["scopes_json"])}
     return {"workers": workers, "pending": pending, "operations": [dict(row) for row in operations], "native_connector_clients": list(native.values())}
+
+
+@router.get("/tasks/provider-alerts")
+def provider_alerts(client: dict=Depends(require_scope("tasks:approve"))):
+    if client.get("client_type")!="approval-bridge":raise HTTPException(403,"Approval relay identity required")
+    from control_plane.cloud.lightning import manager
+    m=manager(get_store())
+    if m is None:return {"alerts":[]}
+    state=m.view()
+    if not state.get("owner_attention_required"):return {"alerts":[]}
+    import hashlib
+    code=hashlib.sha256(str(state.get("session_started_at")).encode()).hexdigest()[:20]
+    return {"alerts":[{"id":"lightning-"+code,"message":"Coneale cannot confirm Lightning Studio shutdown. Check scratch-studio-devbox immediately in Lightning to prevent paid usage. Automatic new work is blocked."}]}
 
 
 @router.get("/tasks/{task_id}")

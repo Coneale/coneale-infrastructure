@@ -49,6 +49,7 @@ ALL_SCOPES = {
 ADMIN_SCOPES = set(ALL_SCOPES)
 
 DESTRUCTIVE_OPERATIONS = {
+    "node_lifecycle",
     "shell",
     "storage:format",
     "storage:wipe",

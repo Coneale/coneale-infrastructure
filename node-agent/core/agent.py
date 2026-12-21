@@ -319,7 +319,13 @@ class NodeAgent:
         except OSError:
             pass
         env_caps = self._detect_environment_capabilities()
+        from node_agent.core.resource_limits import limits
+        resource_limits=limits()
+        if resource_limits['memory_limit_bytes'] is not None:
+            mem_total=min(mem_total,resource_limits['memory_limit_bytes']//1024)
+            mem_available=min(mem_available,max(0,(resource_limits['memory_limit_bytes']-(resource_limits['memory_current_bytes'] or 0))//1024))
         return {
+            **resource_limits,
             "worker_admin_ready":admin_ready,
             "node_id": self.node_id,
             "hostname": platform.node(),

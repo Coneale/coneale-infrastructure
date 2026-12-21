@@ -1066,7 +1066,7 @@ class SQLiteStore:
             # Never auto-replay non-idempotent tasks: mark them interrupted.
             active_rows = db.execute(
                 "SELECT task_id,status,claimed_at,lease_expires_at,idempotent,attempt,max_attempts,retry_backoff_seconds "
-                "FROM tasks WHERE target_node=? AND operation<>'owner_maintenance' AND status IN ('running','cancelling')",
+                "FROM tasks WHERE target_node=? AND operation NOT IN ('owner_maintenance','node_lifecycle') AND status IN ('running','cancelling')",
                 (node_id,),
             ).fetchall()
             for active in active_rows:
@@ -1105,7 +1105,7 @@ class SQLiteStore:
 
             while True:
                 row = db.execute(
-                    "SELECT * FROM tasks WHERE target_node=? AND status='queued' AND operation<>'owner_maintenance' "
+                    "SELECT * FROM tasks WHERE target_node=? AND status='queued' AND operation NOT IN ('owner_maintenance','node_lifecycle') "
                     "AND (requires_approval=0 OR approved=1) AND (next_attempt_at IS NULL OR next_attempt_at<=?) "
                     "ORDER BY created_at LIMIT 1",
                     (node_id, now),

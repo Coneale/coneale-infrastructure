@@ -15,6 +15,7 @@ for(const p of [
   '/pi/auth/skills','/pi/auth/approvals',
 ])GET.add(p);
 const POST=new Set([
+  '/pi/auth/nodes',
   '/pi/auth/settings/gateway','/pi/auth/sessions/login','/pi/auth/sessions/change','/pi/auth/sessions/logout',
   '/pi/auth/connections','/pi/auth/cloud','/pi/auth/tasks','/pi/auth/workflows','/pi/auth/browser',
   '/pi/auth/approvals/login','/pi/auth/approvals/logout',

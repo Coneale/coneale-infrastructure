@@ -1,0 +1,17 @@
+[Unit]
+Description=Lightning CLI lifecycle bridge using existing Oracle owner identity
+[Service]
+User=opc
+Group=opc
+Environment=PYTHONPATH=/opt/personal-ai
+ExecStart=/opt/personal-ai/.venv/bin/python /usr/local/libexec/coneale-lightning-provider.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=-/home/opc/.config/lightning -/home/opc/.lightning
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+MemoryMax=64M
+TasksMax=24
+TimeoutStopSec=10

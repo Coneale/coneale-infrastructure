@@ -1,4 +1,5 @@
 import Koa from 'koa';
+import {managedNodePanel} from './managed-node-ui.js';
 import {renderGatewaySettings, gatewaySections} from './gateway-settings.js';
 import {gatewayManagement, gatewayForm} from './gateway-client.js';
 import { Registry, broker, resolveDestination } from './mcp-registry.js';
@@ -631,7 +632,7 @@ async function nodesPage(ctx){
     +(preview?'<p>Decision: '+statusPill(preview.reason_code)+' Selected: <span class="mono">'+escapeHtml(preview.selected_node||'none')+'</span> — '+escapeHtml(preview.explanation||'')+'</p>'
       +(preview.rejected_workers?.length?'<ul>'+preview.rejected_workers.map(r=>'<li><span class="mono">'+escapeHtml(r.node_id)+'</span> ('+escapeHtml(r.status)+'): '+escapeHtml((r.reasons||[]).join('; '))+'</li>').join('')+'</ul>':'')
       :'<p class="hint">Placement preview unavailable.</p>')+'</section>';
-  ownerPage(ctx,{title:'Execution nodes',subtitle:'Authoritative worker inventory, hardware utilization, workload eligibility, and placement preview.',body:ownerNavigation+previewBox+(nodes.length?'<div class="console-grid">'+cards+'</div>':'<p class="empty-state">No execution workers registered or API unavailable.</p>')});
+  ownerPage(ctx,{title:'Execution nodes',subtitle:'Authoritative worker inventory, hardware utilization, workload eligibility, and placement preview.',body:ownerNavigation+nodes.map(managedNodePanel).join('')+previewBox+(nodes.length?'<div class="console-grid">'+cards+'</div>':'<p class="empty-state">No execution workers registered or API unavailable.</p>')});
 }
 async function cloudPage(ctx,notice=''){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
@@ -787,6 +788,14 @@ async function settingsPage(ctx){
 }
 router.get('/auth/overview',overviewPage);
 router.get('/auth/nodes',nodesPage);
+router.post('/auth/nodes',async ctx=>{
+ if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+ if(ctx.request.body?.node_id!=='lightning-01'||ctx.request.body?.action!=='stop'||ctx.request.body?.confirm!=='yes'){ctx.status=400;return;}
+ const result=await paiApi('/v1/tasks','POST',{target_node:'lightning-01',operation:'node_lifecycle',payload:{action:'stop'},timeout_seconds:300,allow_offline_queue:true,reason:'Owner requested Lightning provider shutdown',expected_consequences:'Interrupts active workloads and asks Lightning to stop the Studio. Completion requires provider confirmation.'});
+ if(!result?.task_id){ctx.status=503;ctx.body='Lifecycle request was not accepted. No shutdown is confirmed.';return;}
+ await audit(db,'owner_lightning_stop_request',process.env.HERMES_OWNER_USER_ID,null,'submitted',requestId(ctx));
+ ctx.redirect('/pi/auth/tasks?task_id='+encodeURIComponent(result.task_id));ctx.status=303;
+});
 router.get('/auth/cloud/node-metrics',async ctx=>{
   if(!adminActive(ctx)){ctx.status=401;return;}
   const node=String(ctx.query?.node||'').trim();

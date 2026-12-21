@@ -135,6 +135,8 @@ def explain_worker_placement(
         status = str(node.get("status") or "offline")
         meta = node.get("metadata") or {}
         reasons: list[str] = []
+        if not pinned and (nid=="lightning-01" or (node.get("managed_lifecycle") or {}).get("provider")=="lightning" or meta.get("provider_managed_external")):
+            reasons.append("external_compute_requires_explicit_target")
 
         if status != "online":
             reasons.append(f"worker_offline (status={status}, last_seen={node.get('last_seen') or 'never'})")

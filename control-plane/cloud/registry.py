@@ -104,6 +104,7 @@ class CLISpec:
 
 
 CLI_SPECS: dict[str, CLISpec] = {
+    "lightning":CLISpec(name="lightning",provider="lightning",version_args=("--version",),auth_args=("auth","status","-o","json")),
     "wrangler": CLISpec(
         name="wrangler",
         provider="cloudflare",
@@ -1227,6 +1228,31 @@ class NeonAdapter(_CLIBackedProviderAdapter):
         )
 
 
+class LightningAdapter(CloudProviderAdapter):
+    provider="lightning"
+    display_name="Lightning.ai"
+    cli_name="lightning"
+    supports_live_sync=True
+
+    def detect_auth_state(self,config=None):
+        if config and config.get("auth_state")=="revoked":return "revoked","Provider access revoked"
+        from control_plane.cloud.lightning import Bridge
+        try:
+            Bridge().call("auth_status")
+            return "connected","Oracle owner CLI authorized; free execution eligibility is checked separately"
+        except (OSError,ValueError,RuntimeError) as exc:
+            return ("authorization_required" if "login_required" in str(exc) else "unavailable"),"Oracle Lightning bridge requires authentication or provider recovery"
+
+    def sync(self,config=None):
+        state,detail=self.detect_auth_state(config)
+        if state!="connected":return CloudSyncResult(provider=self.provider,auth_state=state,error=detail)
+        from control_plane.cloud.lightning import Bridge
+        try:
+            status=Bridge().call("status")
+            return CloudSyncResult(provider=self.provider,auth_state=state,resources=[{"resource_id":status['studio_id'],"resource_type":"studio","name":"scratch-studio-devbox","health":status['status'],"metadata":{"managed_node":"lightning-01","free_eligibility":"unverified","gpu_verified":False}}])
+        except (OSError,ValueError,RuntimeError):return CloudSyncResult(provider=self.provider,auth_state="unavailable",error="Studio discovery is unavailable; no start attempted")
+
+
 _ADAPTERS: dict[str, CloudProviderAdapter] = {}
 
 
@@ -1247,6 +1273,7 @@ def list_adapters() -> list[CloudProviderAdapter]:
 
 
 for _default_adapter in (
+    LightningAdapter(),
     OCIAdapter(),
     GCPAdapter(),
     CloudflareAdapter(),

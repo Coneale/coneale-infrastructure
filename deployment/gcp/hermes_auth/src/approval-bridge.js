@@ -31,6 +31,7 @@ export class ApprovalBridge {
     if (!response.ok) throw new Error('Approval API HTTP '+response.status);
     return response.json();
   }
+  async providerAlerts(){const data=await this.api('/provider-alerts');return Array.isArray(data.alerts)?data.alerts:[];}
   async pending() {
     const data=await this.api('/pending-approval?limit=200');
     if (!Array.isArray(data.tasks)) throw new Error('Invalid pending list');

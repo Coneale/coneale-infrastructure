@@ -80,11 +80,20 @@ def _node_token(node_id: str, authorization: str | None) -> str:
 
 @router.get("/nodes")
 def list_nodes(client: dict = Depends(require_scope("nodes:read"))):
-    nodes = [{**n, **placement_info(n)} for n in get_store().list_nodes()]
+    from control_plane.cloud.lightning import overlay
+    nodes = [{**n, **placement_info(n)} for n in overlay(get_store().list_nodes(),get_store())]
     online = online_execution_nodes(nodes)
     return {"nodes": nodes, "online_execution_nodes": [n["node_id"] for n in online],
             "execution_status": "ready" if online else "no_execution_nodes_online",
             "message": None if online else NO_WORKERS}
+
+
+@router.get("/nodes/{node_id}/lifecycle")
+def managed_lifecycle(node_id: str, client: dict=Depends(require_scope("nodes:read"))):
+    from control_plane.cloud.lightning import manager,NODE
+    m=manager(get_store())
+    if node_id!=NODE or m is None:raise HTTPException(404,"Managed lifecycle not configured")
+    return m.view()
 
 
 @router.get("/nodes/{node_id}/metrics")
@@ -248,6 +257,8 @@ def get_node(node_id: str, client: dict = Depends(require_scope("nodes:read"))):
     node = get_store().get_node(node_id)
     if not node:
         raise HTTPException(404, "Node not registered")
+    from control_plane.cloud.lightning import overlay
+    node = overlay([node],get_store())[0]
     return {**node, **placement_info(node)}
 
 
@@ -366,6 +377,8 @@ def claim_node_task(node_id: str, authorization: str | None = Header(default=Non
     _node_token(node_id, authorization)
     if is_control_plane_node(get_store().get_node(node_id)):
         raise HTTPException(403, PLACEMENT_ERROR)
+    from control_plane.cloud.lightning import may_claim
+    if not may_claim(get_store(),node_id):return {"task":None}
     task = get_store().claim_next_task(node_id)
     if task and task["operation"] in {"admin_exec", "package_manage", "remote_ssh_admin"}:
         from control_plane.worker_admin import signed_ticket

@@ -279,6 +279,9 @@ def _validate_task_payload(
     node_id: str | None = None,
 ) -> None:
     """Reject incorrect tool arguments before forwarding; API remains authority."""
+    if operation == "node_lifecycle":
+        if node_id!="lightning-01" or set(payload)!={"action"} or payload["action"] not in {"start","stop"}:raise ValueError("Use lightning-01 and action=start or action=stop")
+        return
     if operation == "owner_maintenance":
         from control_plane.owner_maintenance import validate_request
         validate_request("oracle", payload)
@@ -339,7 +342,7 @@ def _validate_task_payload(
 @server.tool()
 def submit_task(
     node_id: str = "auto",
-    operation: Literal["exec", "shell", "service_status", "service_restart", "admin_exec", "package_manage", "remote_ssh_admin", "owner_maintenance"] = "exec",
+    operation: Literal["exec", "shell", "service_status", "service_restart", "admin_exec", "package_manage", "remote_ssh_admin", "owner_maintenance", "node_lifecycle"] = "exec",
     payload: dict[str, Any] = ...,
     reason: str | None = None,
     expected_consequences: str | None = None,
@@ -356,6 +359,7 @@ def submit_task(
 
     exec: {"argv": ["hostname"], "timeout": 10}; no shell parsing of arrays.
     shell: {"command": "pwd; ls", "timeout": 30}; for pipelines and shell syntax.
+    Lightning: explicit node_id=lightning-01; free-only lifecycle gates apply. node_lifecycle {"action":"start"|"stop"} uses services:manage and independent approval. Sleeping is not an authentication failure.
     service_status / service_restart: {"service": "example.service"}.
     admin_exec: {"argv":["/usr/bin/id","-u"],"timeout":10}; exact root command, independently approved and signed for a provisioned worker. Never include credentials.
     package_manage: {"action":"remove","packages":["firefox"]}; independent owner approval required; supported on provisioned Linux workers.

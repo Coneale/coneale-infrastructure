@@ -1,7 +1,7 @@
 {
   "name": "coneale-motion-design",
   "kind": "coneale-authored-adapter",
-  "sha256": "bb5130bb59ec09b3f187aa854a3d207ca103a4af0fbe41bda3d2249c1fb33d1d",
+  "sha256": "6df6aca5cccdd213b82170d58b615d2fe64d04791e38ae2852dae033026907c9",
   "references": "reference/repositories.md",
   "runtime": "not-installed"
 }

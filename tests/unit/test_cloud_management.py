@@ -20,6 +20,7 @@ from personal_ai_api.server.app import app
 
 def test_supported_cloud_providers_and_extensibility():
     assert set(SUPPORTED_PROVIDERS) == {
+        "lightning",
         "oci",
         "gcp",
         "cloudflare",
@@ -129,7 +130,7 @@ def test_cloud_api_routes_permissions_and_persistence(tmp_path, monkeypatch):
 
             cli_res = client.get("/v1/cloud/cli-status?run_auth_check=false", headers=h_admin)
             assert cli_res.status_code == 200
-            assert len(cli_res.json()["clis"]) == 8
+            assert len(cli_res.json()["clis"]) == 9
 
             # Sensitive cloud operations require confirmation and forbid external-brain
             assert (
