@@ -32,12 +32,12 @@ Read the project's DESIGN.md and inspect real UI states before editing. Read ref
 
 These are reference links, not bundled upstream source or installed runtime dependencies. Prefer one animation engine per application; avoid overlapping tween runtimes. Auth screens must stay local and nonce-only. Do not invent motion for unknown task states.
 
-## Dashboard reference — owner-supplied video 28252.mp4 (2026-12-21)
+## Dashboard interaction reference — owner-supplied video 28252.mp4
 
-Apply these observed visual patterns when designing analytics and operational dashboards, adapting to the project's DESIGN.md rather than copying branding or sample data.
-- Use layered near-black surfaces, subtle borders, consistent rounded cards, restrained accent color and readable secondary text. Maintain WCAG contrast rather than reproducing low-contrast reference text.
-- Establish hierarchy with a compact icon navigation rail, breadcrumb, overview heading, primary analytics cards and a searchable detail table. Provide accessible labels and responsive navigation.
-- Pair a dominant time-series chart with a utilization gauge and compact breakdown cards. Use real data, explicit units, keyboard-accessible tooltips and legends; never smooth away meaningful data changes.
-- Keep metric values prominent, labels secondary, and positive/negative states distinguishable without color alone. Use tabular numerals and aligned table columns.
-- For chart hover, selection and card transitions, use restrained, interruptible motion and reduced-motion alternatives. Do not simulate cursor activity in production. These interaction recommendations are derived design guidance, not a claim about exact video timings.
-- Verify mobile reflow, keyboard navigation, empty/loading/error states, contrast, chart accuracy and performance. Avoid decorative effects that obscure operational information.
+Use this reference for interaction depth, not visual styling. For analytics dashboards, make data explorable rather than merely displayed. The following are implementation requirements derived from the owner's requested interaction quality, not a verified inventory of every gesture in the clip.
+
+- Charts: pointer/touch inspection of individual data points, contextual tooltips with exact values, synchronized crosshairs where useful, selectable series and legends, and time-range controls. Support zoom/pan and reset when data density warrants it.
+- Connect charts, filters, summary metrics and detail tables through shared state: selecting a segment or range updates relevant views; make active filters visible and reversible. Preserve unrelated selections.
+- Provide drill-down from aggregate metrics into underlying records where available. Tables support search, sorting, filtering and pagination or virtualization as appropriate.
+- Every apparent control must work. Give immediate hover, focus, pressed, selected and loading feedback; preserve state across relevant navigation. Use real data and do not fabricate interactions or values.
+- Verify interaction behavior with actual pointer, keyboard and touch tests, including filter combinations, reset, empty results and asynchronous updates. Keep interactions responsive and accessible; animation is secondary to functionality.
