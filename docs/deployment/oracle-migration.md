@@ -376,7 +376,7 @@ copies.
 On the **new** Oracle VM only:
 
 ```sh
-git clone https://github.com/bchbenjamin/coneale-infrastructure.git ~/personal-ai-infrastructure
+git clone https://github.com/Coneale/coneale-infrastructure.git ~/personal-ai-infrastructure
 cd ~/personal-ai-infrastructure
 sudo bash deployment/oracle/install-core.sh --restore /protected/pai-final.sqlite3
 ```

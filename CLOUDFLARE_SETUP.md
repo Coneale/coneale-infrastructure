@@ -12,7 +12,7 @@ The active token (`1fd04a3d18eb2672845f10a788d9ffa8`) verifies active (`200`) an
 
 ## Public showcase (`coneale.bchbenjamin.in`)
 
-For the public preview use **Workers & Pages → Create application → Pages**. Choose `bchbenjamin/coneale-infrastructure`, select no framework preset, leave **Build command** empty, and set **Build output directory** to `apps/coneale-showcase` with repository root selected. Validate the provider-generated `*.pages.dev` preview before changing the existing DNS record.
+For the public preview use **Workers & Pages → Create application → Pages**. Choose `Coneale/coneale-infrastructure`, select no framework preset, leave **Build command** empty, and set **Build output directory** to `apps/coneale-showcase` with repository root selected. Validate the provider-generated `*.pages.dev` preview before changing the existing DNS record.
 
 Once the preview is accepted, open that Pages project, choose **Custom domains → Set up a custom domain**, and enter `coneale.bchbenjamin.in`. Confirm the generated record and wait for the certificate to become active. Keep the original proxied `AAAA 100::` record and Worker route binding for rollback.
 

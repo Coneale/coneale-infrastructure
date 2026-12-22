@@ -3,7 +3,7 @@
 ## 1. Authorized Production Deployment Path
 
 Oracle `oci-hermes` updates MUST use the Telegram-approved `coneale-maintenance-executor.service` (`owner_maintenance` task on `target_node="oracle"`):
-1. Commit and push reviewed changes to `bchbenjamin/coneale-infrastructure` `main` and verify CI passes.
+1. Commit and push reviewed changes to `Coneale/coneale-infrastructure` `main` and verify CI passes.
 2. Submit an `owner_maintenance` task (`deploy_hermes_control_plane`, full 40-char `main` commit SHA).
 3. Owner approves the single Telegram message within 15 minutes.
 4. `coneale-maintenance-executor.py` fetches the commit from GitHub, verifies archive integrity, backs up production state, runs `deployment/oracle/update-owner-controls.sh`, verifies health, and rolls back automatically on failure.

@@ -16,7 +16,7 @@ required. Use a distinct node ID and normal Linux user.
 2. On the laptop, connect Tailscale and use the normal desktop account.
    Install Git/Python (with venv) if missing, clone the repository, then run:
 
-       git clone -b main https://github.com/bchbenjamin/coneale-infrastructure.git ~/personal-ai-infrastructure
+       git clone -b main https://github.com/Coneale/coneale-infrastructure.git ~/personal-ai-infrastructure
        cd ~/personal-ai-infrastructure
        bash deployment/install/enroll-linux-worker.sh laptop-linux
 
