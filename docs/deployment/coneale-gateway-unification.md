@@ -15,7 +15,7 @@ It does not describe a completed production migration.
 | Existing relay-gcp issuer and MCP resource | Existing Oracle control plane | Preserve OAuth grants, resource identifiers and connector URLs |
 
 Gateway is a product component, not an additional control plane. `services/gateway`
-is a pinned Git submodule of `bchbenjamin/ai-agent`, preserving authorship, notices,
+is a pinned Git submodule of `Coneale/ai-agent`, preserving authorship, notices,
 release history and the existing trusted Sigstore workflow identity. Use
 `git submodule update --init services/gateway` after checkout. A private cross-repo
 checkout needs its own authorized read identity; the default CI repository token

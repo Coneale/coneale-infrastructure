@@ -1,6 +1,6 @@
 # Deployment inventory and known limits
 
-Repository: https://github.com/bchbenjamin/coneale-infrastructure
+Repository: https://github.com/Coneale/coneale-infrastructure
 Updated 2026-12-09. Older dated notes below are historical
 checkpoints. The live verification section below is the current source of
 truth.

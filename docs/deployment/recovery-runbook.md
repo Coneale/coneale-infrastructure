@@ -19,7 +19,7 @@ If the 64 GB microSD card fails or must be replaced:
 
 ### 3. Clone Infrastructure Repository
 ```bash
-git clone https://github.com/bchbenjamin/coneale-infrastructure.git ~/personal-ai-infrastructure
+git clone https://github.com/Coneale/coneale-infrastructure.git ~/personal-ai-infrastructure
 cd ~/personal-ai-infrastructure
 bash deployment/install/bootstrap-node.sh pi5
 ```

@@ -30,7 +30,7 @@ from control_plane.owner_maintenance import ACTION, BEEPER_EXECUTOR_ACTION, NATI
 from control_plane.storage import get_store
 
 LOG = logging.getLogger("coneale-maintenance-executor")
-REPO = "https://github.com/bchbenjamin/coneale-infrastructure.git"
+REPO = "https://github.com/Coneale/coneale-infrastructure.git"
 STAGE_ROOT = pathlib.Path("/var/lib/coneale-maintenance/staging")
 NATIVE_INPUT_ROOT = pathlib.Path("/run/coneale-native-profile-inputs")
 ALLOWED_DEPLOY_SCRIPT = "deployment/oracle/update-owner-controls.sh"
