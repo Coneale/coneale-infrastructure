@@ -1,27 +1,34 @@
 # Cloudflare setup
 
-Open [Cloudflare Dashboard](https://dash.cloudflare.com/), select `Bchbenjamin@gmail.com's Account` (`47330b9b7b40a0a10651f61cc391b84f`), and choose **Workers & Pages** or **bchbenjamin.in → DNS → Records**.
+The `bchbenjamin.in` zone is managed in the owner's Cloudflare account. The existing protected token is stored on the Pi at `~/.config/coneale/cloudflare-api.token`; do not print it, commit it, or copy it into chat.
 
-## API token permissions required
+For the Coneale public site and its admin callback routing, the deployment needs **Account → Workers Scripts → Edit**. Zone DNS permissions are needed only for explicit DNS changes. Cloudflare Pages permissions are not required for the Coneale public site because it is served by the existing Worker Static Assets binding.
 
-The active token (`1fd04a3d18eb2672845f10a788d9ffa8`) verifies active (`200`) and reads zone `bchbenjamin.in` (`200`), while `GET /accounts/47330b9b7b40a0a10651f61cc391b84f/pages/projects` returns HTTP `403`. Grant the API token:
-- **Account → Cloudflare Pages → Edit**
-- **Account → Workers Scripts → Edit**
-- **Zone → DNS → Edit**
-- **Zone → SSL and Certificates → Read/Edit** (or Workers Custom Domains inventory)
+## Public Coneale website — `coneale.bchbenjamin.in`
 
-## Public showcase (`coneale.bchbenjamin.in`)
+The public website is `apps/coneale-showcase`. It is deliberately separate from the personal portfolio at `bchbenjamin.in` and from the authenticated applications. The existing Cloudflare Worker custom-domain inventory confirms `coneale.bchbenjamin.in` is attached to production Worker `coneale-admin` in zone `bchbenjamin.in`.
 
-For the public preview use **Workers & Pages → Create application → Pages**. Choose `Coneale/coneale-infrastructure`, select no framework preset, leave **Build command** empty, and set **Build output directory** to `apps/coneale-showcase` with repository root selected. Validate the provider-generated `*.pages.dev` preview before changing the existing DNS record.
+`deployment/cloudflare/coneale-admin/wrangler.toml` binds `apps/coneale-showcase` as `ASSETS`. The Worker serves `/`, the stylesheet, JavaScript and favicon from this binding. Only `/pi/auth/*` is handled first by the Worker for the restricted legacy callback/admin routing. Do not create a separate Pages project or a competing Worker route for this hostname.
 
-Once the preview is accepted, open that Pages project, choose **Custom domains → Set up a custom domain**, and enter `coneale.bchbenjamin.in`. Confirm the generated record and wait for the certificate to become active. Keep the original proxied `AAAA 100::` record and Worker route binding for rollback.
+Deploy the reviewed Worker from the infrastructure repository root:
 
-## AI Gateway custom domain (`ai.bchbenjamin.in`)
+```sh
+cd deployment/cloudflare/coneale-admin
+wrangler deploy --config wrangler.toml
+```
 
-Probing `https://ai.bchbenjamin.in/health` returned **Cloudflare Error 1000 (`DNS points to prohibited IP`)** because `ai.bchbenjamin.in` is a **Proxied (orange-cloud)** CNAME pointing to `ai-agent-qgm1.onrender.com`, and Render already fronts its origin with Cloudflare (`srv-dbrl0c0m7kps73cib8ag`, free plan, Singapore). To resolve after owner review:
-1. In [Render service settings](https://dashboard.render.com/web/srv-dbrl0c0m7kps73cib8ag/settings), verify `ai.bchbenjamin.in` is attached under **Custom Domains**.
-2. In Cloudflare DNS for `bchbenjamin.in`, switch the `ai` CNAME (`ai-agent-qgm1.onrender.com`) to **DNS only (grey cloud)** so Render/Cloudflare terminates TLS directly without a proxied CNAME-to-Cloudflare Error 1000 loop (keep the captured DNS record for rollback).
+The deployment identity must use the protected local Cloudflare token with Workers Scripts Edit. After deployment, independently verify that `/`, `/showcase.css`, `/showcase.js` and `/favicon.svg` return successful static responses; confirm that `/pi/auth/*` still follows the intended restricted routing. The root must not redirect to the private admin console or to the personal portfolio.
 
-## Private admin & MCP (`agent.bchbenjamin.in`)
+## AI Gateway — `ai.bchbenjamin.in`
 
-`agent.bchbenjamin.in/mcp` currently falls through to Vercel (`404 DEPLOYMENT_NOT_FOUND`). Keep `relay-gcp.bchbenjamin.in/pi/mcp/mcp` active throughout migration until the dedicated `agent.bchbenjamin.in` Worker/Tunnel binding is verified and passes external acceptance.
+The current record is a proxied CNAME to `ai-agent-qgm1.onrender.com`. Cloudflare returns Error 1000, and the old Render origin currently returns `404` with `x-render-routing: no-server`; the original service is not present in the connected Render workspace. Turning the record DNS-only would therefore expose a dead Render origin, not restore the Gateway. Restore and validate the real backend, its existing data/authentication and health first; only then update the hostname to that verified origin.
+
+## Private app and MCP — `agent.bchbenjamin.in`
+
+The hostname currently falls through to a Vercel `DEPLOYMENT_NOT_FOUND` response. Keep the existing `relay-gcp.bchbenjamin.in/pi` ingress and OAuth resource metadata available until the dedicated private app/tunnel binding is deployed and passes external OAuth, MCP and authorization checks. Do not point the private application hostname at the public showcase.
+
+## Other hostnames
+
+- `tasks.bchbenjamin.in` remains the independent Coneale Tasks application.
+- `bchbenjamin.in` remains the personal portfolio and must not be repurposed as the Coneale public site.
+- `relay-gcp.bchbenjamin.in` remains the legacy ingress during the private-app migration.
