@@ -19,7 +19,9 @@ from control_plane.authorization.scopes import (
 from control_plane.config import default_task_timeout_seconds, max_task_timeout_seconds
 from control_plane.storage import get_store
 from control_plane.approval_policy import approval_level
-from control_plane.owner_maintenance import OPERATION, APPROVED_STATUS, validate_request, owner_message
+from control_plane.owner_maintenance import (
+    APPROVED_STATUS, OPERATION, SWAP_OPERATIONS, owner_message, validate_request,
+)
 from control_plane.execution_placement import (
     is_control_plane_node,
     is_control_plane_node_id,
@@ -267,6 +269,9 @@ def submit_task(
                     "Deploy only the Beeper CLI executor from exact reviewed Coneale main release "
                     f"{body.payload['release']} to the existing Oracle Beeper VM"
                 )
+            elif body.operation == OPERATION and body.payload.get("action") in SWAP_OPERATIONS:
+                operation = SWAP_OPERATIONS[body.payload["action"]]
+                reason = f"{operation.capitalize()} the dedicated Oracle swapfile using exact release {body.payload['release']}"
             else:
                 reason = f"Client {client['client_id']} requested {body.operation} on {body.target_node}; no more specific reason was supplied."
         if not consequences:
@@ -285,6 +290,13 @@ def submit_task(
                     "Replaces only /usr/local/libexec/coneale-beeper-cli-executor on the existing Oracle Beeper VM. "
                     "It preserves the authenticated Beeper profile and operation database, creates a protected backup, "
                     "checks the exact source checksum, performs a read-only account-list probe, and restores the prior executor if verification fails."
+                )
+            elif body.operation == OPERATION and body.payload.get("action") in SWAP_OPERATIONS:
+                operation = SWAP_OPERATIONS[body.payload["action"]]
+                consequences = (
+                    "Adds 4 GiB of swap on /var/oled and backs up fstab. Existing swap remains active."
+                    if operation == "activate" else
+                    "Removes the dedicated extension swap and its fstab entry after checking that it has no resident pages."
                 )
             elif body.operation == OPERATION:
                 consequences = "Applies the exact reviewed release to the Oracle control plane; service interruption is possible and health checks determine rollback."

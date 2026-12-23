@@ -26,7 +26,10 @@ import uuid
 from typing import Any
 
 from control_plane.audit.logger import AuditLogger
-from control_plane.owner_maintenance import ACTION, BEEPER_EXECUTOR_ACTION, NATIVE_PROFILE_ACTION, TASKS_ACTION, TARGET, validate_request
+from control_plane.owner_maintenance import (
+    ACTION, BEEPER_EXECUTOR_ACTION, NATIVE_PROFILE_ACTION, SWAP_OPERATIONS,
+    TASKS_ACTION, TARGET, validate_request,
+)
 from control_plane.storage import get_store
 
 LOG = logging.getLogger("coneale-maintenance-executor")
@@ -39,6 +42,7 @@ ALLOWED_DEPLOY_SCRIPTS = {
     BEEPER_EXECUTOR_ACTION: "deployment/oracle/update-beeper-cli-executor.sh",
     NATIVE_PROFILE_ACTION: "deployment/oracle/install-native-worker-profile.py",
 }
+SWAP_INSTALLER = "deployment/oracle/manage-extension-swap.py"
 POLL_SECONDS = 5
 MAX_SECONDS = 900
 SCRIPT_PATH = pathlib.Path(__file__)
@@ -679,8 +683,40 @@ def execute(task: dict[str, Any]) -> None:
 
         release = payload["release"]
         stage, archive_path, archive_sha256 = stage_release(release)
-        installer_relative = ALLOWED_DEPLOY_SCRIPTS[payload["action"]]
-        installer = stage / installer_relative
+        if payload["action"] in SWAP_OPERATIONS:
+            phase = "oracle-extension-swap"
+            installer = stage / SWAP_INSTALLER
+            if not installer.is_file() or installer.is_symlink():
+                raise RuntimeError("Approved release is missing the fixed Oracle swap installer")
+            operation = SWAP_OPERATIONS[payload["action"]]
+            output = run_checked(
+                [
+                    "systemd-run", "--wait", "--pipe", "--collect", "--service-type=exec",
+                    "--unit=coneale-oracle-extension-swap",
+                    "--property=RuntimeMaxSec=300", "--property=TimeoutStopSec=15",
+                    "--property=CPUQuota=30%", "--property=IOWeight=10",
+                    "--property=MemoryMax=64M", "--property=NoNewPrivileges=yes",
+                    "/usr/bin/python3", str(installer), operation,
+                ],
+                timeout=330,
+            )
+            evidence = json.loads(output.splitlines()[-1])
+            expected = {"active", "already-active"} if operation == "activate" else {"inactive", "already-inactive"}
+            if evidence.get("state") not in expected:
+                raise RuntimeError("Oracle swap maintenance did not report the expected state")
+            verified = {"state": evidence["state"]}
+            if operation == "activate":
+                for key in ("swap_kib", "priority"):
+                    if type(evidence.get(key)) is not int:
+                        raise RuntimeError("Oracle swap maintenance did not report capacity and priority")
+                    verified[key] = evidence[key]
+            if not get_store().finish_task(task_id, {"returncode": 0, "swap": verified}):
+                raise RuntimeError("Could not record Oracle swap maintenance completion")
+            audit(task, "oracle_extension_swap_completed", "completed", {
+                "release": release, "source_archive_sha256": archive_sha256, **verified,
+            })
+            return
+        installer = stage / ALLOWED_DEPLOY_SCRIPTS[payload["action"]]
         if payload["action"] == NATIVE_PROFILE_ACTION:
             phase = "native-profile-installation"
             installed = install_native_profile(release, stage)
