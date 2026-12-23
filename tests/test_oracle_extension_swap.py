@@ -1,4 +1,5 @@
 import runpy
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -112,3 +113,60 @@ def test_rollback_defers_when_swap_contains_pages(swap_fixture):
         case.deactivate()
     assert case.swap.exists()
     assert case.variables["ENTRY"] in case.fstab.read_text()
+
+
+@pytest.mark.parametrize("same_release", [False, True])
+def test_executor_starts_only_matching_installed_service(tmp_path, monkeypatch, same_release):
+    root = Path(__file__).parents[1]
+    source = runpy.run_path(str(root / "deployment/oracle/maintenance-executor.py"))["execute"]
+    values = source.__globals__
+    for variable, original in (
+        ("INSTALLED_SWAP_INSTALLER", values["SWAP_INSTALLER"]),
+        ("INSTALLED_SWAP_UNIT", values["SWAP_UNIT"]),
+    ):
+        installed = tmp_path / Path(original).name
+        installed.write_bytes((root / original).read_bytes())
+        monkeypatch.setitem(values, variable, installed)
+    if not same_release:
+        values["INSTALLED_SWAP_UNIT"].write_text("unapproved unit")
+    monkeypatch.setitem(values, "SWAP_STATE_DIRECTORY", tmp_path)
+    monkeypatch.setitem(values, "STAGE_ROOT", tmp_path)
+    monkeypatch.setitem(values, "require_protected_staging", lambda _: None)
+    monkeypatch.setitem(values, "stage_release", lambda _: (root, tmp_path / "release.tar", "digest"))
+    monkeypatch.setitem(values, "audit", lambda *args: None)
+    monkeypatch.setattr(values["os"], "geteuid", lambda: tmp_path.stat().st_uid)
+    results = []
+    store = SimpleNamespace(finish_task=lambda _task, result, **kw: results.append((result, kw)) or True)
+    monkeypatch.setitem(values, "get_store", lambda: store)
+    receipt = tmp_path / "swap-activate.json"
+    receipt.write_text('{"state":"stale"}')
+    receipt.chmod(0o600)
+    calls = []
+
+    def start(argv, *, timeout):
+        calls.append(argv)
+        assert not receipt.exists()
+        receipt.write_text(json.dumps({"state": "active", "swap_kib": 4194300, "priority": -4}))
+        receipt.chmod(0o600)
+        return ""
+
+    original_lstat = Path.lstat
+
+    def root_receipt(path):
+        meta = original_lstat(path)
+        return SimpleNamespace(st_uid=0, st_mode=meta.st_mode) if path == receipt else meta
+
+    monkeypatch.setattr(Path, "lstat", root_receipt)
+    monkeypatch.setitem(values, "run_checked", start)
+    source({
+        "task_id": "task_fixture", "operation": "owner_maintenance", "target_node": "oracle",
+        "status": "running", "approved": True, "requires_approval": True,
+        "required_scope": "deploy:execute", "claimed_at": "now",
+        "payload": {"action": SWAP_ACTIVATE_ACTION, "release": "a" * 40},
+    })
+    if same_release:
+        assert calls == [["systemctl", "start", "coneale-oracle-extension-swap@activate.service"]]
+        assert results[0][0]["swap"] == {"state": "active", "swap_kib": 4194300, "priority": -4}
+    else:
+        assert not calls
+        assert "differs from the approved release" in results[0][1]["error"]

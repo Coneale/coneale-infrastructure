@@ -43,6 +43,10 @@ ALLOWED_DEPLOY_SCRIPTS = {
     NATIVE_PROFILE_ACTION: "deployment/oracle/install-native-worker-profile.py",
 }
 SWAP_INSTALLER = "deployment/oracle/manage-extension-swap.py"
+SWAP_UNIT = "deployment/oracle/coneale-oracle-extension-swap@.service"
+INSTALLED_SWAP_INSTALLER = pathlib.Path("/usr/local/libexec/coneale-manage-extension-swap.py")
+INSTALLED_SWAP_UNIT = pathlib.Path("/etc/systemd/system/coneale-oracle-extension-swap@.service")
+SWAP_STATE_DIRECTORY = pathlib.Path("/var/lib/coneale-maintenance")
 POLL_SECONDS = 5
 MAX_SECONDS = 900
 SCRIPT_PATH = pathlib.Path(__file__)
@@ -685,22 +689,28 @@ def execute(task: dict[str, Any]) -> None:
         stage, archive_path, archive_sha256 = stage_release(release)
         if payload["action"] in SWAP_OPERATIONS:
             phase = "oracle-extension-swap"
-            installer = stage / SWAP_INSTALLER
-            if not installer.is_file() or installer.is_symlink():
-                raise RuntimeError("Approved release is missing the fixed Oracle swap installer")
+            for relative, installed in ((SWAP_INSTALLER, INSTALLED_SWAP_INSTALLER), (SWAP_UNIT, INSTALLED_SWAP_UNIT)):
+                reviewed = stage / relative
+                if (not reviewed.is_file() or reviewed.is_symlink()
+                        or not installed.is_file() or installed.is_symlink()
+                        or installed.read_bytes() != reviewed.read_bytes()):
+                    raise RuntimeError("Installed Oracle swap service or installer differs from the approved release")
             operation = SWAP_OPERATIONS[payload["action"]]
-            output = run_checked(
-                [
-                    "systemd-run", "--wait", "--pipe", "--collect", "--service-type=exec",
-                    "--unit=coneale-oracle-extension-swap",
-                    "--property=RuntimeMaxSec=300", "--property=TimeoutStopSec=15",
-                    "--property=CPUQuota=30%", "--property=IOWeight=10",
-                    "--property=MemoryMax=64M", "--property=NoNewPrivileges=yes",
-                    "/usr/bin/python3", str(installer), operation,
-                ],
-                timeout=330,
-            )
-            evidence = json.loads(output.splitlines()[-1])
+            require_protected_staging(SWAP_STATE_DIRECTORY)
+            receipt = SWAP_STATE_DIRECTORY / f"swap-{operation}.json"
+            receipt.unlink(missing_ok=True)
+            unit = f"coneale-oracle-extension-swap@{operation}.service"
+            try:
+                run_checked(["systemctl", "start", unit], timeout=330)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                status = run_checked(["systemctl", "show", unit, "--property=Result", "--value"], timeout=8)
+                if status in {"exit-code", "timeout", "resources", "signal", "oom-kill", "start-limit-hit"}:
+                    raise RuntimeError(f"Oracle swap unit failed with systemd result {status}") from None
+                raise RuntimeError("Oracle swap unit did not report a terminal result") from None
+            meta = receipt.lstat()
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o077:
+                raise RuntimeError("Oracle swap unit receipt permissions are unsafe")
+            evidence = json.loads(receipt.read_text(encoding="ascii"))
             expected = {"active", "already-active"} if operation == "activate" else {"inactive", "already-inactive"}
             if evidence.get("state") not in expected:
                 raise RuntimeError("Oracle swap maintenance did not report the expected state")
