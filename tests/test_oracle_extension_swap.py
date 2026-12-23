@@ -30,7 +30,12 @@ def swap_fixture(tmp_path, monkeypatch):
         if argv[0] == "swapon":
             current[str(swap)] = ("file", 128, 0, -3)
         if argv[0] == "swapoff":
-            del current[str(swap)]
+            path = str(swap) if str(swap) in current else "/" + swap.name
+            del current[path]
+        if argv[0] == "systemd-escape":
+            return "fixture.swap"
+        if argv[:2] == ("systemctl", "show"):
+            return f"What={swap}\nSourcePath={fstab}\nActiveState=active"
 
     def replace(expected, replacement):
         assert fstab.read_text() == expected
@@ -113,6 +118,16 @@ def test_rollback_defers_when_swap_contains_pages(swap_fixture):
         case.deactivate()
     assert case.swap.exists()
     assert case.variables["ENTRY"] in case.fstab.read_text()
+
+
+def test_active_unit_and_fstab_identify_namespaced_swap_for_rollback(swap_fixture):
+    case = swap_fixture
+    case.activate()
+    case.current["/" + case.swap.name] = case.current.pop(str(case.swap))
+    assert case.activate()["state"] == "already-active"
+    assert case.deactivate()["state"] == "inactive"
+    assert case.fstab.read_text() == case.original
+    assert case.current == {"/.swapfile": ("file", 512, 42, -2)}
 
 
 @pytest.mark.parametrize("same_release", [False, True])

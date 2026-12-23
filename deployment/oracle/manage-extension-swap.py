@@ -37,8 +37,31 @@ def swaps():
     entries = {}
     for line in Path("/proc/swaps").read_text().splitlines()[1:]:
         path, kind, size, used, priority = line.split()
+        if path in entries:
+            raise RuntimeError("Ambiguous path in kernel swap inventory")
         entries[path] = (kind, int(size), int(used), int(priority))
     return entries
+
+
+def extension_swap(entries):
+    target = str(SWAP)
+    alias = "/" + SWAP.name
+    if alias not in entries:
+        return entries.get(target)
+    # Linux can show a mount-relative name after the activating service's
+    # private mount namespace exits. Require systemd to identify the exact
+    # fstab-generated swap before trusting usage from that entry.
+    if target in entries or Path(alias).exists() or Path(alias).is_symlink():
+        raise RuntimeError("Ambiguous namespace-relative swap entry")
+    expected_file()
+    unit = run("systemd-escape", "--path", "--suffix=swap", target)
+    properties = set(run("systemctl", "show", unit, "--property=What,SourcePath,ActiveState").splitlines())
+    if properties != {f"What={target}", f"SourcePath={FSTAB}", "ActiveState=active"}:
+        raise RuntimeError("Systemd did not confirm the managed namespace-relative swap entry")
+    info = entries[alias]
+    if info[0] != "file" or not SIZE - 64 * 1024 <= info[1] * 1024 <= SIZE:
+        raise RuntimeError("Kernel reported an unexpected managed swap size")
+    return info
 
 
 def fstab_entries(text):
@@ -107,10 +130,11 @@ def activate():
     entries = fstab_entries(original)
     target = str(SWAP)
     healthy()
-    if target in before and entries == [ENTRY]:
+    existing = extension_swap(before)
+    if existing and entries == [ENTRY]:
         expected_file()
-        return {"state": "already-active", "swap_kib": before[target][1], "priority": before[target][3]}
-    if entries or target in before or SWAP.exists() or SWAP.is_symlink():
+        return {"state": "already-active", "swap_kib": existing[1], "priority": existing[3]}
+    if entries or existing or SWAP.exists() or SWAP.is_symlink():
         raise RuntimeError("Competing swapfile, kernel state or fstab entry")
     if run("findmnt", "-rn", "-o", "FSTYPE", "--mountpoint", str(MOUNT)) != "xfs":
         raise RuntimeError("Dedicated Oracle data filesystem must be mounted as XFS")
@@ -169,7 +193,7 @@ def deactivate():
     target = str(SWAP)
     original = FSTAB.read_text()
     entries = fstab_entries(original)
-    info = swaps().get(target)
+    info = extension_swap(swaps())
     if not entries and not info and not SWAP.exists() and not SWAP.is_symlink():
         return {"state": "already-inactive"}
     if entries != [ENTRY] or not info:
