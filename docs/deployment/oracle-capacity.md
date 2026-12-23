@@ -10,6 +10,8 @@ The action allocates a 4 GiB file on the existing XFS volume at `/var/oled`, req
 
 Submit `deactivate_oracle_extension_swap` with the same reviewed release for independent rollback approval. The action removes only the dedicated swap and its fstab entry. It refuses removal while the file has resident pages. If an action times out or rollback is deferred, verify the kernel state, file and fstab before submitting any follow-up. Preserve unrelated fstab edits.
 
+The kernel may report `/coneale-capacity.swap` in `/proc/swaps` after the one-shot service's private mount namespace exits. Verify the canonical file at `/var/oled/coneale-capacity.swap` and its fstab-generated systemd swap unit before using that entry's utilization for rollback.
+
 ## Gateway placement gate
 
 Use the lowest observed physical `MemAvailable` during representative Coneale activity. Subtract the measured Gateway cgroup peak, incremental ingress and authentication overhead, and at least 128 MiB of emergency headroom. Include paging, I/O, CPU steal and provider concurrency in the acceptance test. Keep Gateway on the verified source if any margin or restore gate fails.
