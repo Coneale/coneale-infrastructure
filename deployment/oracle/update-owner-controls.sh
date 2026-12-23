@@ -141,11 +141,16 @@ api_files=(
 )
 executor_file=deployment/oracle/maintenance-executor.py
 executor_unit=deployment/oracle/coneale-maintenance-executor.service
+swap_file=deployment/oracle/manage-extension-swap.py
+swap_unit=deployment/oracle/coneale-oracle-extension-swap@.service
 native_profile_files=(.hermes-pi/config.yaml .hermes-pi/SOUL.md .hermes-pi/skills/worker-routing/SKILL.md .hermes-pi/skills/browser-workflow/SKILL.md .hermes-pi/skills/study-notes/SKILL.md .hermes-pi/skills/video-production/SKILL.md)
 for f in deployment/oracle/install-native-worker-profile.py deployment/oracle/worker-only-native-config.py integrations/hermes/worker-routing.md; do
  [[ -f "$stage/$f" && ! -L "$stage/$f" ]] || { echo "Reviewed release is missing native continuation component: $f" >&2; exit 1; }
 done
 [[ -f "$stage/$executor_file" && ! -L "$stage/$executor_file" && -f "$stage/$executor_unit" && ! -L "$stage/$executor_unit" ]] || { echo 'Reviewed release must include the constrained maintenance executor and unit.' >&2; exit 1; }
+for f in "$swap_file" "$swap_unit"; do
+ [[ -f "$stage/$f" && ! -L "$stage/$f" ]] || { echo "Reviewed release is missing swap maintenance component: $f" >&2; exit 1; }
+done
 for f in deployment/oracle/sync-owner-soul.py deployment/oracle/coneale-owner-soul-sync.service deployment/oracle/coneale-owner-soul-sync.path deployment/systemd/personal-ai-mcp.service; do
  [[ -f "$stage/$f" && ! -L "$stage/$f" ]] || { echo "Reviewed release is missing required owner-profile component: $f" >&2; exit 1; }
 done
@@ -227,6 +232,7 @@ lightning_socket_was_enabled=0; lightning_socket_was_active=0
 systemctl is-enabled --quiet coneale-lightning-provider.socket && lightning_socket_was_enabled=1 || true
 systemctl is-active --quiet coneale-lightning-provider.socket && lightning_socket_was_active=1 || true
 paths=(/usr/local/libexec/coneale-lightning-provider.py /etc/systemd/system/coneale-lightning-provider.socket /etc/systemd/system/coneale-lightning-provider.service /etc/personal-ai/lightning.json "$authenv" "$apienv" "$approvalfile" "$consolefile" "$botfile" /usr/local/libexec/coneale-maintenance-executor.py /etc/systemd/system/coneale-maintenance-executor.service)
+paths+=(/usr/local/libexec/coneale-manage-extension-swap.py /etc/systemd/system/coneale-oracle-extension-swap@.service)
 paths+=("$maintenanceenv" "$mcpenv" /etc/hermes-auth/mcp-registry-key /etc/hermes-auth/mcp-registry-broker-token /etc/personal-ai/mcp-registry-broker-token)
 paths+=(/etc/personal-ai/remote-ssh-temporary-access.json)
 paths+=(/var/lib/hermes-auth/coneale-mcp-registry.enc)
@@ -568,6 +574,8 @@ systemctl enable --now coneale-owner-soul-sync.path >/dev/null
 [[ -f /var/lib/pai-mcp/owner/SOUL.md && ! -L /var/lib/pai-mcp/owner/SOUL.md && $(stat -c '%u:%g:%a' /var/lib/pai-mcp/owner/SOUL.md) == "0:$(getent group pai-mcp | cut -d: -f3):640" ]]
 install -o root -g root -m 0750 "$stage/$executor_file" /usr/local/libexec/coneale-maintenance-executor.py
 install -o root -g root -m 0644 "$stage/$executor_unit" /etc/systemd/system/coneale-maintenance-executor.service
+install -o root -g root -m 0750 "$stage/$swap_file" /usr/local/libexec/coneale-manage-extension-swap.py
+install -o root -g root -m 0644 "$stage/$swap_unit" /etc/systemd/system/coneale-oracle-extension-swap@.service
 systemctl daemon-reload
 systemctl enable coneale-maintenance-executor.service >/dev/null
 for f in "${auth_files[@]}"; do

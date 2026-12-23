@@ -15,6 +15,7 @@ FSTAB = Path("/etc/fstab")
 MOUNT = Path("/var/oled")
 SWAP = MOUNT / "coneale-capacity.swap"
 BACKUP = Path("/var/backups/coneale-swap")
+STATE = Path("/var/lib/coneale-maintenance")
 ENTRY = f"{SWAP} none swap defaults 0 0\n"
 GIB = 1024 ** 3
 SIZE = 4 * GIB
@@ -206,7 +207,18 @@ def main():
                    os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        print(json.dumps(activate() if operation == "activate" else deactivate()))
+        evidence = activate() if operation == "activate" else deactivate()
+        with tempfile.NamedTemporaryFile(dir=STATE, prefix=".swap-result-", delete=False) as result:
+            temporary = Path(result.name)
+            try:
+                result.write(json.dumps(evidence).encode("ascii"))
+                result.flush()
+                os.fsync(result.fileno())
+                os.replace(temporary, STATE / f"swap-{operation}.json")
+                sync_directory(STATE)
+            finally:
+                temporary.unlink(missing_ok=True)
+        print(json.dumps(evidence))
     finally:
         os.close(lock)
 
