@@ -9,6 +9,9 @@ TASKS_REPOSITORY = "Coneale/coneale-tasks"
 TASKS_ARTIFACT = "coneale-tasks-native-preview-x64"
 BEEPER_EXECUTOR_ACTION = "deploy_beeper_cli_executor"
 NATIVE_PROFILE_ACTION = "install_native_worker_profile"
+SWAP_ACTIVATE_ACTION = "activate_oracle_extension_swap"
+SWAP_DEACTIVATE_ACTION = "deactivate_oracle_extension_swap"
+SWAP_OPERATIONS = {SWAP_ACTIVATE_ACTION: "activate", SWAP_DEACTIVATE_ACTION: "deactivate"}
 APPROVED_STATUS = "queued"
 
 def validate_request(target, payload):
@@ -25,6 +28,10 @@ def validate_request(target, payload):
     if payload.get("action") == NATIVE_PROFILE_ACTION:
         if set(payload) != {"action", "release"} or not isinstance(payload["release"], str) or not re.fullmatch(r"[0-9a-f]{40}", payload["release"]):
             raise ValueError("Use install_native_worker_profile and a full reviewed Git commit SHA")
+        return payload
+    if payload.get("action") in tuple(SWAP_OPERATIONS):
+        if set(payload) != {"action", "release"} or not isinstance(payload["release"], str) or not re.fullmatch(r"[0-9a-f]{40}", payload["release"]):
+            raise ValueError("Oracle swap maintenance requires the fixed action and a full reviewed Git commit SHA")
         return payload
     if payload.get("action") == TASKS_ACTION:
         expected = {"action", "repository", "revision", "workflow_run_id", "artifact", "artifact_sha256"}
@@ -44,6 +51,8 @@ def validate_request(target, payload):
 
 def owner_message(task):
     payload = task.get("payload") if isinstance(task, dict) else None
+    if isinstance(payload, dict) and payload.get("action") in tuple(SWAP_OPERATIONS):
+        return "Submit a new Telegram approval request for the exact reviewed Oracle swap maintenance action and release."
     if isinstance(payload, dict) and payload.get("action") == TASKS_ACTION:
         return ("Deploys the exact reviewed Coneale Tasks main release and x64 artifact after its GitHub run and checksum are verified. "
                 "The installer backs up SQLite, preserves the current service and rolls back if liveness, OAuth discovery, MCP authentication, revision, or database integrity checks fail. "
