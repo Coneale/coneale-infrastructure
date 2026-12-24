@@ -61,3 +61,11 @@ def test_ipc_uses_private_writable_home(monkeypatch,tmp_path):
     assert path==tmp_path/".local/share/hermes-browser/ipc"
     assert path.stat().st_mode & 0o077 == 0
     assert c.sockpath("a"*24).parent==path
+
+
+def test_browser_locks_are_scoped_to_the_actual_profile(tmp_path):
+    normal=tmp_path/"persistent"/"profile"
+    qa=tmp_path/"qa-session"/"profile"
+    assert c.profile_lock_path(normal)==normal.with_name("profile.lock")
+    assert c.profile_lock_path(qa)==qa.with_name("profile.lock")
+    assert c.profile_lock_path(normal)!=c.profile_lock_path(qa)

@@ -271,13 +271,19 @@ def serve(session, headed, qa=False):
             return _serve(session,headed,Path(temporary)/"profile",qa=True)
     return _serve(session,headed,Path.home()/".local/share/hermes-browser/profile")
 
+def profile_lock_path(profile: Path) -> Path:
+    """Return an exclusive lock beside the profile it protects."""
+    profile=Path(profile)
+    return profile.with_name(profile.name + ".lock")
+
+
 def _serve(session, headed, profile, qa=False):
     path=sockpath(session)
     profile.mkdir(parents=True,exist_ok=True,mode=0o700)
     if profile.is_symlink() or profile.stat().st_uid != os.getuid() or profile.stat().st_mode & 0o077:
         raise RuntimeError("Browser profile is not private")
     import fcntl
-    with (runtime()/"profile.lock").open("a") as lock:
+    with profile_lock_path(profile).open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         os.umask(0o077)
         with (runtime()/f"{session}.log").open("wb") as log:

@@ -137,3 +137,11 @@ Close the owned session before leaving. Do not infer authenticated-profile
 readiness from a synthetic fixture.
 
 For reusable Linux worker installation and capability checks, see [portable Linux browser workers](portable-linux-browser.md).
+
+
+## Profile isolation correction — 2026-12-25
+
+Browser-session locks are now per actual Chrome profile, not one global lock in
+the IPC directory. A disposable `--qa` session therefore no longer prevents the
+owner's persistent browser session from starting. The persistent owner profile
+remains exclusive to prevent concurrent Chrome processes from corrupting it.
