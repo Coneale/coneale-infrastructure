@@ -139,10 +139,22 @@ async def native_input(action, args, env):
             if not 1<=args["click_count"]<=3:raise ValueError("Click count 1–3")
             a["count"]=args["click_count"]
         return await native_call(env,"click",a)
-    if action=="type":return await native_call(env,"type_text",{"text":args["text"],"mode":"keys"})
+    if action=="type":return await native_call(env,"type_text",{"text":args["text"],"mode":"paste"})
     if action=="key":
-        aliases={"CTRL":"ctrl","CONTROL":"ctrl","ALT":"alt","SHIFT":"shift","SUPER":"super","META":"super","ENTER":"Return","ESC":"Escape","ESCAPE":"Escape","TAB":"Tab","SPACE":"space","BACKSPACE":"BackSpace","DELETE":"Delete","HOME":"Home","END":"End","PAGEUP":"Page_Up","PAGEDOWN":"Page_Down"}
+        aliases={"CTRL":"ctrl","CONTROL":"ctrl","ALT":"alt","SHIFT":"shift","SUPER":"logo","META":"logo","ENTER":"Return","ESC":"Escape","ESCAPE":"Escape","TAB":"Tab","SPACE":"space","BACKSPACE":"BackSpace","DELETE":"Delete","HOME":"Home","END":"End","PAGEUP":"Page_Up","PAGEDOWN":"Page_Down"}
         keys=[aliases.get(k.strip().upper(),k.strip().lower()) for k in args["key"].split("+")]
+        modifiers=[k for k in keys if k in ("ctrl","alt","shift","logo")]
+        ordinary=[k for k in keys if k not in ("ctrl","alt","shift","logo")]
+        if len(ordinary)!=1:raise ValueError("A key chord must contain exactly one non-modifier key")
+        wtype=shutil.which("wtype")
+        if wtype:
+            argv=[wtype]
+            for modifier in modifiers:argv.extend(["-M",modifier])
+            argv.extend(["-k",ordinary[0]])
+            for modifier in reversed(modifiers):argv.extend(["-m",modifier])
+            sent=subprocess.run(argv,env=env,capture_output=True,text=True,timeout=4)
+            if sent.returncode!=0:raise RuntimeError("Wayland key chord was not dispatched by wtype")
+            return {"dispatched":True,"ok":True,"backend":"wtype","keys":keys}
         return await native_call(env,"key",{"keys":keys})
     if action=="drag":return await native_call(env,"drag",{"from":point(args["start_x"],args["start_y"]),"to":point(args["end_x"],args["end_y"])})
     direction=args["direction"]
@@ -162,6 +174,32 @@ def _focus_was_confirmed(value):
         and value["focus"].get("exact_window_focused") is True
     )
 
+def focus_with_wlrctl(env,title):
+    """Use labwc's foreign-toplevel protocol when the generic focus backend cannot."""
+    exe=shutil.which("wlrctl")
+    if not exe or not env.get("WAYLAND_DISPLAY"):
+        return None
+    listed=subprocess.run([exe,"toplevel","list"],env=env,capture_output=True,text=True,timeout=4)
+    if listed.returncode!=0:
+        return None
+    matches=[]
+    for line in listed.stdout.splitlines():
+        app_id,sep,window_title=line.strip().partition(": ")
+        if sep and window_title==title:
+            matches.append(app_id)
+    if len(matches)>1:
+        raise RuntimeError("The requested window title is ambiguous; refusing desktop input")
+    if not matches:
+        return None
+    focused=subprocess.run([exe,"toplevel","focus","title:"+title],env=env,capture_output=True,text=True,timeout=4)
+    if focused.returncode!=0:
+        raise RuntimeError("labwc could not focus the exact requested window")
+    verified=subprocess.run([exe,"toplevel","find","title:"+title,"state:active"],env=env,capture_output=True,text=True,timeout=4)
+    if verified.returncode!=0:
+        raise RuntimeError("labwc did not confirm exact-window focus")
+    return {"ok":True,"focus":{"exact_window_focused":True,"window_title":title,"app_id":matches[0],"backend":"wlrctl"}}
+
+
 async def focus_native_target(env, title):
     """Focus and verify the requested window before sending native seat input.
 
@@ -171,6 +209,9 @@ async def focus_native_target(env, title):
     compositor's fresh focus report, close that MCP process, then use the
     wlroots virtual input protocol in a separate session.
     """
+    wlr_focus=focus_with_wlrctl(env,title)
+    if wlr_focus is not None:
+        return wlr_focus
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
     async with stdio_client(StdioServerParameters(
@@ -206,6 +247,9 @@ async def invoke(action,args):
         if args and set(args)!=set(keys):raise ValueError("Specify all four region coordinates")
         region=[args[k] for k in keys] if args else None
         return {"ok":True,"action":action,"image":screenshot(env,region)}
+    if action=="focus" and "title" in args:
+        focused=await focus_native_target(env,args["title"])
+        return {"ok":True,"action":action,"text":json.dumps(focused),"truncated":False}
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
     if action in ("click", "type", "key", "scroll", "drag") and ((Path.home()/".local/bin/wayland-mcp").is_file() or shutil.which("wayland-mcp")):
@@ -236,7 +280,7 @@ async def invoke(action,args):
             return {"ok":not result.isError,"action":action,"text":text[:18000],"truncated":len(text)>18000}
 
 async def plan(args):
-    """A bounded batch with one exact window and no arbitrary scripts."""
+    """A bounded batch against one exact window, focused once before input."""
     if not isinstance(args,dict) or set(args)-{"window_title","steps","screenshot"}:
         raise ValueError("Invalid plan")
     title=args.get("window_title");steps=args.get("steps")
@@ -250,16 +294,24 @@ async def plan(args):
         action=step["action"];a=step["arguments"]
         if set(a)&{"window_title","title","app_id","pid","name","role","element_identifier","wm_class"}:raise ValueError("Plan uses one exact window")
         a={**a,"window_title":title}
-        validated(action,a)
+        _,checked=validated(action,a)
         required={"focus":set(),"click":{"x","y"},"type":{"text"},"key":{"key"},"scroll":{"direction"},"drag":{"start_x","start_y","end_x","end_y"}}[action]
-        if not required.issubset(a):raise ValueError("Missing step argument")
-        prepared.append((action,a))
+        if not required.issubset(checked):raise ValueError("Missing step argument")
+        prepared.append((action,checked))
+    env=environment()
     results=[]
-    for i,(action,a) in enumerate(prepared):
+    try:
+        await focus_native_target(env,title)
+    except Exception as e:
+        return {"ok":False,"action":"plan","completed":results,"failed_step":0,"error":str(e)[:400],"note":"Exact-window focus failed; no plan input was sent"}
+    for i,(action,checked) in enumerate(prepared):
         try:
-            result=await invoke(action,a)
-            if not result.get("ok"):raise RuntimeError("Backend reported failure")
-            if action!="focus" and result.get("backend")=="wayland-mcp" and result.get("result",{}).get("dispatched") is not True:raise RuntimeError("Input dispatch not verified")
+            if action!="focus":
+                native_args={k:v for k,v in checked.items() if k not in ("window_title","title","screenshot_after")}
+                result=await native_input(action,native_args,env)
+                if not isinstance(result,dict) or result.get("dispatched") is not True:
+                    raise RuntimeError("Native input dispatch not verified")
+                await asyncio.sleep(0.15)
             results.append({"step":i+1,"action":action,"ok":True})
         except Exception as e:
             return {"ok":False,"action":"plan","completed":results,"failed_step":i+1,"error":str(e)[:400],"note":"Inspect actual desktop before retrying; prior actions may have executed"}

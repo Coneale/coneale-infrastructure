@@ -24,17 +24,60 @@ def test_native_click_maps_single_output_and_rejects_outside(monkeypatch):
     with pytest.raises(ValueError):asyncio.run(c.native_input("click",{"x":1440,"y":0},{}))
     assert calls[-1][0]=="desktop_info"
 
-def test_native_key_normalizes_legacy_chord_names(monkeypatch):
+def test_native_key_uses_wtype_for_wayland_chords(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    calls=[]
+    async def call(env,tool,args):
+        calls.append((tool,args))
+        return {"outputs":[{"transform":"Normal","scale":1.0,"logical":{"x":0,"y":0,"width":1440,"height":900}}]}
+    monkeypatch.setattr(c,"native_call",call)
+    monkeypatch.setattr(c.shutil,"which",lambda name:"/usr/bin/wtype" if name=="wtype" else None)
+    monkeypatch.setattr(c.subprocess,"run",lambda argv,**kwargs:(calls.append(("wtype",argv)) or SimpleNamespace(returncode=0,stdout="",stderr="")))
+    result=asyncio.run(c.native_input("key",{"key":"CTRL+L"},{}))
+    assert result["dispatched"] and result["backend"]=="wtype"
+    assert calls[-1]==("wtype",["/usr/bin/wtype","-M","ctrl","-k","l","-m","ctrl"])
+
+
+def test_native_type_uses_clipboard_paste(monkeypatch):
     import asyncio
     calls=[]
     async def call(env,tool,args):
         calls.append((tool,args))
         if tool=="desktop_info":
             return {"outputs":[{"transform":"Normal","scale":1.0,"logical":{"x":0,"y":0,"width":1440,"height":900}}]}
-        return {"dispatched":True}
+        return {"dispatched":True,"paste_consumed":True}
     monkeypatch.setattr(c,"native_call",call)
-    assert asyncio.run(c.native_input("key",{"key":"CTRL+L"},{}))["dispatched"]
-    assert calls[-1]==("key",{"keys":["ctrl","l"]})
+    result=asyncio.run(c.native_input("type",{"text":"https://example.com"},{}))
+    assert result["paste_consumed"] is True
+    assert calls[-1]==("type_text",{"text":"https://example.com","mode":"paste"})
+
+
+def test_labwc_focus_uses_unique_exact_title(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    calls=[]
+    def run(argv,**kwargs):
+        calls.append(argv)
+        if argv[1:3]==["toplevel","list"]:
+            return SimpleNamespace(returncode=0,stdout="google-chrome: Example Domain - Google Chrome\n",stderr="")
+        return SimpleNamespace(returncode=0,stdout="",stderr="")
+    monkeypatch.setattr(c.shutil,"which",lambda name:"/usr/bin/wlrctl" if name=="wlrctl" else None)
+    monkeypatch.setattr(c.subprocess,"run",run)
+    result=asyncio.run(c.focus_native_target({"WAYLAND_DISPLAY":"wayland-0"},"Example Domain - Google Chrome"))
+    assert result["focus"]["exact_window_focused"] is True
+    assert result["focus"]["backend"]=="wlrctl"
+    assert calls[1]==["/usr/bin/wlrctl","toplevel","focus","title:Example Domain - Google Chrome"]
+    assert calls[2]==["/usr/bin/wlrctl","toplevel","find","title:Example Domain - Google Chrome","state:active"]
+
+
+def test_labwc_focus_rejects_ambiguous_titles(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    monkeypatch.setattr(c.shutil,"which",lambda name:"/usr/bin/wlrctl" if name=="wlrctl" else None)
+    monkeypatch.setattr(c.subprocess,"run",lambda argv,**kwargs:SimpleNamespace(returncode=0,stdout="app-a: Duplicate\napp-b: Duplicate\n",stderr=""))
+    with pytest.raises(RuntimeError,match="ambiguous"):
+        asyncio.run(c.focus_native_target({"WAYLAND_DISPLAY":"wayland-0"},"Duplicate"))
 
 def test_native_focus_confirmation_requires_exact_target():
     assert c._focus_was_confirmed({"ok":True,"focus":{"exact_window_focused":True}})
@@ -103,17 +146,23 @@ def test_discovery_scope_and_routes(monkeypatch):
     assert row["tools"]==["desktop_action","desktop_plan","desktop_result"]
     assert not any(x["id"]=="beeper" for x in m.discover_addons()["addons"])
 
-def test_plan_prevalidates_and_stops(monkeypatch):
+def test_plan_prevalidates_focuses_once_and_stops(monkeypatch):
     import asyncio
     calls=[]
-    async def invoke(action,args):
-        calls.append(action)
-        assert args["window_title"]=="fixture"
-        return {"ok":action!="type","backend":"wayland-mcp","result":{"dispatched":True}}
-    monkeypatch.setattr(c,"invoke",invoke)
-    steps=[{"action":"click","arguments":{"x":2,"y":3}},{"action":"type","arguments":{"text":"test"}},{"action":"click","arguments":{"x":5,"y":6}}]
+    async def focus(env,title):
+        calls.append(("focus",title))
+        return {"ok":True,"focus":{"exact_window_focused":True}}
+    async def native(action,args,env):
+        calls.append((action,args))
+        return {"dispatched":action!="type"}
+    monkeypatch.setattr(c,"environment",lambda:{"WAYLAND_DISPLAY":"wayland-0"})
+    monkeypatch.setattr(c,"focus_native_target",focus)
+    monkeypatch.setattr(c,"native_input",native)
+    steps=[{"action":"key","arguments":{"key":"CTRL+L"}},{"action":"type","arguments":{"text":"test"}},{"action":"key","arguments":{"key":"ENTER"}}]
     out=asyncio.run(c.plan({"window_title":"fixture","steps":steps,"screenshot":False}))
-    assert out["failed_step"]==2 and calls==["click","type"]
+    assert out["failed_step"]==2
+    assert calls[0]==("focus","fixture")
+    assert [x[0] for x in calls[1:]]==["key","type"]
     calls.clear()
     steps[2]["arguments"]={"x":1}
     with pytest.raises(ValueError):asyncio.run(c.plan({"window_title":"fixture","steps":steps}))
