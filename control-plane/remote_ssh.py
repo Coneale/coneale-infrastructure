@@ -37,7 +37,7 @@ SHELL_INJECTION_SUBSTRINGS = (";", "&", "|", "`", "$(", "${", ">(", "<(", "<", "
 
 READ_ONLY_SIMPLE_EXECUTABLES = frozenset({
     "lsblk", "findmnt", "df", "du", "uname", "hostname", "id", "whoami",
-    "uptime", "date", "stat", "file", "mountpoint", "lscpu", "lsusb", "lspci",
+    "uptime", "stat", "file", "mountpoint", "lscpu", "lsusb", "lspci",
     "free", "vmstat", "iostat", "sar",
 })
 
@@ -51,6 +51,28 @@ _BEARER_RE = re.compile(r"(?i)(authorization:\s*bearer\s+|bearer\s+)[A-Za-z0-9._
 
 def executable_basename(executable: str) -> str:
     return executable.rsplit("/", 1)[-1].lower()
+
+
+def is_safe_diagnostic_argv(argv: list[str], *, privileged: bool) -> bool:
+    """Allow only fixed, unprivileged Git/Python/process diagnostics."""
+    if not argv: return False
+    base, args = executable_basename(argv[0]), argv[1:]
+    if base == "git":
+        return not privileged and tuple(args) in {
+            ("status",), ("status", "--short"), ("status", "--short", "--branch"),
+            ("status", "--porcelain=v1"), ("rev-parse", "--show-toplevel"),
+            ("rev-parse", "--short", "HEAD"), ("log", "-1", "--oneline")}
+    if base in {"python", "python3"}:
+        if privileged: return False
+        if tuple(args) in {("--version",), ("-V",), ("-m", "pip", "--version"),
+                    ("-m", "pip", "list"), ("-m", "pip", "check")} : return True
+        return (len(args) >= 4 and len(args) <= 13 and args[:3] == ["-m", "pip", "show"]
+                and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", x) for x in args[3:]))
+    if base == "ps":
+        return tuple(args) in {("-eo", "pid,ppid,comm,%cpu,%mem,stat"),
+                        ("-C", "python", "-o", "pid,comm,%cpu,%mem,stat"),
+                        ("-C", "python3", "-o", "pid,comm,%cpu,%mem,stat")}
+    return False
 
 
 def validate_remote_ssh_request(payload: Any) -> dict[str, Any]:
@@ -98,7 +120,7 @@ def validate_remote_ssh_request(payload: Any) -> dict[str, Any]:
     if not (BARE_EXEC_RE.fullmatch(cmd) or ABS_EXEC_RE.fullmatch(cmd)):
         raise ValueError("argv[0] must be a clean command name or absolute executable path")
     base = executable_basename(cmd)
-    if base in FORBIDDEN_EXECUTABLES:
+    if base in FORBIDDEN_EXECUTABLES and not (base in {"python", "python3"} and is_safe_diagnostic_argv(argv, privileged=privileged)):
         raise ValueError(f"Executable {base!r} is blocked in remote_ssh_admin; pass the target command directly")
 
     return payload
@@ -118,6 +140,8 @@ def is_read_only_remote_ssh(payload: Any) -> bool:
 
     if base in READ_ONLY_SIMPLE_EXECUTABLES:
         return True
+    if base in {"git", "python", "python3", "ps"}:
+        return is_safe_diagnostic_argv(argv, privileged=payload.get("privileged", True))
     if base == "wipefs":
         mutating_or_extra = {"-a", "--all", "-f", "--force", "-b", "--backup", "-o", "--offset"}
         return bool(flags & {"-n", "--no-act"}) and not bool(flags & mutating_or_extra)
@@ -297,6 +321,8 @@ def validate_target_command(target_cfg: dict[str, Any], payload: dict[str, Any])
         base = executable_basename(payload["argv"][0])
         if base not in allowed:
             raise ValueError(f"Command {base!r} is not allowlisted for target {target_cfg['name']}")
+        if base in {"git", "python", "python3", "ps"} and not is_safe_diagnostic_argv(payload["argv"], privileged=privileged):
+            raise ValueError(f"Arguments for {base!r} are outside the read-only diagnostics policy")
 
 
 def build_remote_command(argv: list[str], *, privileged: bool = True) -> str:

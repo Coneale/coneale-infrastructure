@@ -105,6 +105,21 @@ def ssh_target_fixture(tmp_path, monkeypatch):
     }
 
 
+
+def test_read_only_diagnostic_profiles_are_narrow_and_unprivileged():
+    from control_plane.remote_ssh import validate_remote_ssh_request
+    safe = [(["git", "status", "--short", "--branch"], False), (["python3", "--version"], False), (["python3", "-m", "pip", "list"], False), (["python3", "-m", "pip", "check"], False), (["python3", "-m", "pip", "show", "torch", "numpy"], False), (["ps", "-eo", "pid,ppid,comm,%cpu,%mem,stat"], False)]
+    for argv, privileged in safe:
+        payload = {"target": "awarespan-training", "argv": argv, "privileged": privileged}
+        assert is_read_only_remote_ssh(payload), argv
+        validate_remote_ssh_request(payload)
+    unsafe = [{"target":"awarespan-training","argv":["git","reset","--hard"],"privileged":False}, {"target":"awarespan-training","argv":["git","clean","-fdx"],"privileged":False}, {"target":"awarespan-training","argv":["python3","-c","print(1)"],"privileged":False}, {"target":"awarespan-training","argv":["python3","-m","pip","install","torch"],"privileged":False}, {"target":"awarespan-training","argv":["python3","--version"],"privileged":True}, {"target":"awarespan-training","argv":["ps","auxww"],"privileged":False}]
+    for payload in unsafe:
+        assert not is_read_only_remote_ssh(payload), payload
+        if payload["argv"][0] == "python3":
+            with pytest.raises(ValueError): validate_remote_ssh_request(payload)
+
+
 def test_incident_regression_awarespan_inspections_and_approval_lifecycle(tmp_path, monkeypatch, ed25519_keys):
     """Reproduce task_212e6926191afa43c5a41d38 & task_9407b49abc8c7da6097e3daa end-to-end."""
     private, public = ed25519_keys
