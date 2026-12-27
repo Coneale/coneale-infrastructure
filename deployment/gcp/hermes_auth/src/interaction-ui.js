@@ -474,6 +474,10 @@ export function loginBody(uid, error='') {
   return `<div class="panel">${error ? '<p class="error" role="alert">'+escapeHtml(error)+'</p>' : ''}<form data-login method="post" action="/pi/auth/interaction/${encodeURIComponent(uid)}/login"><input type="hidden" name="csrf" value="{{CSRF}}"><fieldset class="field method-field"><legend>Sign-in method</legend><div class="method-options"><label><input type="radio" name="method" value="totp" checked><span>Authenticator</span></label><label><input type="radio" name="method" value="password"><span>Password</span></label></div></fieldset><div class="field" id="email-field"><label for="email">Email</label><input id="email" name="email" type="email" autocomplete="username" placeholder="Owner email"></div><div class="field"><label id="credential-label" for="credential">Password or authenticator code</label><input id="credential" name="credential" type="password" autocomplete="current-password" required maxlength="1024"></div><button class="primary" type="submit" data-pending="Signing in…">Continue</button><p id="status" class="status" role="status"></p></form></div><footer>Private owner access · Credentials stay with Coneale.</footer>`;
 }
 export function consentBody(uid, client, scopes, {clientId='', implicitRefresh=false, defaultDuration=7776000}={}) {
+  if(clientId==='coneale-web'){
+    const action='/pi/auth/interaction/'+encodeURIComponent(uid);
+    return `<p><strong class=\"client\">${escapeHtml(client)}</strong> requests a private sign-in.</p><div class=\"panel\"><h2>Allow owner sign-in?</h2><p>Coneale receives only your account identifier so it can verify that you are the owner. This client receives no device, file, terminal, or integration permissions.</p><form method=\"post\" action=\"${action}/consent\"><input type=\"hidden\" name=\"csrf\" value=\"{{CSRF}}\"><input type=\"hidden\" name=\"consent_version\" value=\"1\"><button class=\"primary\" type=\"submit\" data-pending=\"Continuing…\">Continue to Coneale</button></form><div class=\"actions\"><form method=\"post\" action=\"${action}/deny\"><input type=\"hidden\" name=\"csrf\" value=\"{{CSRF}}\"><button class=\"secondary\" type=\"submit\">Cancel</button></form></div><p id=\"status\" class=\"status\" role=\"status\"></p></div><footer>You can revoke this application grant from the central session manager.</footer>`;
+  }
   const optionalScopes=scopes.filter(scope=>scope!=='openid');
   const requiredCount=scopes.length-optionalScopes.length;
   const items=scopes.map(scope=>{
@@ -493,7 +497,7 @@ export function renderInteraction({title,subtitle,body,csrf='',clientId=''}) {
   // Chromium applies form-action to authorization redirects as well as the POST.
   // Use only the exact pre-registered callback for each portfolio client; never
   // interpolate an arbitrary request-supplied redirect URI into CSP.
-  const callback = clientId === 'portfolio-admin' ? PORTFOLIO_REDIRECT : clientId === 'portfolio-agent' ? PORTFOLIO_AGENT_REDIRECT : 'https://chatgpt.com';
+  const callback = clientId === 'coneale-web' ? 'https://ai.bchbenjamin.in/api/hermes/oidc/callback' : clientId === 'portfolio-admin' ? PORTFOLIO_REDIRECT : clientId === 'portfolio-agent' ? PORTFOLIO_AGENT_REDIRECT : 'https://chatgpt.com';
   const policy=`default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; form-action 'self' ${callback}; base-uri 'none'; frame-ancestors 'none'`;
   const owner=body.includes('nav aria-label="Administration"');
   const wrappedBody=owner&&!body.includes('class="console-shell"')&&body.includes('</nav>')

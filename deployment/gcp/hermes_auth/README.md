@@ -15,7 +15,7 @@ This is the GCP-hosted OAuth 2.1 authorization server for the existing Pi MCP re
 - Revocation: `https://relay-gcp.bchbenjamin.in/pi/token/revocation`
 - ChatGPT registration: CIMD (`https://chatgpt.com/oauth/client.json` or callback-specific document); no DCR endpoint is exposed.
 
-Token metadata advertises `none`, `private_key_jwt`, and `client_secret_basic` (the latter is used solely for the private resource-server introspection client). ChatGPT CIMD currently declares `private_key_jwt` as its preferred method; the provider validates its published JWKS. ChatGPT uses public-client PKCE. The issuer returns RFC 9207 `iss` for stable callback validation. Only ChatGPT client documents and exact ChatGPT redirect URI patterns pass the provider allow-client policy. Scopes are bounded by `src/policy.js`; `tasks:approve` and `nodes:admin` are never issuable.
+Token metadata advertises `none`, `private_key_jwt`, and `client_secret_basic` (the latter is used solely for the private resource-server introspection client). ChatGPT CIMD currently declares `private_key_jwt` as its preferred method; the provider validates its published JWKS. ChatGPT uses public-client PKCE. The issuer returns RFC 9207 `iss` for stable callback validation. The provider allow-client policy accepts ChatGPT CIMD documents and, only when `CONEALE_WEB_AUTH_ENABLED=1`, the first-party private web client `coneale-web`. That web client is public (`token_endpoint_auth_method=none`), requires authorization-code PKCE S256, accepts only the exact callback `https://ai.bchbenjamin.in/api/hermes/oidc/callback`, and receives only the `openid` scope; it has no resource, API, or refresh-token scopes. Scopes are bounded by `src/policy.js`; `tasks:approve` and `nodes:admin` are never issuable.
 
 ## Deployment state
 
@@ -50,7 +50,7 @@ From the normal Pi user, after pulling the tested branch:
 
     bash deployment/install/deploy-hermes-auth-ui-from-pi.sh
 
-This sends only the two reviewed source files and updater over Tailscale SSH, backs up installed source, restarts only hermes-auth.service, and checks the local health revision consent-ui-v2. It preserves the owner identity, Neon database, signing keys, existing OAuth grants, Pi services, Nginx and inference gateway. If the update fails it restores the previous source and checks service readiness. Start a fresh ChatGPT OAuth connection after successful deployment rather than reusing the previous interaction.
+This sends five reviewed source files (`server.js`, `interaction-ui.js`, `pg-adapter.js`, `grant-control.js`, and `policy.js`) plus the updater over Tailscale SSH, backs up installed source, restarts only `hermes-auth.service`, and checks the local health revision `owner-controls-v10`. It preserves the owner identity, Neon database, signing keys, existing OAuth grants, Pi services, Nginx and inference gateway. If the update fails it restores the previous source and checks service readiness. Start a fresh ChatGPT OAuth connection after successful deployment rather than reusing the previous interaction.
 
 ### Post-Oracle-migration live verification — 2026-12-03
 
@@ -79,3 +79,7 @@ changed. Complete the owner check at
 verified SSH host configuration to inspect `hermes-auth.service` and its
 sanitized journal before attempting a single owner-controlled login. Do not
 reset the authenticator or relax the rate limit as a diagnostic shortcut.
+
+## Enable the private `ai.bchbenjamin.in` client
+
+The client is disabled by default. After the Cloudflare Worker and restricted Oracle Hermes ingress are ready, add `CONEALE_WEB_AUTH_ENABLED=1` to `/etc/hermes-auth/hermes-auth.env` on the GCP host and restart `hermes-auth.service`. Verify the OIDC discovery endpoint and complete an owner-only authorization-code + PKCE S256 flow. Do not add a client secret, `offline_access`, or resource scopes for `coneale-web`. To disable the app login again, set the flag to `0` and restart the service; existing app sessions remain valid only until their eight-hour expiry or until the Worker session-signing secret is rotated.

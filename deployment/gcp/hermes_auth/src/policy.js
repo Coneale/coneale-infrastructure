@@ -63,6 +63,16 @@ export function selectedConsentScopes(requested, body) {
   return {allowed,denied:requested.filter(scope=>!allowed.includes(scope))};
 }
 
+// First-party private AI web client: identity-only, no MCP resource access.
+export const CONEALE_WEB_CLIENT_ID='coneale-web';
+export const CONEALE_WEB_REDIRECT='https://ai.bchbenjamin.in/api/hermes/oidc/callback';
+export function conealeWebClients(env){
+ if(env.CONEALE_WEB_AUTH_ENABLED!=='1')return [];
+ // Public authorization-code client: the provider requires PKCE S256 globally.
+ // No shared client secret is needed or exposed to the app deployment.
+ return [{client_id:CONEALE_WEB_CLIENT_ID,client_name:'Coneale private AI',token_endpoint_auth_method:'none',grant_types:['authorization_code'],response_types:['code'],redirect_uris:[CONEALE_WEB_REDIRECT]}];
+}
+
 // Optional, separately consented portfolio clients. Never reuse the worker
 // audience or its introspection credentials for these applications.
 export const PORTFOLIO_ORIGIN='https://admin.bchbenjamin.in';
@@ -84,13 +94,21 @@ export function portfolioClients(env){
  ];
 }
 export function resourceScopesFor(clientId,target,enabled){
+ if(clientId==='coneale-web')return null;
  if(clientId==='portfolio-admin')return enabled&&target===PORTFOLIO_RESOURCE?ADMIN_SCOPES:null;
  if(clientId==='portfolio-agent')return enabled&&target===PORTFOLIO_RESOURCE?AGENT_SCOPES:null;
  if(clientId==='portfolio-introspection')return null;
  return target===MCP_RESOURCE?PUBLIC_SCOPES:null;
 }
-export function consentRequest(params,enabled){
- const clientId=params.client_id,targets=params.resource===undefined?[MCP_RESOURCE]:Array.isArray(params.resource)?params.resource:[params.resource];
+export function consentRequest(params,enabled,webEnabled=false){
+ const clientId=params.client_id;
+ if(clientId==='coneale-web'){
+  if(!webEnabled||params.resource!==undefined)return null;
+  const requested=[...new Set(String(params.scope||'').split(/\s+/).filter(Boolean))];
+  if(requested.length!==1||requested[0]!=='openid')return null;
+  return {target:null,scopes:['openid'],requested,oidcOnly:true};
+ }
+ const targets=params.resource===undefined?[MCP_RESOURCE]:Array.isArray(params.resource)?params.resource:[params.resource];
  if(targets.length!==1)return null;
  const target=targets[0],scopes=resourceScopesFor(clientId,target,enabled);
  if(!scopes)return null;

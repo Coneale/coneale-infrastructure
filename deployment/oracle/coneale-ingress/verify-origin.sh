@@ -21,10 +21,22 @@ printf '%s\n' "$headers" | grep -qi '^www-authenticate: Bearer .*resource_metada
 }
 code=$(status -X POST -H 'Content-Type: application/json' --data '{}' "$base/pi/token/introspection")
 [[ "$code" == 404 ]] || { echo "Expected private introspection 404, got $code" >&2; exit 1; }
+# The private app may reach only the exact Hermes API endpoints, with its
+# exact frontend Origin and a bearer credential. The API validates the key.
+for path in '/hermes-api/v1/chat/completions' '/hermes-api/api/sessions' '/hermes-api/api/sessions/test-session/messages'; do
+  code=$(status -H 'Origin: https://attacker.example' "$base$path")
+  [[ "$code" == 403 ]] || { echo "Expected wrong-origin 403 for $path, got $code" >&2; exit 1; }
+  code=$(status -H 'Origin: https://ai.bchbenjamin.in' "$base$path")
+  [[ "$code" == 401 ]] || { echo "Expected missing-bearer 401 for $path, got $code" >&2; exit 1; }
+done
+code=$(status -X POST -H 'Origin: https://ai.bchbenjamin.in' -H 'Authorization: Bearer dummy' -H 'Content-Type: application/json' --data '{}' "$base/hermes-api/v1/chat/completions")
+[[ "$code" == 401 ]] || { echo "Expected Hermes API to reject an invalid bearer with 401, got $code" >&2; exit 1; }
+code=$(status "$base/hermes-api/v1/responses")
+[[ "$code" == 404 ]] || { echo "Expected unsupported Hermes route 404, got $code" >&2; exit 1; }
 code=$(status "$base/anything-not-allowlisted")
 [[ "$code" == 404 ]] || { echo "Expected unknown path 404, got $code" >&2; exit 1; }
 if ss -H -lnt '( sport = :18087 )' | awk '{print $4}' | grep -Ev '^127\.0\.0\.1:18087$' | grep -q .; then
   echo 'Origin proxy is listening outside loopback.' >&2
   exit 1
 fi
-echo 'Origin checks passed: metadata=200, MCP challenge=401, introspection=404, deny-by-default=404, loopback-only.'
+echo 'Origin checks passed: metadata=200, MCP challenge=401, app Hermes routes enforce exact Origin and the Hermes API rejects invalid bearer credentials, unsupported routes=404, loopback-only.'

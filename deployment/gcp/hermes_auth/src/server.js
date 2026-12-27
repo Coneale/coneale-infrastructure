@@ -24,7 +24,7 @@ import { availableParallelism, loadavg } from 'node:os';
 import { renderInteraction, loginBody, consentBody, escapeHtml } from './interaction-ui.js';
 import { createPgAdapter, getPool, audit } from './pg-adapter.js';
 import { authenticateOwner, recordOwnerLogin, requestId, setAuthDatabaseForTests } from './owner-auth.js';
-import { selectedConsentScopes, MCP_RESOURCE, OIDC_SCOPES, PUBLIC_SCOPES, PORTFOLIO_SCOPES, portfolioClients, resourceScopesFor, consentRequest, canIntrospect, supportedClientIdDocument, supportedChatGptCimdClient } from './policy.js';
+import { selectedConsentScopes, MCP_RESOURCE, OIDC_SCOPES, PUBLIC_SCOPES, PORTFOLIO_SCOPES, portfolioClients, conealeWebClients, resourceScopesFor, consentRequest, canIntrospect, supportedClientIdDocument, supportedChatGptCimdClient } from './policy.js';
 
 const REQUIRED = ['OIDC_ISSUER','OIDC_RESOURCE','OIDC_COOKIE_KEY','PAI_OAUTH_INTROSPECTION_ID','PAI_OAUTH_INTROSPECTION_SECRET','HERMES_AUTH_DATABASE_URL','HERMES_OWNER_USER_ID','HERMES_OWNER_EMAIL','HERMES_PASSWORD_HASH','HERMES_TOTP_SECRET'];
 for (const key of REQUIRED) if (!process.env[key]) throw new Error(`Missing required environment variable: ${key}`);
@@ -63,11 +63,12 @@ const introspectionClient = {
 };
 import { ACCESS_SECONDS, MAX_GRANT_SECONDS, DEFAULT_GRANT_SECONDS, DURATIONS, duration, listGrants, setGrantPolicy, sessionBinding } from './grant-control.js';
 const trustedPersistentClient = client => supportedChatGptCimdClient(client) || (testMode && client.clientId === 'oauth-test-client');
+const webClients=conealeWebClients(process.env),webAuthEnabled=webClients.length>0;
 const portfolio=portfolioClients(process.env),portfolioEnabled=portfolio.length>0,allScopes=portfolioEnabled?[...OIDC_SCOPES,...PORTFOLIO_SCOPES]:OIDC_SCOPES;
 const basePolicy = interactionPolicy.base();
 const provider = new Provider(issuer, {
   ...(testMode ? {} : { adapter: createPgAdapter(process.env.HERMES_AUTH_DATABASE_URL) }),
-  clients: [introspectionClient, ...portfolio, ...(testMode ? [{ client_id: 'oauth-test-client', client_name: 'OAuth test client', token_endpoint_auth_method: 'none', grant_types: ['authorization_code','refresh_token'], response_types: ['code'], redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'] }] : [])],
+  clients: [introspectionClient, ...webClients, ...portfolio, ...(testMode ? [{ client_id: 'oauth-test-client', client_name: 'OAuth test client', token_endpoint_auth_method: 'none', grant_types: ['authorization_code','refresh_token'], response_types: ['code'], redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'] }] : [])],
   clientAuthMethods: ['none','client_secret_basic','private_key_jwt'],
   clientDefaults: { token_endpoint_auth_method: 'none', grant_types: ['authorization_code','refresh_token'], response_types: ['code'] },
   jwks: keyset,
@@ -105,7 +106,7 @@ const provider = new Provider(issuer, {
     revocation: { enabled: true },
     resourceIndicators: {
       enabled: true,
-      defaultResource: async (_ctx, _client, oneOf) => oneOf?.length === 1 ? oneOf[0] : undefined,
+      defaultResource: async (_ctx, client, oneOf) => client.clientId === 'coneale-web' ? undefined : oneOf?.length === 1 ? oneOf[0] : undefined,
       getResourceServerInfo: async (_ctx, requestedResource, client) => {
         const scopes=resourceScopesFor(client.clientId,requestedResource,portfolioEnabled);
         if (!scopes || client.clientId === internalClientId) throw new errors.InvalidTarget('Unsupported resource');
@@ -126,7 +127,7 @@ const provider = new Provider(issuer, {
     client_id_metadata_document_supported: true,
     token_endpoint_auth_methods_supported: ['none','private_key_jwt','client_secret_basic'],
   },
-  extraTokenClaims: async (ctx) => ({ resource: ctx.oidc.entities?.ResourceServer?.audience || resource }),
+  extraTokenClaims: async (ctx) => { const audience=ctx.oidc.entities?.ResourceServer?.audience; return audience ? { resource: audience } : {}; },
 });
 
 async function invalidateApiIntrospectionCache() {
@@ -249,7 +250,7 @@ router.get('/auth/interaction/:uid', async (ctx) => {
     return loginPage(ctx,'',200,details.params.client_id);
   }
   if (details.prompt.name === 'consent') {
-    const policy=consentRequest(details.params,portfolioEnabled);
+    const policy=consentRequest(details.params,portfolioEnabled,webAuthEnabled);
     const requested=policy?.requested;
     if (!requested) { ctx.status = 400; ctx.body = 'Unsupported scope requested'; return; }
     const client = await provider.Client.find(details.params.client_id);
@@ -274,7 +275,7 @@ router.post('/auth/interaction/:uid/consent', async (ctx) => {
   const details = await provider.interactionDetails(ctx.req, ctx.res);
   if (details.uid !== ctx.params.uid || details.prompt.name !== 'consent' || !csrfMatches(ctx, ctx.request.body?.csrf)) { ctx.status=403; ctx.body='Invalid request'; return; }
   const ownerId = process.env.HERMES_OWNER_USER_ID;
-  const policy=consentRequest(details.params,portfolioEnabled);
+  const policy=consentRequest(details.params,portfolioEnabled,webAuthEnabled);
   const requested=policy?.requested;
   if (!requested || !ownerId || details.session?.accountId !== ownerId) { ctx.status=403; ctx.body='Owner approval required'; return; }
   try {
@@ -294,8 +295,8 @@ router.post('/auth/interaction/:uid/consent', async (ctx) => {
     // Fresh grant: a previously accepted or rejected permission must not leak
     // into the new selection. Retire only the replaced session grant.
     const grant = new provider.Grant({ accountId: ownerId, clientId });
-    const resourceScopes = allowed.filter(scope=>policy.scopes.includes(scope));
-    const resourceDenied = denied.filter(scope=>policy.scopes.includes(scope));
+    const resourceScopes = policy.oidcOnly ? [] : allowed.filter(scope=>policy.scopes.includes(scope));
+    const resourceDenied = policy.oidcOnly ? [] : denied.filter(scope=>policy.scopes.includes(scope));
     grant.addOIDCScope(allowed.join(' '));
     if (resourceScopes.length) grant.addResourceScope(policy.target,resourceScopes.join(' '));
     const oidcDenied=new Set(denied);
@@ -305,7 +306,7 @@ router.post('/auth/interaction/:uid/consent', async (ctx) => {
     const grantId = await grant.save();
     const saved = await provider.Grant.find(grantId);
     const effectiveOIDC=new Set((saved?.getOIDCScope()||'').split(' ').filter(Boolean));
-    const effectiveResource=new Set((saved?.getResourceScope(policy.target)||'').split(' ').filter(Boolean));
+    const effectiveResource=policy.oidcOnly ? new Set() : new Set((saved?.getResourceScope(policy.target)||'').split(' ').filter(Boolean));
     if (!saved || effectiveOIDC.size!==allowed.length || allowed.some(scope=>!effectiveOIDC.has(scope))
         || effectiveResource.size!==resourceScopes.length || resourceScopes.some(scope=>!effectiveResource.has(scope))) {
       throw new Error('Consent grant did not persist exactly the selected scopes');
@@ -563,7 +564,7 @@ async function overviewSections(){
   const warnings=(diag?.findings||[]).slice(0,8).map(f=>'<li>'+statusPill(f.category)+' '+escapeHtml(f.component+': '+f.detail)+'</li>').join('');
   const deploys=(deps?.deployments||[]).map(d=>'<li><span class="mono">'+escapeHtml(String(d.release||d.revision||d.task_id))+'</span> · '+statusPill(d.status)+' · '+escapeHtml(d.completed_at||d.created_at||'')+'</li>').join('');
   return metrics+'<div id="overview">'
-    +panel('Controller &amp; Beeper health',facts([['OAuth &amp; console revision','owner-controls-v9'],
+    +panel('Controller &amp; Beeper health',facts([['OAuth &amp; console revision','owner-controls-v10'],
       ['Control-plane API',result(4)?'Health endpoint responding':'Health probe unavailable'],
       ['MCP endpoint',result(5)?'Authentication challenge responding':'Authentication probe unavailable'],
       ['Telegram relay',sameBotRelay?.isReady()?'Approval polling responding':'Approval polling unavailable'],
@@ -779,7 +780,7 @@ async function settingsPage(ctx){
   const depRows=(depsData?.deployments||[]).map(d=>'<li><span class="mono">'+escapeHtml(String(d.release||d.revision||d.task_id))+'</span> · '+statusPill(d.status)+' · '+escapeHtml(d.completed_at||d.created_at||'')+'</li>').join('');
   const warnRows=(diagData?.findings||[]).slice(0,8).map(f=>'<li>'+statusPill(f.category)+' '+escapeHtml(f.component+': '+f.detail)+'</li>').join('');
   const body=ownerNavigation+'<section><h2>Coneale Gateway</h2><p>Manage the inference component without changing controller identity or execution settings.</p><a href="/pi/auth/settings/gateway">Open Gateway settings</a></section><div class="console-grid">'
-    +'<article class="console-card"><h2>Platform revision &amp; placement</h2><dl><dt>Auth &amp; Console</dt><dd>owner-controls-v9</dd><dt>Default placement</dt><dd>auto (prefers eligible pi5; falls back to compatible online workers without moving pinned tasks)</dd><dt>Control-plane DB</dt><dd class="mono">/var/lib/pai-api/control-plane.sqlite3</dd><dt>MCP registry</dt><dd class="mono">/var/lib/hermes-auth/coneale-mcp-registry.enc</dd><dt>Oracle / Pi backups</dt><dd class="mono">/var/backups/hermes-owner-controls* · /var/backups/coneale/</dd></dl></article>'
+    +'<article class="console-card"><h2>Platform revision &amp; placement</h2><dl><dt>Auth &amp; Console</dt><dd>owner-controls-v10</dd><dt>Default placement</dt><dd>auto (prefers eligible pi5; falls back to compatible online workers without moving pinned tasks)</dd><dt>Control-plane DB</dt><dd class="mono">/var/lib/pai-api/control-plane.sqlite3</dd><dt>MCP registry</dt><dd class="mono">/var/lib/hermes-auth/coneale-mcp-registry.enc</dd><dt>Oracle / Pi backups</dt><dd class="mono">/var/backups/hermes-owner-controls* · /var/backups/coneale/</dd></dl></article>'
     +'<article class="console-card"><h2>Deployment history</h2>'+(depRows?'<ul>'+depRows+'</ul>':'<p>No deployments recorded.</p>')+'</article>'
     +'<article class="console-card"><h2>Diagnostics &amp; worker enrollment</h2>'+(warnRows?'<ul>'+warnRows+'</ul>':'<p>No open warnings.</p>')+'<p>Linux enrollment: <span class="mono">deployment/install/provision-linux-worker.sh</span> · Windows: <span class="mono">deployment/install/enroll-windows-worker.ps1</span>.</p></article>'
     +'</div>';
@@ -1173,7 +1174,7 @@ metadataRouter.get('/.well-known/oauth-authorization-server/pi', (ctx) => {
     client_id_metadata_document_supported: true,
   };
 });
-metadataRouter.get('/health', (ctx) => { ctx.body = { status:'ok', revision:'owner-controls-v8',same_bot_relay:!!sameBotRelay,same_bot_polling:!!sameBotRelay?.isReady(),mcp_registry_ready:!!mcpRegistry&&!!registryBroker?.listening }; });
+metadataRouter.get('/health', (ctx) => { ctx.body = { status:'ok', revision:'owner-controls-v10',same_bot_relay:!!sameBotRelay,same_bot_polling:!!sameBotRelay?.isReady(),mcp_registry_ready:!!mcpRegistry&&!!registryBroker?.listening }; });
 app.use(async (ctx, next) => {
   await next();
   if (ctx.method === 'POST' && ctx.path === '/pi/token/revocation' && ctx.status < 400) {

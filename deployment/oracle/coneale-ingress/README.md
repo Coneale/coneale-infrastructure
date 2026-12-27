@@ -12,7 +12,7 @@ existing `/gateway/*` and portfolio routes can remain on GCP.
 Client -> Cloudflare route Worker (`/pi/*` and the two OAuth metadata paths)
        -> dedicated Oracle tunnel hostname
        -> loopback Nginx origin router :18087
-       -> OAuth :18083, MCP :8765, or Personal AI API :8000
+       -> OAuth :18083, MCP :8765, Personal AI API :8000, or native Hermes API :8642
 ```
 
 The Worker rejects all other paths and never retries requests. Nginx binds
@@ -72,7 +72,7 @@ sudo bash install-origin.sh
 The origin service is persistent and loopback-only. The connector is enabled
 only when the protected token file exists. Run `sudo bash verify-origin.sh`
 after each restart. The test checks metadata responses, the MCP 401 challenge,
-private introspection rejection, deny-by-default routing, and listener scope.
+private introspection rejection, exact-origin/bearer checks for the private app Hermes routes, deny-by-default routing, and listener scope.
 
 ## Rollback
 
