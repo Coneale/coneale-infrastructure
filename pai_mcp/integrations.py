@@ -28,6 +28,9 @@ _BEEPER_READ_TIMEOUT_TOOLS = _BEEPER_READ_TOOLS
 _BEEPER_SSH_TIMEOUT_SECONDS = 90
 _BEEPER_QUICK_TIMEOUT_SECONDS = 70
 
+_WRITE_GUIDANCE = ("Reauthorize the interactive client with owner-approved beeper:write, "
+                   "then verify send_message in list_integrations. Keep Tasks read-only.")
+
 BOX_PROBES = frozenset({"hostname", "uptime", "uname -m", "free -m"})
 
 
@@ -54,6 +57,7 @@ def available_integrations(scopes: set[str]) -> dict[str, Any]:
         if can_write:
             allowed.update(_BEEPER_WRITE_TOOLS)
         integrations.append({"name": "beeper", "configured": ready,
+                             "write_guidance": None if can_write else _WRITE_GUIDANCE,
                              "transport": "restricted-oracle-cli", "allowed_tools": sorted(allowed),
                              "status": "ready" if ready else "executor_not_installed"})
     return {"integrations": integrations}
@@ -113,7 +117,7 @@ def _call_beeper_cli(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         code = error.get("code") if isinstance(error, dict) else None
         message = error.get("message") if isinstance(error, dict) else None
         if code in {"invalid_argument", "forbidden", "unauthorized", "idempotency_conflict",
-                    "operation_uncertain", "timeout", "result_too_large"} and isinstance(message, str):
+                    "operation_uncertain", "cancelled", "timeout", "beeper_operation_failed", "invalid_cli_response", "result_too_large"} and isinstance(message, str):
             raise RequestError(code, message)
         raise RuntimeError("Oracle Beeper CLI request failed")
     return response["result"]
@@ -140,9 +144,7 @@ async def call_readonly(name: str, tool: str, arguments: dict[str, Any], scopes:
 async def call_beeper_write(tool: str, arguments: dict[str, Any], scopes: set[str]) -> dict[str, Any]:
     """Invoke a bounded Beeper write tool only for an owner-granted write scope."""
     if "beeper:write" not in scopes:
-        raise PermissionError("Beeper write scope required")
-    if tool not in _BEEPER_WRITE_TOOLS:
-        raise PermissionError("Tool is not on the Beeper write allowlist")
+        raise PermissionError(_WRITE_GUIDANCE)
     if tool not in _BEEPER_WRITE_TOOLS:
         raise PermissionError("Tool is not on the Beeper write allowlist")
     result = await asyncio.to_thread(_call_beeper_cli, tool, arguments)

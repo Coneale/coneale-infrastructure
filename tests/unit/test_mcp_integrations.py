@@ -27,6 +27,7 @@ def test_oracle_beeper_is_opt_in_and_has_separate_read_write_scopes(monkeypatch)
     monkeypatch.setattr(integrations, "_beeper_executor_ready", lambda: False)
     assert available_integrations({"beeper:read"}) == {"integrations": [{
         "name": "beeper", "configured": False, "transport": "restricted-oracle-cli",
+        "write_guidance": integrations._WRITE_GUIDANCE,
         "allowed_tools": sorted(integrations._BEEPER_READ_TOOLS), "status": "executor_not_installed",
     }]}
     write_tools = set(available_integrations({"beeper:read", "beeper:write"})["integrations"][0]["allowed_tools"])
@@ -83,3 +84,36 @@ def test_cli_read_rejects_shell_or_unknown_tool_before_ssh(monkeypatch):
         integrations._call_beeper_cli("shell", {"command": "id"})
     with pytest.raises(ValueError):
         integrations._call_beeper_cli("search_chats", {"query": "x", "command": "id"})
+
+
+@pytest.mark.parametrize("parent", [None, "parent"])
+def test_interactive_send_and_reply(monkeypatch, tmp_path, parent):
+    from integrations.beeper import cli_executor as executor
+    calls = []
+    monkeypatch.setattr(integrations, "_call_beeper_cli", executor.execute)
+    monkeypatch.setattr(executor, "IDEMPOTENCY_DB", tmp_path / "state" / "ops.db")
+    monkeypatch.setattr(executor, "_run", lambda argv, **kw: calls.append(argv) or b'{"messageID":"ok"}')
+    args = dict(chat_id="group", text="fixture", reply_to=parent, request_id=str(uuid.uuid4()))
+
+    def invoke(scopes):
+        return asyncio.run(call_beeper_write("send_message", args, scopes))["result"]
+
+    with pytest.raises(PermissionError, match="beeper:write"):
+        invoke({"beeper:read", "integrations:write"})
+    assert not calls
+    assert invoke({"beeper:write"})["message_id"] == "ok"
+    assert invoke({"beeper:write"})["duplicate_request"]
+    assert len(calls) == 1 and ("--reply-to=parent" in calls[0]) == bool(parent)
+
+    args["request_id"] = str(uuid.uuid4())
+
+    def fail(*a, **kw):
+        calls.append(None)
+        raise executor.RequestError("timeout", "Timed out")
+
+    monkeypatch.setattr(executor, "_run", fail)
+    for code in ("timeout", "operation_uncertain"):
+        with pytest.raises(executor.RequestError) as err:
+            invoke({"beeper:write"})
+        assert err.value.code == code
+    assert len(calls) == 2

@@ -171,3 +171,73 @@ def test_idempotency_record_does_not_store_message_body(monkeypatch, tmp_path):
     args["text"] = "different body"
     with pytest.raises(m.RequestError, match="different content"):
         m._begin_idempotent("send_message", args)
+
+
+@pytest.mark.parametrize("kind", ["contacts", "chats"])
+def test_bounded_fallback(monkeypatch, kind):
+    calls = []
+    row = {"id": "a", "name": "Test group two"}
+
+    def run(argv, timeout, **kwargs):
+        calls.append(argv)
+        if argv[1] == "search":
+            assert timeout <= 6
+            raise m.RequestError("timeout", "fixture")
+        if "--help" in argv:
+            return b"  --cursor string"
+        assert "--read-only" in argv
+        rows = [row, {"id": "z", "name": "unrelated"}]
+        if "--cursor=opaque" in argv:
+            rows.append({"id": "b", "name": "TEST   group"})
+        return json.dumps({"data": rows, "nextCursor": "opaque"}).encode()
+
+    monkeypatch.setattr(m, "_run", run)
+    result = m.execute("search_" + kind, {"query": "Test group", "limit": 1})
+    assert result["partial"] and result["ambiguous"] and result["exact_count"] == 1
+    assert result["match_count"] == 2 and result["result"]["data"][0]["id"] == "b"
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), m.RequestError("unauthorized", "denied")])
+def test_search_does_not_retry_cancel_or_denial(monkeypatch, error):
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(args)
+        raise error
+
+    monkeypatch.setattr(m, "_run", fail)
+    with pytest.raises(type(error)):
+        m.execute("search_chats", {"query": "fixture"})
+    assert len(calls) == 1
+
+
+def test_inline_transfer_boundaries(monkeypatch):
+    args = dict(filename="test.bin", chat_id="fixture", request_id=str(uuid.uuid4()))
+    raw = b"x" * m.MAX_FILE
+    m.command("upload_file", dict(args, content_base64=base64.b64encode(raw).decode()))
+    with pytest.raises(m.RequestError, match="6 MiB"):
+        m.command("upload_file", dict(args, content_base64=base64.b64encode(raw + b"x").decode()))
+    monkeypatch.setattr(m, "_run", lambda *a, **kw: raw)
+    download = {"url": "mxc://beeper/fixture"}
+    assert m.execute("download_attachment", download)["byte_length"] == m.MAX_FILE
+    raw = b"x" * (m.MAX_RESULT * 3 // 4)
+    with pytest.raises(m.RequestError, match="9 MiB"):
+        m.execute("download_attachment", download)
+
+
+def test_no_invented_chat_cursor(monkeypatch):
+    rows = [{"id": str(i), "title": "fixture", "sortKey": str(i)} for i in range(100)]
+    responses = iter([b'{"data":[]}', json.dumps({"data": rows}).encode()])
+    monkeypatch.setattr(m, "_run", lambda *a, **kw: next(responses))
+    result = m.execute("search_chats", {"query": "missing"})
+    assert result["partial_reason"] == "pagination_unavailable"
+    assert not result["result"]["data"]
+
+
+def test_interrupted_cli_stops_search(monkeypatch):
+    monkeypatch.setattr(m, "_cli_path", lambda: "/fixture")
+    monkeypatch.setattr(m.subprocess, "run", lambda *a, **kw: m.subprocess.CompletedProcess([], 130))
+    with pytest.raises(m.RequestError) as error:
+        m.execute("search_chats", {"query": "fixture"})
+    assert error.value.code == "cancelled"

@@ -349,9 +349,13 @@ def _run(argv: list[str], timeout: int = 60, *, binary: bool = False) -> bytes:
     except OSError:
         raise RequestError("cli_unavailable", "The installed Beeper CLI could not be started") from None
     if result.returncode:
+        if result.returncode < 0 or result.returncode in {130, 143}:
+            raise RequestError("cancelled", "Beeper command interrupted")
         diagnostic = (result.stderr or b"").lower()
         code = "unauthorized" if b"401" in diagnostic or b"unauthorized" in diagnostic else (
             "forbidden" if b"403" in diagnostic or b"forbidden" in diagnostic else "beeper_operation_failed")
+        if code == "beeper_operation_failed" and (result.returncode == 124 or b"deadline exceeded" in diagnostic or b"timed out" in diagnostic):
+            code = "timeout"
         raise RequestError(code, "Beeper CLI operation failed; check target authorization and service health")
     if binary:
         if len(result.stdout) > MAX_RESULT:
@@ -360,13 +364,115 @@ def _run(argv: list[str], timeout: int = 60, *, binary: bool = False) -> bytes:
     return json.dumps(_parse_json_result(result.stdout), ensure_ascii=False, separators=(",", ":")).encode()
 
 
+def _search(tool: str, args: dict[str, Any], argv: list[str]) -> dict[str, Any]:
+    kind = argv[0]
+    query = " ".join(args["query"].casefold().split())
+    limit = _limit(args.get("limit"))
+    deadline = time.monotonic() + 24
+    matches = {}
+    seen = set()
+    reason = None
+    source = "search"
+    cursor = None
+    cursor_flag = None
+
+    def fetch(cmd, seconds):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RequestError("timeout", "Search budget exhausted")
+        cmd[cmd.index(f"--timeout={READ_TIMEOUT_SECONDS}s")] = f"--timeout={seconds}s"
+        return json.loads(_run(cmd, timeout=min(seconds + 1, remaining)))
+
+    for page in range(5):
+        try:
+            if page == 0:
+                payload = fetch(argv, 5)
+            else:
+                options = {"limit": 100}
+                if kind == "contacts":
+                    options["query"] = args["query"]
+                cmd = command("list_" + kind, options)
+                if cursor:
+                    if not cursor_flag:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            reason = "timeout"
+                            break
+                        help_text = _run([kind, "list", "--help"], timeout=min(2, remaining), binary=True)
+                        if not re.search(rb"(?<!\S)--cursor(?:[ =\n]|$)", help_text):
+                            reason = "pagination_unavailable"
+                            break
+                        cursor_flag = "--cursor="
+                    cmd.insert(cmd.index("--") if "--" in cmd else len(cmd),
+                               cursor_flag + _string(cursor, "cursor"))
+                payload = fetch(cmd, 4)
+        except RequestError as exc:
+            if exc.code not in {"timeout", "beeper_operation_failed", "result_too_large"}:
+                raise
+            if page == 0:
+                source = "list"
+                continue
+            if not matches:
+                raise
+            reason = exc.code
+            break
+
+        rows = payload.get("data", payload.get(kind, payload.get("items")))
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise RequestError("invalid_cli_response", "Expected a Beeper result list")
+        for row in rows:
+            fields = ("title", "name", "displayName", "username", "phoneNumber", "email",
+                      "id", "chatID", "userID", "contactID")
+            labels = {" ".join(v.casefold().split()) for k in fields
+                      if isinstance(v := row.get(k), str)}
+            if page and not any(query in label for label in labels):
+                continue
+            identity = row.get("id") or row.get("chatID" if kind == "chats" else "userID") or row.get("contactID")
+            key = (str(row.get("accountID", "")), str(identity) if identity else json.dumps(row, sort_keys=True))
+            exact = query in labels
+            if key not in matches or exact:
+                matches[key] = (exact, row)
+        if not page and not rows:
+            source = "list"
+            continue
+        cursor = payload.get("nextCursor") or payload.get("next_cursor")
+        if not page:
+            if cursor or len(rows) >= limit or payload.get("hasMore"):
+                reason = "search_limit"
+            break
+        if not cursor:
+            if payload.get("hasMore", len(rows) >= 100):
+                reason = "pagination_unavailable"
+            break
+        if not isinstance(cursor, str) or cursor in seen:
+            reason = "invalid_or_repeated_cursor"
+            break
+        seen.add(cursor)
+    else:
+        reason = "page_limit"
+
+    ordered = sorted(matches.values(), key=lambda pair: not pair[0])
+    exact_count = sum(exact for exact, _ in ordered)
+    if len(ordered) > limit:
+        reason = reason or "result_limit"
+    return {"tool": tool, "result": {"data": [row for _, row in ordered[:limit]]},
+            "source": source, "partial": bool(reason), "partial_reason": reason,
+            "exact_count": exact_count, "match_count": len(ordered),
+            "ambiguous": len(ordered) > 1}
+
+
 def execute(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(args, dict):
         raise RequestError("invalid_argument", "arguments must be an object")
     argv = command(tool, args)
+    if tool in {"search_chats", "search_contacts"}:
+        return _search(tool, args, argv)
     read_timeout = READ_TIMEOUT_SECONDS + 5 if tool in READ_TOOLS else 60
     if tool == "download_attachment":
         raw = _run(argv, timeout=read_timeout, binary=True)
+        # Base64 expands every three bytes to four, before the JSON envelope.
+        if 4 * ((len(raw) + 2) // 3) + 128 > MAX_RESULT:
+            raise RequestError("result_too_large", "Encoded attachment exceeds the 9 MiB result limit")
         return {"mime_type": "application/octet-stream", "byte_length": len(raw),
                 "content_base64": base64.b64encode(raw).decode("ascii")}
     if tool in WRITE_TOOLS:
