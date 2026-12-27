@@ -23,8 +23,9 @@ export async function handle(request,env={},upstreamFetch=fetch){
    return canonicalControlPlane(new Request(canonical,request),upstreamFetch);
  }
  if(url.search||!((request.method==='GET'||request.method==='HEAD')&&GET.has(url.pathname)||request.method==='POST'&&POST.has(url.pathname)))return unavailable();
- if(env.GATEWAY_ENABLED!=='true')return unavailable(503);
+ if(env.GATEWAY_ENABLED!=='true'||!env.INFERENCE_ORIGIN_KEY)return unavailable(503);
  const headers=new Headers(request.headers);headers.delete('cookie');headers.delete('host');
+ headers.set('X-Coneale-Inference-Origin',env.INFERENCE_ORIGIN_KEY);
  // No arbitrary origin or caller-supplied forwarding destination.
  try{
    const response=await upstreamFetch(new Request(ORIGIN+'/gateway-api'+url.pathname,{

@@ -1,0 +1,14 @@
+[Unit]
+Description=Coneale Inference transport for Oracle Hermes
+Requires=tailscaled.service
+After=tailscaled.service
+
+[Socket]
+ListenStream=100.112.89.6:18102
+BindToDevice=tailscale0
+FreeBind=yes
+IPAddressDeny=any
+IPAddressAllow=100.124.153.66/32
+
+[Install]
+WantedBy=sockets.target

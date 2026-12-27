@@ -9,12 +9,14 @@ test('main product root enters the existing authenticated console',async()=>{
 });
 test('gateway remains gated before approved deployment',async()=>{
  assert.equal((await handle(new Request(app+'/codex/v1/models'))).status,503);
+ assert.equal((await handle(new Request(app+'/codex/v1/models'),{GATEWAY_ENABLED:'true'})).status,503);
 });
 test('inference preserves path/auth/stream and excludes console cookies and native admin',async()=>{
  let calls=0;
- const response=await handle(new Request(app+'/codex/v1/responses',{method:'POST',headers:{authorization:'Bearer fixture',cookie:'private=1','content-type':'application/json'},body:'{"model":"ai-gateway"}'}),{GATEWAY_ENABLED:'true'},async req=>{
+ const response=await handle(new Request(app+'/codex/v1/responses',{method:'POST',headers:{authorization:'Bearer fixture',cookie:'private=1','x-coneale-inference-origin':'caller-header','content-type':'application/json'},body:'{"model":"ai-gateway"}'}),{GATEWAY_ENABLED:'true',INFERENCE_ORIGIN_KEY:'origin-fixture'},async req=>{
    calls++;assert.equal(req.url,'https://coneale-origin.bchbenjamin.in/gateway-api/codex/v1/responses');
-   assert.equal(req.headers.get('authorization'),'Bearer fixture');assert.equal(req.headers.get('cookie'),null);
+   assert.equal(req.headers.get('authorization'),'Bearer fixture');
+   assert.equal(req.headers.get('x-coneale-inference-origin'),'origin-fixture');assert.equal(req.headers.get('cookie'),null);
    assert.equal(req.cache,'no-store');
    assert.equal(await req.text(),'{"model":"ai-gateway"}');
    return new Response('data: fixture\n\n',{headers:{'content-type':'text/event-stream','set-cookie':'upstream=1'}});

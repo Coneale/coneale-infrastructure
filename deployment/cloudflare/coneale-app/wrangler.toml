@@ -5,8 +5,8 @@ workers_dev = false
 preview_urls = false
 
 [vars]
-# Enable only after signed release, data migration and actual client acceptance.
-GATEWAY_ENABLED = "false"
+# The Oracle origin also requires the INFERENCE_ORIGIN_KEY secret binding.
+GATEWAY_ENABLED = "true"
 
 [[routes]]
 pattern = "ai.bchbenjamin.in/*"

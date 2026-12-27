@@ -1,0 +1,16 @@
+[Unit]
+Description=Forward Oracle Hermes requests to loopback Inference
+After=coneale-inference.service
+Requires=coneale-inference.service
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=48 127.0.0.1:18082
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+MemoryMax=32M
+TasksMax=16

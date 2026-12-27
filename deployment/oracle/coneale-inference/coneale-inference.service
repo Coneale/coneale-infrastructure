@@ -1,0 +1,48 @@
+[Unit]
+Description=Coneale Inference
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+User=coneale-inference
+Group=coneale-inference
+WorkingDirectory=/opt/coneale-inference/current
+EnvironmentFile=/etc/coneale-inference/inference.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=DATA_DIR=/var/lib/coneale-inference
+Environment=BOX_WORKER_ENABLED=false
+Environment=LITELLM_LOCAL_MODEL_COST_MAP=true
+ExecStartPre=/opt/coneale-inference/current/venv/bin/python /opt/coneale-inference/current/preflight.py
+ExecStart=/opt/coneale-inference/current/venv/bin/python /opt/coneale-inference/current/serve.py
+StateDirectory=coneale-inference
+StateDirectoryMode=0700
+ExecStartPost=/usr/bin/bash -c 'until /usr/bin/curl --fail --silent --max-time 2 http://127.0.0.1:18082/health > /dev/null; do sleep 2; done'
+Restart=on-failure
+RestartSec=8s
+TimeoutStartSec=240s
+TimeoutStopSec=35s
+CPUQuota=100%
+MemoryHigh=300M
+MemoryMax=440M
+TasksMax=64
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+StandardOutput=null
+StandardError=null
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
+
+[Install]
+WantedBy=multi-user.target

@@ -1,6 +1,8 @@
 # Oracle Gateway production deployment
 
-Verified on 27 December 2026. The Gateway control plane is live on Oracle Hermes. The signed native Inference candidate is staged on Oracle Tasks and remains offline for production traffic.
+Initial cutover on 27 December 2026. See [Oracle Inference production deployment](oracle-inference-production.md) for the later Inference activation.
+
+At the initial cutover, the Gateway control plane went live on Oracle Hermes and the native Inference candidate was staged on Oracle Tasks.
 
 | Component | Process and listener | Deployment and state |
 | --- | --- | --- |
