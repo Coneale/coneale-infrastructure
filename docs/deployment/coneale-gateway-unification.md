@@ -14,13 +14,22 @@ It does not describe a completed production migration.
 | Existing `/codex`, `/claude`, supported `/v1` endpoints | Separate compatibility service on Oracle | Scoped API-key inference, streamed without buffering/replay |
 | Existing relay-gcp issuer and MCP resource | Existing Oracle control plane | Preserve OAuth grants, resource identifiers and connector URLs |
 
-Gateway is a product component, not an additional control plane. `services/gateway`
-is a pinned Git submodule of `bchbenjamin/ai-agent`, preserving authorship, notices,
-release history and the existing trusted Sigstore workflow identity. Use
+Gateway is a product component within the existing control plane. `services/gateway`
+is a pinned Git submodule of `Coneale/ai-agent`, preserving authorship, notices and
+release history. New packages must verify against the Coneale organization workflow identity. Use
 `git submodule update --init services/gateway` after checkout. A private cross-repo
 checkout needs its own authorized read identity; the default CI repository token
 must not be assumed to have access. Do not put credentials in `.gitmodules`.
 Update the pin only after reviewing and testing the selected component revision.
+
+The landing site currently uses Cloudflare Worker static assets. Its source is under
+`apps/coneale-showcase` and includes Pages-compatible response headers. The
+`coneale-app` Worker source still forwards the owner console to Oracle's Koa HTML
+handlers, including Gateway Settings. Completing the Pages migration requires
+moving those browser surfaces to static assets with authenticated same-origin API
+handlers, preserving their CSRF and callback contracts. The standalone Gateway
+dashboard build is available for fixtures but must not take over the app root or
+replace the integrated Settings surface.
 
 Runtime isolation remains mandatory: native GoModel and its compatibility adapter
 keep their own service identity, systemd units/slice, `/etc/gomodel` credentials and

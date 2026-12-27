@@ -29,7 +29,7 @@ export async function handle(request,env={},upstreamFetch=fetch){
  try{
    const response=await upstreamFetch(new Request(ORIGIN+'/gateway-api'+url.pathname,{
      method:request.method,headers,body:['GET','HEAD'].includes(request.method)?undefined:request.body,
-     redirect:'manual',signal:request.signal,duplex:'half',
+     cache:'no-store',redirect:'manual',signal:request.signal,duplex:'half',
    }));
    const out=new Headers(response.headers);out.delete('set-cookie');out.set('cache-control','no-store');
    return new Response(response.body,{status:response.status,headers:out});
