@@ -1,17 +1,39 @@
 // Dedicated Coneale admin ingress. No OAuth issuer, introspection or MCP proxy.
-const ORIGIN='https://coneale.bchbenjamin.in';
+const LEGACY_ORIGIN='https://coneale.bchbenjamin.in';
+const APP_ORIGIN='https://ai.bchbenjamin.in';
 // Call the Oracle tunnel origin directly. Routing this Worker back through the
 // public relay re-enters the relay's path Worker and can fail with Cloudflare
 // error 1033 instead of reaching the admin application.
 const UPSTREAM='https://coneale-origin.bchbenjamin.in';
-const ALLOWED_REDIRECT_ORIGINS=new Set([UPSTREAM,'https://relay-gcp.bchbenjamin.in']);
-const GET=new Set(['/pi/auth/sessions','/pi/auth/connections']);
-const POST=new Set(['/pi/auth/sessions/login','/pi/auth/sessions/change','/pi/auth/sessions/logout','/pi/auth/connections']);
+const ALLOWED_REDIRECT_ORIGINS=new Set([UPSTREAM,'https://relay-gcp.bchbenjamin.in',LEGACY_ORIGIN,APP_ORIGIN]);
+const GATEWAY_SECTIONS=['overview','providers','models','routes','keys','usage','failures','health','releases'];
+const GET=new Set(GATEWAY_SECTIONS.map(s=>'/pi/auth/settings/gateway/'+s));
+for(const p of [
+  '/pi/auth/sessions','/pi/auth/connections','/pi/auth/connections/oauth/callback',
+  '/pi/auth/overview','/pi/auth/nodes','/pi/auth/cloud','/pi/auth/tasks',
+  '/pi/auth/workflows','/pi/auth/browser','/pi/auth/gateway','/pi/auth/settings','/pi/auth/settings/gateway',
+  '/pi/auth/skills','/pi/auth/approvals',
+])GET.add(p);
+const POST=new Set([
+  '/pi/auth/nodes',
+  '/pi/auth/settings/gateway','/pi/auth/sessions/login','/pi/auth/sessions/change','/pi/auth/sessions/logout',
+  '/pi/auth/connections','/pi/auth/cloud','/pi/auth/tasks','/pi/auth/workflows','/pi/auth/browser',
+  '/pi/auth/approvals/login','/pi/auth/approvals/logout',
+]);
+const SAFE_PATH_QUERIES={
+  '/pi/auth/tasks': new Set(['task_id','status']),
+  '/pi/auth/nodes': new Set(['target_node','required_capabilities','required_tools','require_browser','require_desktop']),
+  '/pi/auth/connections': new Set(['view','prefill']),
+};
 const COOKIES=new Set(['__Host-hermes-grant-admin','__Host-hermes-grant-admin.sig','__Host-hermes-owner-csrf','__Host-hermes-owner-csrf.sig']);
 function error(status){return new Response('Request unavailable',{status,headers:{'cache-control':'no-store','content-type':'text/plain;charset=utf-8'}});}
-export async function handle(request,upstreamFetch=fetch){
+export async function handle(request,upstreamFetch=fetch,ORIGIN=LEGACY_ORIGIN){
+  if(![LEGACY_ORIGIN,APP_ORIGIN].includes(ORIGIN))return error(404);
   const url=new URL(request.url);
   if(url.origin!==ORIGIN)return error(404);
+  if(request.method==='GET'&&!url.search&&['/pi/auth','/pi/auth/','/pi/auth/login'].includes(url.pathname)){
+    return new Response(null,{status:303,headers:{location:'/pi/auth/sessions','cache-control':'no-store','referrer-policy':'no-referrer'}});
+  }
   if(/^\/pi\/auth\/connections\/callback\/coneale-admin-[a-z][a-z0-9-]{1,31}$/.test(url.pathname)){
     if(request.method!=='GET'||url.search.length>8192)return error(400);
     const params=url.searchParams;
@@ -23,10 +45,15 @@ export async function handle(request,upstreamFetch=fetch){
   }
   if(url.search){
     const tracking=new Set(['utm_source','utm_medium','utm_campaign','utm_term','utm_content','utm_id']);
-    if(request.method!=='GET'||(url.pathname!=='/'&&!GET.has(url.pathname))||![...url.searchParams.keys()].every(key=>tracking.has(key)))return error(404);
-    return new Response(null,{status:303,headers:{location:url.pathname,'cache-control':'no-store','referrer-policy':'no-referrer'}});
+    const allowedParams=SAFE_PATH_QUERIES[url.pathname];
+    const keys=[...url.searchParams.keys()];
+    const allTracking=keys.every(key=>tracking.has(key));
+    const allAllowed=Boolean(allowedParams&&keys.every(key=>allowedParams.has(key)));
+    if(request.method!=='GET'||(!allTracking&&!allAllowed))return error(404);
+    if(allTracking&&(url.pathname==='/'||GET.has(url.pathname))){
+      return new Response(null,{status:303,headers:{location:url.pathname,'cache-control':'no-store','referrer-policy':'no-referrer'}});
+    }
   }
-  if(url.pathname==='/'&&request.method==='GET')return new Response(null,{status:303,headers:{location:'/pi/auth/connections','cache-control':'no-store'}});
   const isGet=request.method==='GET'&&GET.has(url.pathname);
   const isPost=request.method==='POST'&&POST.has(url.pathname);
   if(!isGet&&!isPost)return error(404);
@@ -45,14 +72,16 @@ export async function handle(request,upstreamFetch=fetch){
     operation=fields.getAll('operation').length===1?fields.get('operation'):null;
     headers.set('origin',ORIGIN);headers.set('content-type',request.headers.get('content-type'));
   }
-  const response=await upstreamFetch(UPSTREAM+url.pathname,{method:request.method,headers,body,redirect:'manual'});
+  const forwardSearch=(url.pathname==='/pi/auth/connections/oauth/callback'||Boolean(SAFE_PATH_QUERIES[url.pathname]))?url.search:'';
+  const upstreamUrl=UPSTREAM+url.pathname+forwardSearch;
+  const response=await upstreamFetch(upstreamUrl,{method:request.method,headers,body,redirect:'manual'});
   const out=new Headers();
   for(const key of ['content-type','content-security-policy','x-content-type-options','x-frame-options','referrer-policy'])if(response.headers.has(key))out.set(key,response.headers.get(key));
   out.set('cache-control','no-store');out.set('x-frame-options','DENY');out.set('referrer-policy','same-origin');
   const location=response.headers.get('location');
   if(location){
     const target=new URL(location,UPSTREAM);
-    if(isPost&&url.pathname==='/pi/auth/connections'&&operation==='native-create'&&response.status===303&&response.headers.get('X-Coneale-Provider-Authorization')==='1'){
+    if(isPost&&url.pathname==='/pi/auth/connections'&&(operation==='native-create'||operation==='oauth-start')&&response.status===303&&response.headers.get('X-Coneale-Provider-Authorization')==='1'){
       if(target.protocol!=='https:'||target.username||target.password||target.port||!target.hostname.includes('.')||target.hash||target.href.length>8192)return error(502);
       out.set('location',target.href);out.set('referrer-policy','no-referrer');
     }else{
@@ -68,4 +97,15 @@ export async function handle(request,upstreamFetch=fetch){
   }
   return new Response(response.body,{status:response.status,headers:out});
 }
-export default {fetch:request=>handle(request)};
+export default {
+  async fetch(request,env) {
+    const path=new URL(request.url).pathname;
+    if(path==='/pi/auth'||path.startsWith('/pi/auth/')){
+      // Keep already-registered provider callbacks alive during the transition.
+      if(path==='/pi/auth/connections/oauth/callback'||/^\/pi\/auth\/connections\/callback\/coneale-admin-[a-z][a-z0-9-]{1,31}$/.test(path))return handle(request);
+      if(request.method==='GET')return new Response(null,{status:303,headers:{location:APP_ORIGIN+path+new URL(request.url).search,'cache-control':'no-store'}});
+      return error(410);
+    }
+    return env.ASSETS.fetch(request);
+  }
+};

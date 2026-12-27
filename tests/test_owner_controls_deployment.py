@@ -25,6 +25,8 @@ def test_owner_controls_release_copies_oauth_introspection_source_and_backs_it_u
     source = ROOT / "personal-ai-api/auth/oauth_introspection.py"
     assert source.is_file()
     assert "personal-ai-api/auth/oauth_introspection.py" in installer.split("api_files=(", 1)[1].split("\n)", 1)[0]
+    assert "personal-ai-api/routes/auth.py" in installer.split("api_files=(", 1)[1].split("\n)", 1)[0]
+    assert "pg-adapter.js" in installer.split("auth_files=(", 1)[1].split(")", 1)[0]
     assert 'for f in "${api_files[@]}"; do paths+=("$api/$f"); done' in installer
     assert "timeout=5.0" in source.read_text()
 
@@ -328,3 +330,54 @@ def test_custom_registry_release_preserves_distinct_credentials_and_readiness():
     assert "mcp_registry_ready" in installer
     assert "Registry encryption key missing" in installer
     assert "secrets.token_hex(32)" in installer
+
+
+def test_owner_controls_manifest_includes_cloud_browser_app_and_mcp_oauth():
+    installer = (ROOT / "deployment/oracle/update-owner-controls.sh").read_text()
+    api_block = installer.split("api_files=(", 1)[1].split("\n)", 1)[0]
+    auth_block = installer.split("auth_files=(", 1)[1].split(")", 1)[0]
+    for path in (
+        "control-plane/cloud/__init__.py",
+        "control-plane/cloud/registry.py",
+        "personal-ai-api/server/app.py",
+        "personal-ai-api/routes/cloud.py",
+        "personal-ai-api/routes/browser.py",
+    ):
+        assert path in api_block, f"missing from api_files: {path}"
+        assert (ROOT / path).is_file()
+    assert "mcp-oauth.js" in auth_block
+    assert (ROOT / "deployment/gcp/hermes_auth/src/mcp-oauth.js").is_file()
+    assert "PAI_CONSOLE_TOKEN_FILE" in installer
+    assert "console-api-token" in installer
+    assert 'set(data.get("scopes",[]))!={"tasks:approve"}' in installer
+
+
+def test_owner_controls_avoids_runuser_for_pai_api_and_provisions_central_cloud_dir():
+    installer = (ROOT / "deployment/oracle/update-owner-controls.sh").read_text()
+    assert "runuser -u pai-api" not in installer
+    assert "run_db_cli()" in installer
+    assert "setpriv --reuid=" in installer
+    assert 'systemctl stop personal-ai-api.service' in installer
+    assert "install -d -o root -g pai-api -m 0750 /etc/personal-ai/cloud" in installer
+
+
+def test_admin_console_exposes_all_ten_sections_and_diagnostics():
+    server_js = (ROOT / "deployment/gcp/hermes_auth/src/server.js").read_text()
+    for route in (
+        "'/auth/overview'",
+        "'/auth/nodes'",
+        "'/auth/cloud'",
+        "'/auth/tasks'",
+        "'/auth/workflows'",
+        "'/auth/skills'",
+        "'/auth/gateway'",
+        "'/auth/settings'",
+        "'/auth/browser'",
+        "'/auth/sessions'",
+    ):
+        assert route in server_js
+    assert "/v1/nodes/placement-preview" in server_js
+    assert "/v1/workflows/schedules" in server_js
+    assert "/beeper/health" in server_js
+    assert "/v1/diagnostics" in server_js
+    assert "/v1/audit" in server_js

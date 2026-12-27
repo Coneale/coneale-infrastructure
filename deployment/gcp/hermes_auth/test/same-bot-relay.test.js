@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createHmac } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -53,6 +54,28 @@ test('owner callback is acknowledged immediately, recorded once, and edits origi
   await relay.decision(query);assert.equal(resolutionCount,1,'replayed buttons cannot repeat approval');
   const saved=JSON.parse(await readFile(join(dir,'state.json'),'utf8'));
   assert.equal(saved.records[0][1].status,'completed');
+ }finally{await rm(dir,{recursive:true,force:true});}
+});
+
+test('advanceOutcomes stops polling tasks whose terminal status has already been displayed',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-approval-terminal-'));
+ try{
+  const task=newTask();let status='approval_required',statusCalls=0;
+  const bridge={token:key,botToken:bot,chatId:owner,origin:'https://example.test',pending:async()=>status==='approval_required'?[task]:[],
+   resolve:async(id)=>{status='queued';return {task_id:id,approved:true,status};},
+   status:async()=>{statusCalls++;return {task_id:task.task_id,status,operation:task.operation,exit_code:0};}};
+  const fetcher=async(url)=>{const method=url.split('/').at(-1);
+   const result=method==='getMe'?{id:botId,is_bot:true}:method==='getWebhookInfo'?{url:''}:method==='getChat'?{id:123,type:'private'}:method==='sendMessage'?{message_id:7,chat:{id:123}}:true;
+   return {status:200,ok:true,json:async()=>({ok:true,result})};};
+  const relay=new SameBotRelay({bridge,stateFile:join(dir,'state.json'),fetcher});await relay.init();await relay.poll({timeout:0});await relay.notify();
+  assert.equal(statusCalls,1);
+  await relay.decision(callback(task));
+  status='completed';
+  await relay.notify();
+  assert.equal(statusCalls,2);
+  await relay.notify();
+  await relay.notify();
+  assert.equal(statusCalls,2,'terminal displayed tasks must not be polled repeatedly');
  }finally{await rm(dir,{recursive:true,force:true});}
 });
 
@@ -246,4 +269,45 @@ test('ambiguous Telegram delivery logs only a sanitized transport category and n
   assert.match(logged,/"failure_category":"transport_etimedout"/);
   assert.doesNotMatch(logged,/raw body|sensitive message text|credential|existing-primary-bot-token/);
  }finally{console.warn=original;await rm(dir,{recursive:true,force:true});}
+});
+
+test('prunes expired and completed entries when sent map reaches 200 capacity',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-approval-capacity-'));
+ const freshTask=newTask();
+ const stateRecords=[];
+ for(let i=0;i<200;i++){
+  stateRecords.push([
+   'task_'+String(i).padStart(24,'0'),
+   {messageId:i+1,digest:'d'+i,expiresAt:100,version:2,status:'completed',displayedStatus:'completed'}
+  ]);
+ }
+ await writeFile(join(dir,'state.json'),JSON.stringify({
+  keyTag:createHmac('sha256',key).update('same-bot-state-v2').digest('hex'),
+  records:stateRecords
+ }));
+ let sends=0;
+ const bridge={token:key,botToken:bot,chatId:owner,pending:async()=>[freshTask],status:async()=>({})};
+ const fetcher=async(url,opts)=>{
+  const method=url.split('/').at(-1);
+  if(method==='sendMessage'){sends++;return {status:200,json:async()=>({ok:true,result:{message_id:999,chat:{id:123}}})};}
+  const result=method==='getMe'?{id:botId,is_bot:true}:method==='getWebhookInfo'?{url:''}:method==='getChat'?{id:123,type:'private'}:true;
+  return {status:200,json:async()=>({ok:true,result})};
+ };
+ try{
+  const relay=new SameBotRelay({bridge,stateFile:join(dir,'state.json'),fetcher});
+  await relay.init();relay.lastPoll=Date.now();
+  await relay.notify();
+  assert.equal(sends,1,'new pending approval must still be sent after pruning capacity state');
+  assert.ok(relay.sent.has(freshTask.task_id));
+ }finally{await rm(dir,{recursive:true,force:true});}
+});
+
+test('provider shutdown warning uses the existing bot and is deduplicated across restart',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-provider-alert-'));try{
+ const file=join(dir,'state.json');let sends=0;
+ const bridge={token:key,botToken:bot,chatId:owner,origin:'https://example.test',pending:async()=>[],providerAlerts:async()=>[{id:'lightning-'+'a'.repeat(20),message:'Studio shutdown unconfirmed. Check the provider.'}]};
+ const fetcher=async(url,opts)=>{const method=url.split('/').at(-1);const result=method==='getMe'?{id:botId,is_bot:true}:method==='getWebhookInfo'?{url:''}:method==='getChat'?{id:123,type:'private'}:method==='sendMessage'?(sends++,{message_id:7}):[];return {status:200,json:async()=>({ok:true,result})};};
+ let relay=new SameBotRelay({bridge,stateFile:file,fetcher});await relay.init();await relay.poll({timeout:0});await relay.notify();await relay.notify();assert.equal(sends,1);
+ relay=new SameBotRelay({bridge,stateFile:file,fetcher});await relay.init();await relay.poll({timeout:0});await relay.notify();assert.equal(sends,1);
+ }finally{await rm(dir,{recursive:true,force:true});}
 });

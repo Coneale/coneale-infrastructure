@@ -58,6 +58,7 @@ apienv=/etc/personal-ai/api.env
 mcpenv=/etc/personal-ai/mcp.env
 maintenanceenv=/etc/personal-ai/maintenance-executor.env
 approvalfile=/etc/hermes-auth/approval-api-token
+consolefile=/etc/hermes-auth/console-api-token
 botfile=/etc/hermes-auth/approval-telegram-token
 node=/opt/node-v24.22.3-linux-x64/bin/node
 [[ -x "$node" && -x "$api/.venv/bin/python" && -f "$authenv" && -f "$apienv" ]]
@@ -72,14 +73,25 @@ api_files=(
  control-plane/approval_policy.py
  control-plane/authorization/scopes.py
  control-plane/package_management.py
+ control-plane/remote_ssh.py
  control-plane/worker_admin.py
  control-plane/execution_placement.py
  control-plane/owner_maintenance.py
+ control-plane/chatgpt_import.py
  control-plane/storage.py
+ control-plane/cloud/__init__.py
+ control-plane/cloud/registry.py
+ control-plane/cloud/lightning.py
+ control-plane/cloud/lightning_provider.py
  control-plane/task-router/router.py
+ personal-ai-api/server/app.py
+ personal-ai-api/routes/cloud.py
+ personal-ai-api/routes/browser.py
+ personal-ai-api/routes/gateway.py
  personal-ai-api/routes/nodes.py
  personal-ai-api/routes/tasks.py
  personal-ai-api/routes/context.py
+ personal-ai-api/routes/auth.py
  personal-ai-api/auth/oauth_introspection.py
  pai_mcp/server.py
  pai_mcp/integrations.py
@@ -129,15 +141,20 @@ api_files=(
 )
 executor_file=deployment/oracle/maintenance-executor.py
 executor_unit=deployment/oracle/coneale-maintenance-executor.service
+swap_file=deployment/oracle/manage-extension-swap.py
+swap_unit=deployment/oracle/coneale-oracle-extension-swap@.service
 native_profile_files=(.hermes-pi/config.yaml .hermes-pi/SOUL.md .hermes-pi/skills/worker-routing/SKILL.md .hermes-pi/skills/browser-workflow/SKILL.md .hermes-pi/skills/study-notes/SKILL.md .hermes-pi/skills/video-production/SKILL.md)
 for f in deployment/oracle/install-native-worker-profile.py deployment/oracle/worker-only-native-config.py integrations/hermes/worker-routing.md; do
  [[ -f "$stage/$f" && ! -L "$stage/$f" ]] || { echo "Reviewed release is missing native continuation component: $f" >&2; exit 1; }
 done
 [[ -f "$stage/$executor_file" && ! -L "$stage/$executor_file" && -f "$stage/$executor_unit" && ! -L "$stage/$executor_unit" ]] || { echo 'Reviewed release must include the constrained maintenance executor and unit.' >&2; exit 1; }
+for f in "$swap_file" "$swap_unit"; do
+ [[ -f "$stage/$f" && ! -L "$stage/$f" ]] || { echo "Reviewed release is missing swap maintenance component: $f" >&2; exit 1; }
+done
 for f in deployment/oracle/sync-owner-soul.py deployment/oracle/coneale-owner-soul-sync.service deployment/oracle/coneale-owner-soul-sync.path deployment/systemd/personal-ai-mcp.service; do
  [[ -f "$stage/$f" && ! -L "$stage/$f" ]] || { echo "Reviewed release is missing required owner-profile component: $f" >&2; exit 1; }
 done
-auth_files=(approval-bridge.js same-bot-relay.js same-bot-startup.js interaction-ui.js policy.js mcp-upstream.js mcp-registry.js native-mcp-admin.js server.js)
+auth_files=(managed-node-ui.js gateway-client.js gateway-settings.js approval-bridge.js same-bot-relay.js same-bot-startup.js interaction-ui.js policy.js mcp-oauth.js mcp-upstream.js mcp-registry.js native-mcp-admin.js grant-control.js pg-adapter.js server.js)
 for f in "${api_files[@]}"; do [[ -f "$stage/$f" && ! -L "$stage/$f" ]]; done
 for f in "${auth_files[@]}"; do
  [[ -f "$stage/deployment/gcp/hermes_auth/src/$f" && ! -L "$stage/deployment/gcp/hermes_auth/src/$f" ]]
@@ -211,8 +228,13 @@ systemctl is-active --quiet coneale-maintenance-executor.service && executor_was
 systemctl is-enabled --quiet coneale-maintenance-executor.service && executor_was_enabled=1 || true
 backup=$(mktemp -d /var/backups/hermes-owner-controls.XXXXXX)
 chmod 700 "$backup"
-paths=("$authenv" "$apienv" "$approvalfile" "$botfile" /usr/local/libexec/coneale-maintenance-executor.py /etc/systemd/system/coneale-maintenance-executor.service)
+lightning_socket_was_enabled=0; lightning_socket_was_active=0
+systemctl is-enabled --quiet coneale-lightning-provider.socket && lightning_socket_was_enabled=1 || true
+systemctl is-active --quiet coneale-lightning-provider.socket && lightning_socket_was_active=1 || true
+paths=(/usr/local/libexec/coneale-lightning-provider.py /etc/systemd/system/coneale-lightning-provider.socket /etc/systemd/system/coneale-lightning-provider.service /etc/personal-ai/lightning.json "$authenv" "$apienv" "$approvalfile" "$consolefile" "$botfile" /usr/local/libexec/coneale-maintenance-executor.py /etc/systemd/system/coneale-maintenance-executor.service)
+paths+=(/usr/local/libexec/coneale-manage-extension-swap.py /etc/systemd/system/coneale-oracle-extension-swap@.service)
 paths+=("$maintenanceenv" "$mcpenv" /etc/hermes-auth/mcp-registry-key /etc/hermes-auth/mcp-registry-broker-token /etc/personal-ai/mcp-registry-broker-token)
+paths+=(/etc/personal-ai/remote-ssh-temporary-access.json)
 paths+=(/var/lib/hermes-auth/coneale-mcp-registry.enc)
 paths+=(/usr/local/libexec/coneale-sync-owner-soul.py /etc/systemd/system/coneale-owner-soul-sync.service /etc/systemd/system/coneale-owner-soul-sync.path /etc/systemd/system/personal-ai-mcp.service /var/lib/pai-mcp/owner/SOUL.md)
 if [[ -z "$approved_task_id" ]]; then
@@ -275,6 +297,33 @@ wait_api() {
  echo 'API health check failed' >&2
  return 1
 }
+run_db_cli() {
+ local pai_uid pai_gid f stopped=0 rc=0
+ pai_uid=$(id -u pai-api)
+ pai_gid=$(id -g pai-api)
+ if setpriv --reuid="$pai_uid" --regid="$pai_gid" --clear-groups true 2>/dev/null; then
+  setpriv --reuid="$pai_uid" --regid="$pai_gid" --clear-groups env PAI_DB_PATH="$db" PYTHONPATH="$api" "$api/.venv/bin/python" -m personal_ai_api.cli "$@"
+  return $?
+ fi
+ # Hardened executor units may drop CAP_SETUID; briefly quiesce API access so
+ # root-executed SQLite writes never race or leave root-owned WAL/SHM files.
+ if systemctl is-active --quiet personal-ai-api.service; then
+  systemctl stop personal-ai-api.service >/dev/null
+  stopped=1
+ fi
+ env PAI_DB_PATH="$db" PYTHONPATH="$api" "$api/.venv/bin/python" -m personal_ai_api.cli "$@" || rc=$?
+ for f in "$db" "$db-wal" "$db-shm" "$db-journal"; do
+  if [[ -e "$f" && ! -L "$f" ]]; then
+   chown "$pai_uid:$pai_gid" "$f"
+   chmod 0600 "$f"
+  fi
+ done
+ if [[ "$stopped" == 1 ]]; then
+  systemctl start personal-ai-api.service >/dev/null
+  wait_api >/dev/null
+ fi
+ return "$rc"
+}
 rollback() {
   local failure_status=${1:-1}
   local failure_line=${2:-unknown}
@@ -291,9 +340,11 @@ rollback() {
    if [[ -f "$backup$p" ]]; then cp -a "$backup$p" "$p"; else rm -f -- "$p"; fi
   done
   if [[ "$issued" == 1 ]]; then
-   runuser -u pai-api -- env PAI_DB_PATH="$db" PYTHONPATH="$api" "$api/.venv/bin/python" -m personal_ai_api.cli revoke-client --client-id "$client" >/dev/null
+   run_db_cli revoke-client --client-id "$client" >/dev/null || true
   fi
+  if [[ "$lightning_socket_was_enabled" == 0 ]]; then systemctl disable --now coneale-lightning-provider.socket >/dev/null 2>&1 || true; fi
   systemctl daemon-reload || true
+  if [[ "$lightning_socket_was_active" == 1 ]]; then systemctl restart coneale-lightning-provider.socket || true; fi
   local restore_ok=1
   if [[ -z "$approved_task_id" ]]; then
    systemctl disable --now coneale-maintenance-executor.service >/dev/null 2>&1 || true
@@ -325,6 +376,11 @@ rollback() {
   exit 1
 }
 trap 'rollback "$?" "$LINENO"' ERR INT TERM
+
+# Install the permanent owner grant only for the dedicated AWARESPAN SSH
+# target. The helper preserves unrelated policies and writes atomically.
+phase=awarespan-ssh-policy
+python3 "$stage/deployment/oracle/awarespan_ssh_policy.py" --install /etc/personal-ai/remote-ssh-temporary-access.json
 
 # tailscale0 has no explicit firewalld zone on current Oracle Linux hosts, so
 # packets fall through the default public zone. Permit only the GCP Tailscale
@@ -395,11 +451,41 @@ if [[ "$reuse_approval" == 0 ]]; then
  # Dedicated non-external identity, scoped only to owner task decisions.
  # Never send this credential to a chatbot or put it in environment output.
  issued=1
- runuser -u pai-api -- env PAI_DB_PATH="$db" PYTHONPATH="$api" "$api/.venv/bin/python" -m personal_ai_api.cli issue-token \
-  --client-id "$client" --client-type admin --user owner --scopes tasks:approve > "$backup/new-api-token"
+ run_db_cli issue-token \
+  --client-id "$client" --client-type admin --user owner --scopes tasks:approve > "$backup/new-api-token" || {
+   echo 'Failed to issue approval bridge API token.' >&2
+   false
+  }
  [[ -s "$backup/new-api-token" ]]
  install -o root -g hermes-auth -m 0640 "$backup/new-api-token" "$approvalfile"
  rm -f "$backup/new-api-token"
+fi
+reuse_console=0
+if [[ -e "$consolefile" ]]; then
+ [[ -f "$consolefile" && ! -L "$consolefile" && $(stat -c '%u:%g:%a' "$consolefile") == "0:$(getent group hermes-auth | cut -d: -f3):640" ]] || { echo 'Existing console credential file has unsafe ownership or permissions; stop for owner review.' >&2; false; }
+ if python3 - "$consolefile" <<'PY'
+import json,pathlib,sys,urllib.request
+try:
+    token=pathlib.Path(sys.argv[1]).read_text().strip()
+    req=urllib.request.Request("http://127.0.0.1:8000/v1/auth/me",headers={"Authorization":"Bearer "+token})
+    with urllib.request.urlopen(req,timeout=6) as r: data=json.load(r)
+    if not str(data.get("client_id","")).startswith("owner-console-") or data.get("client_type")=="external-brain" or not {"nodes:read","nodes:admin","tasks:approve","deploy:execute"} <= set(data.get("scopes",[])):
+        raise ValueError()
+except Exception:
+    raise SystemExit(1)
+PY
+ then reuse_console=1; fi
+fi
+if [[ "$reuse_console" == 0 ]]; then
+ console_client="owner-console-$(date -u +%Y%m%dT%H%M%S)-$$"
+ run_db_cli issue-token \
+  --client-id "$console_client" --client-type admin --user owner --scopes nodes:read,nodes:admin,tasks:approve,deploy:execute > "$backup/new-console-token" || {
+   echo 'Failed to issue owner console API token.' >&2
+   false
+  }
+ [[ -s "$backup/new-console-token" ]]
+ install -o root -g hermes-auth -m 0640 "$backup/new-console-token" "$consolefile"
+ rm -f "$backup/new-console-token"
 fi
 # Independent custom MCP registry credentials; never reuse OAuth or approval tokens.
 # The existing private registry must remain decryptable across releases.
@@ -436,6 +522,19 @@ for f in "${api_files[@]}"; do
  install -d -o root -g root -m 0755 "$(dirname "$api/$f")"
  install -o root -g root -m 0644 "$stage/$f" "$api/$f"
 done
+# A socket-activated bridge uses the existing opc SSH/CLI identity. No key copy.
+phase=lightning-provider-interface
+install -o root -g root -m 0644 "$stage/deployment/oracle/lightning-provider.py" /usr/local/libexec/coneale-lightning-provider.py
+for unit in coneale-lightning-provider.socket coneale-lightning-provider.service; do
+ install -o root -g root -m 0644 "$stage/deployment/oracle/$unit" "/etc/systemd/system/$unit"
+done
+if [[ ! -e /etc/personal-ai/lightning.json ]]; then
+ install -o root -g pai-api -m 0640 "$stage/deployment/oracle/lightning/policy.json" /etc/personal-ai/lightning.json
+fi
+systemctl daemon-reload
+systemctl enable --now coneale-lightning-provider.socket
+systemctl is-active --quiet coneale-lightning-provider.socket
+# Policy remains disabled; installation never starts or upgrades a Studio.
 # A Pi-local Beeper grant must never be mistaken for an Oracle Beeper grant.
 # Remove it only when its exact cached bearer is still in the protected MCP
 # environment; unrelated or separately issued credentials remain untouched.
@@ -468,12 +567,15 @@ install -o root -g root -m 0644 "$stage/deployment/oracle/coneale-owner-soul-syn
 install -o root -g root -m 0644 "$stage/deployment/oracle/coneale-owner-soul-sync.path" /etc/systemd/system/coneale-owner-soul-sync.path
 install -o root -g root -m 0644 "$stage/deployment/systemd/personal-ai-mcp.service" /etc/systemd/system/personal-ai-mcp.service
 install -d -o root -g pai-mcp -m 0750 /var/lib/pai-mcp/owner
+install -d -o root -g pai-api -m 0750 /etc/personal-ai/cloud
 systemctl daemon-reload
 systemctl start coneale-owner-soul-sync.service
 systemctl enable --now coneale-owner-soul-sync.path >/dev/null
 [[ -f /var/lib/pai-mcp/owner/SOUL.md && ! -L /var/lib/pai-mcp/owner/SOUL.md && $(stat -c '%u:%g:%a' /var/lib/pai-mcp/owner/SOUL.md) == "0:$(getent group pai-mcp | cut -d: -f3):640" ]]
 install -o root -g root -m 0750 "$stage/$executor_file" /usr/local/libexec/coneale-maintenance-executor.py
 install -o root -g root -m 0644 "$stage/$executor_unit" /etc/systemd/system/coneale-maintenance-executor.service
+install -o root -g root -m 0750 "$stage/$swap_file" /usr/local/libexec/coneale-manage-extension-swap.py
+install -o root -g root -m 0644 "$stage/$swap_unit" /etc/systemd/system/coneale-oracle-extension-swap@.service
 systemctl daemon-reload
 systemctl enable coneale-maintenance-executor.service >/dev/null
 for f in "${auth_files[@]}"; do
@@ -500,6 +602,7 @@ def update(name,values):
         if os.path.exists(tmp):os.unlink(tmp)
 update(sys.argv[1],{
  "PAI_APPROVAL_TOKEN_FILE":"/etc/hermes-auth/approval-api-token",
+ "PAI_CONSOLE_TOKEN_FILE":"/etc/hermes-auth/console-api-token",
  "PAI_APPROVAL_TELEGRAM_BOT_TOKEN_FILE":"/etc/hermes-auth/approval-telegram-token",
  "PAI_APPROVAL_TELEGRAM_OWNER_CHAT":sys.argv[3],
  "PAI_APPROVAL_STATE_FILE":"",

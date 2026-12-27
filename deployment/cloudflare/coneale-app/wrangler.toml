@@ -1,0 +1,12 @@
+name = "coneale-app"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+# Enable only after signed release, data migration and actual client acceptance.
+GATEWAY_ENABLED = "false"
+
+# No routes are applied automatically. Bind ai.bchbenjamin.in through the
+# approved hostname cutover after reviewing DNS/Worker/tunnel rollback snapshots.

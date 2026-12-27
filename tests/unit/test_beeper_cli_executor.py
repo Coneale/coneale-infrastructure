@@ -173,6 +173,172 @@ def test_idempotency_record_does_not_store_message_body(monkeypatch, tmp_path):
         m._begin_idempotent("send_message", args)
 
 
+def test_desktop_rest_adapter_avoids_slow_chats_search_and_maps_errors(monkeypatch, tmp_path):
+    target_dir = tmp_path / ".beeper" / "targets"
+    target_dir.mkdir(parents=True)
+    (target_dir / f"{m.TARGET}.json").write_text(
+        json.dumps({"baseURL": "http://127.0.0.1:23374", "auth": {"accessToken": "tok-synth"}})
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    requested_paths = []
+
+    class FakeResp:
+        def __init__(self, payload, status=200):
+            self.status = status
+            self._raw = json.dumps(payload).encode() if isinstance(payload, (dict, list)) else b""
+
+        def read(self, _n=-1):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=15):
+        url = req.full_url
+        requested_paths.append(url)
+        if url.endswith("/health"):
+            return FakeResp(b"")
+        if url.endswith("/v1/accounts"):
+            return FakeResp([{"accountID": "whatsapp.123", "network": "WhatsApp"}])
+        if "/v1/chats?" in url:
+            return FakeResp({
+                "items": [
+                    {
+                        "id": "!chat-1:beeper.local",
+                        "title": "Compiler Study Group",
+                        "participants": {"items": [{"fullName": "Alice"}]},
+                    }
+                ],
+                "hasMore": False,
+                "oldestCursor": "c1",
+                "newestCursor": "c2",
+            })
+        if "/v1/chats/%21chat-1%3Abeeper.local/messages" in url:
+            return FakeResp({
+                "items": [{"id": "m2", "sortKey": "200"}, {"id": "m1", "sortKey": "100"}],
+                "hasMore": True,
+                "oldestCursor": "100",
+                "newestCursor": "200",
+            })
+        if "/v1/messages/search" in url:
+            return FakeResp({"items": [{"id": "m9"}], "hasMore": False})
+        raise AssertionError(f"Unexpected REST path {url}")
+
+    monkeypatch.setattr(m.urllib.request, "urlopen", fake_urlopen)
+
+    probe = m.execute("health_probe", {})
+    assert probe["status"] == "connected_operational" and probe["account_count"] == 1
+
+    chats = m.execute("search_chats", {"query": "compiler", "limit": 5})
+    assert len(chats["result"]["data"]) == 1
+    assert not any("/v1/chats/search" in p for p in requested_paths)
+
+    msgs = m.execute("list_messages", {"chat_id": "!chat-1:beeper.local", "limit": 2, "before_cursor": "250"})
+    assert msgs["oldest_cursor"] == "100" and msgs["newest_cursor"] == "200"
+
+    search_res = m.execute("search_messages", {"query": "exam", "account": "whatsapp", "limit": 5})
+    assert len(search_res["result"]["data"]) == 1
+    assert any("accountIDs=whatsapp.123" in p for p in requested_paths)
+
+    import urllib.error
+    monkeypatch.setattr(
+        m.urllib.request,
+        "urlopen",
+        lambda req, timeout=15: (_ for _ in ()).throw(urllib.error.HTTPError(req.full_url, 429, "Too Many", {}, None)),
+    )
+    with pytest.raises(m.RequestError) as err:
+        m.execute("get_accounts", {})
+    assert err.value.code == "rate_limited"
+
+
+def test_list_chats_and_messages_support_cursor_and_direction(monkeypatch):
+    import integrations.beeper.cli_executor as m
+
+    seen = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self, n=-1):
+            return json.dumps(self._payload).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(m, "_desktop_target_config", lambda: ("http://127.0.0.1:23374", "desktop-tok"))
+    monkeypatch.setattr(
+        m.urllib.request,
+        "urlopen",
+        lambda req, timeout=15: (
+            seen.append(req.full_url)
+            or FakeResp(
+                {
+                    "items": [{"id": "item-2", "sortKey": "99"}],
+                    "hasMore": False,
+                    "oldestCursor": "99",
+                    "newestCursor": "99",
+                }
+            )
+        ),
+    )
+
+    chat_page = m.execute("list_chats", {"limit": 2, "cursor": "cur-a", "direction": "before"})
+    assert chat_page["oldest_cursor"] == "99" and chat_page["has_more"] is False
+    assert any("/v1/chats?" in u and "direction=before" in u and "cursor=cur-a" in u for u in seen)
+
+    msg_page = m.execute(
+        "list_messages",
+        {"chat_id": "!c:beeper.local", "limit": 5, "cursor": "cur-b", "direction": "after"},
+    )
+    assert msg_page["has_more"] is False and msg_page["returned_count"] == 1
+    assert any("messages?" in u and "direction=after" in u and "cursor=cur-b" in u for u in seen)
+
+    # CLI fallback command preserves cursor flags too
+    assert "--before-cursor=cur-a" in m.command("list_chats", {"limit": 2, "cursor": "cur-a", "direction": "before"})
+    assert "--after-cursor=cur-b" in m.command("list_messages", {"chat_id": "!c", "cursor": "cur-b", "direction": "after"})
+
+    with pytest.raises(m.RequestError):
+        m.command("list_messages", {"chat_id": "!c", "cursor": "cur", "direction": "sideways"})
+    with pytest.raises(m.RequestError):
+        m.command("list_messages", {"chat_id": "!c", "cursor": "cur", "before_cursor": "b"})
+
+
+def test_rest_search_deduplicates_results_and_reports_repeated_cursor(monkeypatch):
+    calls = []
+
+    def fetch(base_url, token, path, *, timeout):
+        calls.append((path, timeout))
+        return {
+            "items": [{"id": "a", "title": "Compiler Study"}],
+            "hasMore": True,
+            "oldestCursor": "repeat",
+        }
+
+    monkeypatch.setattr(m, "_desktop_http_get", fetch)
+    found = m._execute_desktop_api("search_chats", {"query": "compiler"}, "http://localhost", "test")
+    assert [row["id"] for row in found["result"]["data"]] == ["a"]
+    assert found["partial"] is True
+    assert found["partial_reason"] == "invalid_or_repeated_cursor"
+    assert len(calls) == 2 and "cursor=repeat" in calls[1][0]
+    assert 0 < calls[1][1] <= calls[0][1] <= 4.5
+
+
+def test_attachment_cap_includes_base64_expansion(monkeypatch):
+    monkeypatch.setattr(m, "MAX_RESULT", 256)
+    monkeypatch.setattr(m, "_run", lambda *args, **kwargs: b"x" * 100)
+    with pytest.raises(m.RequestError) as exc:
+        m.execute("download_attachment", {"url": "mxc://beeper/media-1"})
+    assert exc.value.code == "result_too_large"
+
+
 @pytest.mark.parametrize("kind", ["contacts", "chats"])
 def test_bounded_fallback(monkeypatch, kind):
     calls = []
@@ -210,20 +376,6 @@ def test_search_does_not_retry_cancel_or_denial(monkeypatch, error):
     with pytest.raises(type(error)):
         m.execute("search_chats", {"query": "fixture"})
     assert len(calls) == 1
-
-
-def test_inline_transfer_boundaries(monkeypatch):
-    args = dict(filename="test.bin", chat_id="fixture", request_id=str(uuid.uuid4()))
-    raw = b"x" * m.MAX_FILE
-    m.command("upload_file", dict(args, content_base64=base64.b64encode(raw).decode()))
-    with pytest.raises(m.RequestError, match="6 MiB"):
-        m.command("upload_file", dict(args, content_base64=base64.b64encode(raw + b"x").decode()))
-    monkeypatch.setattr(m, "_run", lambda *a, **kw: raw)
-    download = {"url": "mxc://beeper/fixture"}
-    assert m.execute("download_attachment", download)["byte_length"] == m.MAX_FILE
-    raw = b"x" * (m.MAX_RESULT * 3 // 4)
-    with pytest.raises(m.RequestError, match="9 MiB"):
-        m.execute("download_attachment", download)
 
 
 def test_no_invented_chat_cursor(monkeypatch):

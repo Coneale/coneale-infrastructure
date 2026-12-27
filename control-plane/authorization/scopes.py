@@ -20,6 +20,8 @@ SCOPE_TASKS_APPROVE = "tasks:approve"
 SCOPE_SESSIONS_READ = "sessions:read"
 SCOPE_BOX_EXECUTE = "box:execute"
 SCOPE_BEEPER_WRITE = "beeper:write"
+SCOPE_INTEGRATIONS_READ = "integrations:read"
+SCOPE_INTEGRATIONS_WRITE = "integrations:write"
 
 # External reasoning clients may request work, but must never administer nodes
 # or resolve the approval gate. Enforce this at token issuance and validation.
@@ -41,10 +43,13 @@ ALL_SCOPES = {
     "box:read",
     "beeper:read",
     SCOPE_BEEPER_WRITE,
+    SCOPE_INTEGRATIONS_READ,
+    SCOPE_INTEGRATIONS_WRITE,
 }
 ADMIN_SCOPES = set(ALL_SCOPES)
 
 DESTRUCTIVE_OPERATIONS = {
+    "node_lifecycle",
     "shell",
     "storage:format",
     "storage:wipe",
@@ -58,6 +63,7 @@ DESTRUCTIVE_OPERATIONS = {
     "package:install",
     "package_manage",
     "admin_exec",
+    "remote_ssh_admin",
     "files:delete",
 }
 
@@ -349,7 +355,7 @@ class ScopeValidator:
         """Keep high-impact boundaries while allowing ordinary trusted user work."""
         op = operation.strip().lower()
         if op in {
-            "admin_exec", "package_manage", "service_restart", "system:reboot", "system:shutdown", "storage:format",
+            "admin_exec", "package_manage", "remote_ssh_admin", "service_restart", "system:reboot", "system:shutdown", "storage:format",
             "storage:wipe", "services:stop", "services:disable", "deploy:rollback",
         }:
             return True

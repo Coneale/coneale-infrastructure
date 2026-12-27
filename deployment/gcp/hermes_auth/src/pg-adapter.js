@@ -4,7 +4,7 @@ import { ACTIVE_POLICY } from './grant-control.js';
 let pool;
 export function getPool(databaseUrl) {
   if (!databaseUrl) throw new Error('HERMES_AUTH_DATABASE_URL is required');
-  return pool ??= new Pool({ connectionString: databaseUrl, ssl: { rejectUnauthorized: true }, max: 3, idleTimeoutMillis: 30000, connectionTimeoutMillis: 5000 });
+  return pool ??= new Pool({ connectionString: databaseUrl, ssl: { rejectUnauthorized: true }, max: 3, idleTimeoutMillis: 120000, connectionTimeoutMillis: 5000 });
 }
 
 export function createPgAdapter(databaseUrl) {

@@ -81,7 +81,7 @@ export class SameBotRelay {
   constructor({bridge,stateFile,fetcher=fetch}){
     if(!bridge?.token||!bridge?.botToken||!bridge?.chatId||!stateFile)throw new Error('Missing relay configuration');
     Object.assign(this,{bridge,stateFile,fetcher});
-    this.owner=String(bridge.chatId);this.botId=null;this.sent=new Map();this.busy=false;this.polling=false;this.inFlight=new Set();this.nextAttempt=0;this.lastPoll=0;this.persistTail=Promise.resolve();
+    this.owner=String(bridge.chatId);this.botId=null;this.sent=new Map();this.providerAlerts=new Map();this.busy=false;this.polling=false;this.inFlight=new Set();this.nextAttempt=0;this.lastPoll=0;this.persistTail=Promise.resolve();
   }
   async telegram(method,body,timeout=15000,signal){
     const timeoutSignal=AbortSignal.timeout(timeout);
@@ -108,6 +108,7 @@ export class SameBotRelay {
     try{
       const raw=JSON.parse(await readFile(this.stateFile,'utf8'));
       if(!raw||!Array.isArray(raw.records))throw new Error('Invalid state');
+      if(raw.keyTag===this.keyTag())for(const [id,state] of (raw.providerAlerts||[]).slice(-50)){if(/^lightning-[a-f0-9]{20}$/.test(id)&&['sent','uncertain'].includes(state))this.providerAlerts.set(id,state);}
       const legacyKeyTag=createHmac('sha256',this.bridge.token).update('same-bot-state-v1').digest('hex');
       if(raw.keyTag===this.keyTag()||raw.keyTag===legacyKeyTag)for(const [id,r] of raw.records.slice(0,200)){
         if(!validTask(id)||!Number.isSafeInteger(r?.messageId)||typeof r?.digest!=='string')continue;
@@ -128,7 +129,7 @@ export class SameBotRelay {
     try{return Buffer.byteLength(approvalText(task),'utf8')<=3900&&Buffer.byteLength(JSON.stringify(task.payload),'utf8')<=2500;}catch{return false;}
   }
   async persist(){
-    const snapshot=JSON.stringify({keyTag:this.keyTag(),records:[...this.sent]});
+    const snapshot=JSON.stringify({keyTag:this.keyTag(),records:[...this.sent],providerAlerts:[...this.providerAlerts].slice(-50)});
     const write=async()=>{
       const tmp=this.stateFile+'.'+randomUUID()+'.tmp';
       const file=await open(tmp,'wx',0o600);
@@ -155,6 +156,28 @@ export class SameBotRelay {
     if(this.busy||!this.isReady()||Date.now()<this.nextAttempt)return;
     this.busy=true;
     try{
+      const nowSec=Math.floor(Date.now()/1000);
+      let pruned=false;
+      for(const [id,r] of this.sent){
+        if(terminal.has(r.status)||(r.expiresAt>0&&r.expiresAt<=nowSec&&r.status!=='deciding'&&r.status!=='executing')){
+          if(this.sent.size>=180||r.expiresAt<=nowSec){this.sent.delete(id);pruned=true;}
+        }
+      }
+      if(this.sent.size>=200){
+        for(const [id,r] of this.sent){
+          if(this.sent.size<200)break;
+          if(r.status!=='deciding'&&r.status!=='executing'){this.sent.delete(id);pruned=true;}
+        }
+      }
+      if(pruned)await this.persist();
+      if(typeof this.bridge.providerAlerts==='function'){
+        try{for(const alert of await this.bridge.providerAlerts()){
+          if(!/^lightning-[a-f0-9]{20}$/.test(alert.id)||typeof alert.message!=='string'||alert.message.length>1000||this.providerAlerts.has(alert.id))continue;
+          // Persist ambiguous-delivery state before sending; never spam on restart.
+          this.providerAlerts.set(alert.id,'uncertain');await this.persist();
+          try{await this.call('sendMessage',{chat_id:this.owner,text:alert.message});this.providerAlerts.set(alert.id,'sent');await this.persist();}catch{}
+        }}catch{}
+      }
       const tasks=await this.bridge.pending();
       let newNotices=0;
       for(const t of tasks.filter(x=>this.canNotify(x))){
@@ -201,7 +224,7 @@ export class SameBotRelay {
         record.messageId=message.message_id;record.status='pending';record.displayedStatus='pending';await this.persist();
       }
       await this.advanceOutcomes();
-      while(this.sent.size>200){
+      while(this.sent.size>=200){
         const removable=[...this.sent].find(([,r])=>terminal.has(r.status));
         if(!removable)break;this.sent.delete(removable[0]);
       }
@@ -290,6 +313,10 @@ export class SameBotRelay {
   async advanceOutcomes(){
     for(const [id,record] of this.sent){
       if(!['pending','deciding','executing','completed','failed','cancelled','expired'].includes(record.status)||!record.messageId)continue;
+      if(terminal.has(record.status)){
+        const targetDisplay=record.status==='cancelled'?'rejected':record.status;
+        if(record.displayedStatus===targetDisplay&&record.version>=2)continue;
+      }
       let status;try{status=await this.bridge.status(id);}catch{continue;}
       if(status.status==='approval_required'){
         if(record.status==='deciding'){record.status='pending';await this.persist();}

@@ -59,7 +59,7 @@ def worker(node,public_key):
         p=Path(d)/"public.pem";p.write_bytes(raw)
         info=command(["/usr/bin/openssl","pkey","-pubin","-in",str(p),"-text","-noout"])
         if b"ED25519 Public-Key" not in info:raise ValueError("Ed25519 public key required")
-    sources={TARGET/"control-plane"/f: (ROOT/"control-plane"/f,0o644) for f in ("worker_admin.py","package_management.py","authorization/scopes.py")}
+    sources={TARGET/"control-plane"/f: (ROOT/"control-plane"/f,0o644) for f in ("worker_admin.py","package_management.py","remote_ssh.py","authorization/scopes.py")}
     sources.update({TARGET/"node-agent"/f:(ROOT/"node-agent"/f,0o644) for f in ("core/agent.py","execution/runner.py")})
     sources.update({Path("/usr/local/libexec")/f:(ROOT/"deployment/privileged"/f,0o755) for f in ("pai-privileged","pai-worker-admin")})
     files={dest:(src.read_bytes(),mode) for dest,(src,mode) in sources.items()}

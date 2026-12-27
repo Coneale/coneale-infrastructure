@@ -20,6 +20,10 @@ let testIntrospectionSecret;
 const portfolioAdminSecret=randomBytes(32).toString("base64url"),portfolioAgentSecret=randomBytes(32).toString("base64url"),portfolioIntrospectionSecret=randomBytes(32).toString("base64url");
 const portfolioResource="https://admin.bchbenjamin.in/mcp",portfolioCallback="https://admin.bchbenjamin.in/oauth/callback",agentCallback="http://127.0.0.1:53682/callback";
 let approvalApi;
+const gatewayServiceToken='g'.repeat(32);let gatewayCalls=0;
+let invalidateApi;
+let invalidateCalls=0;
+let invalidateFailRemaining=0;
 const approvalExpiry=new Date(Date.now()+15*60*1000).toISOString();
 const approvalTask={task_id:'task_'+'1'.repeat(24),target_node:'pi5',operation:'exec',client_id:'oauth-fixture',user_identity:'owner-fixture',required_scope:'terminal:execute',approval_reason:'Run the requested task.',approval_consequences:'Executes the exact argv on pi5.',created_at:new Date().toISOString(),approval_expires_at:approvalExpiry,status:'approval_required',requires_approval:true,approved:false,approval_level:'routine',payload:{argv:['echo','<script>fixture</script>']}};
 const criticalTask={...approvalTask,task_id:'task_'+'2'.repeat(24),approval_level:'critical',payload:{argv:['rm','fixture']}};
@@ -66,6 +70,13 @@ before(async () => {
   const passwordHash = `${passwordSalt.toString('hex')}:${scryptSync(testPassword, passwordSalt, 64, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }).toString('hex')}`;
   approvalApi=createHttpServer((req,res)=>{
     res.setHeader('content-type','application/json');
+    if(req.url.startsWith('/management/')){
+      if(req.headers.authorization!=='Bearer '+gatewayServiceToken){res.statusCode=401;res.end('{}');return;}
+      gatewayCalls++;
+      if(req.method==='POST'&&req.url==='/management/keys'){res.statusCode=201;res.end(JSON.stringify({id:'issued-fixture',value:'one-time-fixture-value'}));return;}
+      if(req.url==='/management/providers'){res.end(JSON.stringify([{name:'Acceptance fixture',type:'openai',models:['fixture-model'],managed:true,enabled:false}]));return;}
+      res.end(JSON.stringify([]));return;
+    }
     if(req.headers.authorization!=='Bearer approval-test-only'){res.statusCode=403;res.end('{}');return;}
     if(req.method==='GET'&&req.url==='/v1/tasks/owner-overview'){
       res.end(JSON.stringify({workers:[{node_id:'pi-fixture',status:'online',last_seen:'recent'}],pending:2,operations:[]}));return;
@@ -80,10 +91,24 @@ before(async () => {
   await new Promise(resolve=>approvalApi.listen(0,'127.0.0.1',resolve));
   const approvalTokenPath=join(temp,'approval-token');
   await writeFile(approvalTokenPath,'approval-test-only',{mode:0o600});
+  const testIntrospectionIdVal = 'pai-resource-server-test';
+  const testIntrospectionSecretVal = randomBytes(32).toString('base64url');
+  const expectedBasic = 'Basic ' + Buffer.from(testIntrospectionIdVal + ':' + testIntrospectionSecretVal).toString('base64');
+  invalidateApi=createHttpServer((req,res)=>{
+    invalidateCalls+=1;
+    if(req.headers.authorization!==expectedBasic){res.statusCode=403;res.end('{}');return;}
+    if(invalidateFailRemaining>0){invalidateFailRemaining-=1;res.statusCode=503;res.end('{}');return;}
+    res.statusCode=200;res.end('{"cleared":true}');
+  });
+  await new Promise(resolve=>invalidateApi.listen(0,'127.0.0.1',resolve));
+  const gatewayTokenPath=join(temp,'gateway-token');await writeFile(gatewayTokenPath,gatewayServiceToken,{mode:0o600});
   const env = {
     ...process.env,
     PAI_APPROVAL_TOKEN_FILE:approvalTokenPath,
+    CONEALE_GATEWAY_MANAGEMENT_TOKEN_FILE:gatewayTokenPath,
+    CONEALE_TEST_GATEWAY_BASE:'http://127.0.0.1:'+approvalApi.address().port,
     PAI_TEST_APPROVAL_API_BASE:'http://127.0.0.1:'+approvalApi.address().port,
+    PAI_TEST_INVALIDATE_URL:'http://127.0.0.1:'+invalidateApi.address().port,
     PAI_APPROVAL_TELEGRAM_BOT_TOKEN:'',
     PAI_APPROVAL_TELEGRAM_OWNER_CHAT:'',
     NODE_ENV: 'test',
@@ -96,8 +121,8 @@ before(async () => {
     OIDC_LOCAL_BIND: '127.0.0.1',
     OIDC_PRIVATE_PORT: String(privatePort),
     OIDC_TAILNET_BIND: '127.0.0.1',
-    PAI_OAUTH_INTROSPECTION_ID: 'pai-resource-server-test',
-    PAI_OAUTH_INTROSPECTION_SECRET: randomBytes(32).toString('base64url'),
+    PAI_OAUTH_INTROSPECTION_ID: testIntrospectionIdVal,
+    PAI_OAUTH_INTROSPECTION_SECRET: testIntrospectionSecretVal,
     HERMES_AUTH_DATABASE_URL: 'postgres://test:test@127.0.0.1:1/test',
     HERMES_OWNER_USER_ID: 'owner-fixture',
     HERMES_OWNER_EMAIL: 'owner@example.test',
@@ -118,6 +143,7 @@ after(async () => {
     await new Promise((resolve) => child.once('exit', resolve));
   }
   if(approvalApi) await new Promise(resolve=>approvalApi.close(resolve));
+  if(invalidateApi) await new Promise(resolve=>invalidateApi.close(resolve));
   if (temp) await rm(temp, { recursive: true, force: true });
 });
 
@@ -382,13 +408,33 @@ test('authorization code exchange validates PKCE, rotates refresh tokens, and re
   },'https://chatgpt.com');
   assert.equal(replay.status,400,'refresh token replay must be rejected');
 
+  const callsBeforeRevoke = invalidateCalls;
   const revoked = await call(`${base}/pi/token/revocation`,{
     token:rotated.access_token, token_type_hint:'access_token', client_id:'oauth-test-client',
   },'https://chatgpt.com');
   assert.equal(revoked.status,200,await revoked.clone().text());
+  assert.ok(invalidateCalls >= callsBeforeRevoke + 1);
   const inactive=await introspect(rotated.access_token);
   assert.equal(inactive.status,200);
   assert.equal((await inactive.json()).active,false);
+
+  // Cache invalidation recovers from transient 503s via retries and logs structured error if exhausted.
+  const transientAuth = await begin();
+  const transientTok = await (await exchange(transientAuth, transientAuth.verifier)).json();
+  invalidateFailRemaining = 2;
+  const callsBeforeTransient = invalidateCalls;
+  assert.equal((await call(`${base}/pi/token/revocation`,{token:transientTok.access_token,token_type_hint:'access_token',client_id:'oauth-test-client'},'https://chatgpt.com')).status, 200);
+  assert.ok(invalidateCalls >= callsBeforeTransient + 3);
+  assert.ok(!output.includes('"event":"oauth_cache_invalidate_failed"'));
+
+  const hardFailAuth = await begin();
+  const hardFailTok = await (await exchange(hardFailAuth, hardFailAuth.verifier)).json();
+  invalidateFailRemaining = 20;
+  const callsBeforeHardFail = invalidateCalls;
+  assert.equal((await call(`${base}/pi/token/revocation`,{token:hardFailTok.access_token,token_type_hint:'access_token',client_id:'oauth-test-client'},'https://chatgpt.com')).status, 200);
+  invalidateFailRemaining = 0;
+  assert.ok(invalidateCalls >= callsBeforeHardFail + 3);
+  assert.ok(output.includes('"event":"oauth_cache_invalidate_failed"'));
 });
 
 test('owner session manager requires authenticated cookie and CSRF', async () => {
@@ -424,6 +470,23 @@ test('owner session manager requires authenticated cookie and CSRF', async () =>
  assert.match(overviewHtml,/Pending Telegram approvals<\/dt><dd>2<\/dd>/);
  assert.equal((await call('/pi/auth/sessions/change',{csrf:'forged',operation:'revoke',grant:'x'})).status,403);
  const current=managerHtml.match(/name="csrf" value="([^"]+)"/)[1];
+ const beforeGateway=gatewayCalls;
+ assert.equal((await call('/pi/auth/settings/gateway',{csrf:'forged',action:'keyCreate',name:'fixture'})).status,403);
+ assert.equal(gatewayCalls,beforeGateway);
+ assert.equal((await call('/pi/auth/settings/gateway',{csrf:current,action:'keyCreate',name:'fixture'},'https://evil.invalid')).status,403);
+ assert.equal(gatewayCalls,beforeGateway);
+ const keyPage=await call('/pi/auth/settings/gateway/keys');assert.equal(keyPage.status,200);
+ const keyHtml=await keyPage.text();assert.match(keyHtml,/Inference API keys/);
+ if(process.env.CONEALE_CAPTURE_GATEWAY_DIR){
+  const providerHtml=await (await call('/pi/auth/settings/gateway/providers')).text();
+  await writeFile(join(process.env.CONEALE_CAPTURE_GATEWAY_DIR,'providers.html'),providerHtml,{mode:0o600});
+  await writeFile(join(process.env.CONEALE_CAPTURE_GATEWAY_DIR,'keys.html'),keyHtml,{mode:0o600});
+ }
+
+ const issue=await call('/pi/auth/settings/gateway',{csrf:current,action:'keyCreate',name:'fixture'});
+ assert.equal(issue.status,200);assert.match(await issue.text(),/one-time-fixture-value/);
+ assert.doesNotMatch(await (await call('/pi/auth/settings/gateway/keys')).text(),/one-time-fixture-value/);
+
  assert.equal((await call('/pi/auth/sessions/logout',{csrf:current})).status,303);
  assert.match(await (await call('/pi/auth/sessions')).text(),/Sign in to Coneale/);
 });

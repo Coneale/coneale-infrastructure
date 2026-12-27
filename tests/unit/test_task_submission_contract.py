@@ -5,7 +5,7 @@ from pai_mcp import server as module
 def test_exact_operations_exposed():
     tool = next(t for t in module.server._tool_manager.list_tools() if t.name == "submit_task")
     assert set(tool.parameters["properties"]["operation"]["enum"]) == {
-        "exec", "shell", "service_status", "service_restart", "admin_exec", "package_manage", "owner_maintenance"
+        "exec", "shell", "service_status", "service_restart", "admin_exec", "package_manage", "remote_ssh_admin", "owner_maintenance", "node_lifecycle"
     }
     assert "reason" in tool.parameters["properties"]
     assert "expected_consequences" in tool.parameters["properties"]
@@ -16,7 +16,7 @@ def test_exact_operations_exposed():
     ("exec", {"command":"hostname"}),
     ("exec", {"argv":[]}),
     ("exec", {"argv":["hostname",1]}),
-    ("exec", {"argv":["hostname"],"timeout":121}),
+    ("exec", {"argv":["hostname"],"timeout":3601}),
     ("shell", {"argv":["hostname"]}),
     ("shell", {"command":""}),
     ("service_status", {}),

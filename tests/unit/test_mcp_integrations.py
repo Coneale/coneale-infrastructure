@@ -27,8 +27,8 @@ def test_oracle_beeper_is_opt_in_and_has_separate_read_write_scopes(monkeypatch)
     monkeypatch.setattr(integrations, "_beeper_executor_ready", lambda: False)
     assert available_integrations({"beeper:read"}) == {"integrations": [{
         "name": "beeper", "configured": False, "transport": "restricted-oracle-cli",
-        "write_guidance": integrations._WRITE_GUIDANCE,
         "allowed_tools": sorted(integrations._BEEPER_READ_TOOLS), "status": "executor_not_installed",
+        "write_guidance": integrations._WRITE_GUIDANCE,
     }]}
     write_tools = set(available_integrations({"beeper:read", "beeper:write"})["integrations"][0]["allowed_tools"])
     assert integrations._BEEPER_WRITE_TOOLS <= write_tools
@@ -86,11 +86,95 @@ def test_cli_read_rejects_shell_or_unknown_tool_before_ssh(monkeypatch):
         integrations._call_beeper_cli("search_chats", {"query": "x", "command": "id"})
 
 
+def test_beeper_read_retries_transient_timeout_while_write_never_retries(monkeypatch, tmp_path):
+    monkeypatch.setattr(integrations, "_BEEPER_KEY", tmp_path / "key")
+    monkeypatch.setattr(integrations, "_BEEPER_KNOWN_HOSTS", tmp_path / "known_hosts")
+    integrations._BEEPER_KEY.write_text("fixture")
+    integrations._BEEPER_KNOWN_HOSTS.write_text("fixture")
+    monkeypatch.setattr(integrations.time, "sleep", lambda *_: None)
+
+    read_calls = 0
+
+    def fake_read_ssh(argv, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls == 1:
+            raise integrations.subprocess.TimeoutExpired(argv, 90)
+        return SimpleNamespace(returncode=0, stdout=b'{"ok":true,"result":{"data":[]}}')
+
+    monkeypatch.setattr(integrations.subprocess, "run", fake_read_ssh)
+    res = asyncio.run(call_readonly("beeper", "list_chats", {"limit": 5}, {"beeper:read"}))
+    assert res["result"] == {"data": []}
+    assert read_calls == 2
+
+    write_calls = 0
+
+    def fake_write_ssh(argv, **kwargs):
+        nonlocal write_calls
+        write_calls += 1
+        raise integrations.subprocess.TimeoutExpired(argv, 70)
+
+    monkeypatch.setattr(integrations.subprocess, "run", fake_write_ssh)
+    with pytest.raises(RuntimeError, match="timed out"):
+        asyncio.run(
+            call_beeper_write(
+                "send_message",
+                {"chat_id": "c1", "text": "hello", "request_id": str(uuid.uuid4())},
+                {"beeper:write"},
+            )
+        )
+    assert write_calls == 1
+    health = integrations.beeper_health_status(run_probe=False)
+    assert health["state"] == "timed_out"
+    assert health["recent_error_rate"] is not None
+
+
+def test_hot_path_avoids_redundant_probes_and_annotates_task_states(monkeypatch, tmp_path):
+    from pai_mcp import integrations, server as srv
+
+    key = tmp_path / "k"
+    kh = tmp_path / "kh"
+    key.write_text("k")
+    kh.write_text("kh")
+    monkeypatch.setattr(integrations, "_BEEPER_KEY", key)
+    monkeypatch.setattr(integrations, "_BEEPER_KNOWN_HOSTS", kh)
+
+    probe_calls = 0
+
+    def fake_ssh(tool, args, *, timeout_seconds):
+        nonlocal probe_calls
+        probe_calls += 1
+        return {"status": "connected_operational", "account_count": 2, "data": []}
+
+    monkeypatch.setattr(integrations, "_beeper_ssh_call", fake_ssh)
+    integrations.beeper_health_status(run_probe=True)
+    assert probe_calls == 1
+    # Warm available_integrations() uses cached health without forcing another SSH probe
+    res = integrations.available_integrations({"beeper:read"}, include_live_health=True)
+    assert probe_calls == 1
+    assert res["integrations"][0]["status"] == "connected_operational"
+
+    # Per-request auth_identity_var avoids extra client_capabilities HTTP fan-out
+    monkeypatch.setattr(srv, "client_capabilities", lambda: (_ for _ in ()).throw(AssertionError("should not call client_capabilities")))
+    tok = srv.auth_identity_var.set({"user": "owner", "client_id": "ext", "scopes": ["beeper:read"]})
+    try:
+        out = asyncio.run(srv.read_integration("beeper", "get_accounts", {}))
+        assert out["result"]["account_count"] == 2
+    finally:
+        srv.auth_identity_var.reset(tok)
+
+    assert srv._annotate_task_guidance({"status": "queued"})["workflow_classification"] == "QUEUED"
+    assert srv._annotate_task_guidance({"status": "running"})["workflow_classification"] == "RUNNING"
+    assert srv._annotate_task_guidance({"status": "completed"})["workflow_classification"] == "COMPLETED"
+    assert srv._annotate_task_guidance({"status": "failed", "error": "No active workspace selected"})["workflow_classification"] == "RECOVERABLE_CONFIGURATION_ERROR"
+    assert srv._annotate_task_guidance({"status": "failed", "error": "401 unauthorized"})["workflow_classification"] == "AUTHORIZATION_REQUIRED"
+
+
 @pytest.mark.parametrize("parent", [None, "parent"])
 def test_interactive_send_and_reply(monkeypatch, tmp_path, parent):
     from integrations.beeper import cli_executor as executor
     calls = []
-    monkeypatch.setattr(integrations, "_call_beeper_cli", executor.execute)
+    monkeypatch.setattr(integrations, "_call_beeper_cli", lambda tool, args, **kwargs: executor.execute(tool, args))
     monkeypatch.setattr(executor, "IDEMPOTENCY_DB", tmp_path / "state" / "ops.db")
     monkeypatch.setattr(executor, "_run", lambda argv, **kw: calls.append(argv) or b'{"messageID":"ok"}')
     args = dict(chat_id="group", text="fixture", reply_to=parent, request_id=str(uuid.uuid4()))

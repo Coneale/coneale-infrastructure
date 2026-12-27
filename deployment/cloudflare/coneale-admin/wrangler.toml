@@ -1,5 +1,11 @@
 name = "coneale-admin"
+account_id = "47330b9b7b40a0a10651f61cc391b84f"
 main = "worker.mjs"
 compatibility_date = "2026-12-01"
 workers_dev = false
 preview_urls = false
+
+[assets]
+directory = "../../../apps/coneale-showcase"
+binding = "ASSETS"
+run_worker_first = ["/pi/auth/*"]

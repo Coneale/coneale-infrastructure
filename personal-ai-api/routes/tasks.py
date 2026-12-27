@@ -16,10 +16,20 @@ from control_plane.authorization.scopes import (
     ScopeValidator,
     is_trusted_execution_client,
 )
+from control_plane.config import default_task_timeout_seconds, max_task_timeout_seconds
 from control_plane.storage import get_store
 from control_plane.approval_policy import approval_level
-from control_plane.owner_maintenance import OPERATION, APPROVED_STATUS, validate_request, owner_message
-from control_plane.execution_placement import is_control_plane_node, is_control_plane_node_id, PLACEMENT_ERROR, online_execution_nodes, NO_WORKERS
+from control_plane.owner_maintenance import (
+    APPROVED_STATUS, OPERATION, SWAP_OPERATIONS, owner_message, validate_request,
+)
+from control_plane.execution_placement import (
+    is_control_plane_node,
+    is_control_plane_node_id,
+    PLACEMENT_ERROR,
+    online_execution_nodes,
+    NO_WORKERS,
+    explain_worker_placement,
+)
 
 from ..auth.middleware import get_current_client, require_scope
 
@@ -52,6 +62,15 @@ class TaskCreate(BaseModel):
     required_scope: str | None = None
     reason: str | None = Field(default=None, max_length=300)
     expected_consequences: str | None = Field(default=None, max_length=300)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    idempotent: bool = False
+    max_attempts: int = Field(default=1, ge=1, le=5)
+    retry_backoff_seconds: int = Field(default=5, ge=1, le=300)
+    allow_offline_queue: bool = False
+    required_capabilities: list[str] = Field(default_factory=list, max_length=16)
+    required_tools: list[str] = Field(default_factory=list, max_length=16)
+    preferred_node: str | None = Field(default=None, max_length=80)
 
     @model_validator(mode="after")
     def limit_payload(self):
@@ -62,12 +81,14 @@ class TaskCreate(BaseModel):
 
 def _required_scope(operation: str, requested: str | None) -> str:
     mapping = {
+        "node_lifecycle": "services:manage",
         "exec": "terminal:execute",
         "shell": "terminal:execute",
         "service_status": "nodes:read",
         "service_restart": "services:manage",
         "package_manage": "services:manage",
         "admin_exec": "services:manage",
+        "remote_ssh_admin": "services:manage",
         OPERATION: "deploy:execute",
     }
     required = mapping.get(operation)
@@ -108,31 +129,76 @@ def submit_task(
     required = _required_scope(body.operation, body.required_scope)
     if not ScopeValidator.has_scope(client["scopes"], required):
         raise HTTPException(403, f"Operation requires {required}")
+    resolved_target = body.target_node
     if body.operation == OPERATION:
+        if resolved_target == "auto":
+            raise HTTPException(400, "owner_maintenance must explicitly target 'oracle'")
         try:
-            validate_request(body.target_node, body.payload)
+            validate_request(resolved_target, body.payload)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         task_id = "task_" + secrets.token_hex(12)
         needs_approval = True
         trusted_execution = False
     else:
-        if is_control_plane_node_id(body.target_node):
+        if resolved_target == "auto":
+            decision = explain_worker_placement(
+                get_store().list_nodes(),
+                target_node="auto",
+                required_capabilities=body.required_capabilities,
+                required_tools=body.required_tools,
+                preferred_node=body.preferred_node,
+            )
+            if not decision["selected_node"]:
+                raise HTTPException(
+                    409,
+                    {
+                        "reason_code": decision["reason_code"],
+                        "message": decision["explanation"],
+                        "missing_requirements": decision["missing_requirements"],
+                        "rejected_workers": decision["rejected_workers"],
+                    },
+                )
+            resolved_target = decision["selected_node"]
+        if is_control_plane_node_id(resolved_target):
             raise HTTPException(403, PLACEMENT_ERROR)
-        node = get_store().get_node(body.target_node)
+        node = get_store().get_node(resolved_target)
         if is_control_plane_node(node):
             raise HTTPException(403, PLACEMENT_ERROR)
         if not node:
-            raise HTTPException(404, f"Target node '{body.target_node}' is not registered")
-        if node.get("status") != "online":
+            raise HTTPException(404, f"Target node '{resolved_target}' is not registered")
+        if resolved_target == "lightning-01":
+            from control_plane.cloud.lightning import manager
+            managed = manager(get_store())
+            if managed is None: raise HTTPException(409,"Lightning lifecycle is not configured")
+            if body.operation == "node_lifecycle":
+                if set(body.payload)!={"action"} or body.payload["action"] not in {"start","stop"}:raise HTTPException(400,"Lifecycle accepts only action=start or action=stop")
+            else:
+                duration=body.timeout_seconds or body.payload.get("timeout_seconds",body.payload.get("timeout",default_task_timeout_seconds()))
+                if type(duration) is not int or duration<1 or duration>max_task_timeout_seconds():raise HTTPException(400,"Invalid managed task duration")
+                issue=managed.admission(duration)
+                if issue:raise HTTPException(409,{"reason_code":issue,"message":"Lightning cannot accept this workload under the free-only policy"})
+        elif body.operation == "node_lifecycle":raise HTTPException(400,"This lifecycle adapter manages lightning-01 only")
+        node_online = node.get("status") == "online"
+        if not node_online and not body.allow_offline_queue and resolved_target != "lightning-01":
             eligible = online_execution_nodes(get_store().list_nodes())
-            raise HTTPException(409, NO_WORKERS if not eligible else f"Execution node '{body.target_node}' is offline. Discover an online worker before submitting a task.")
-        if body.operation in {"admin_exec","package_manage"}:
+            raise HTTPException(409, NO_WORKERS if not eligible else f"Execution node '{resolved_target}' is offline. Discover an online worker before submitting a task.")
+        temp_remote_policy = None
+        if body.operation in {"admin_exec", "package_manage", "remote_ssh_admin"}:
             from control_plane.worker_admin import validate_operation,signer_ready
             if not ScopeValidator.has_scope(client["scopes"],"terminal:execute"):
                 raise HTTPException(403,"Worker administration also requires terminal:execute")
+            if body.operation == "remote_ssh_admin":
+                from control_plane.remote_ssh import load_temporary_access_policy
+
+                temp_remote_policy = load_temporary_access_policy(
+                    target_name=body.payload.get("target") if isinstance(body.payload, dict) else None,
+                    node_id=resolved_target,
+                    client_id=client["client_id"],
+                    user_identity=client["user"],
+                )
             try:
-                validate_operation(body.operation,body.payload)
+                validate_operation(body.operation, body.payload, temporary_policy=temp_remote_policy)
             except ValueError as exc:
                 raise HTTPException(400,str(exc)) from exc
             if not signer_ready() or node.get("metadata",{}).get("worker_admin_ready") is not True:
@@ -162,7 +228,13 @@ def submit_task(
                     or set(body.payload) - {"argv", "timeout"}
                 ):
                     needs_approval = True
-        if body.operation in {"admin_exec","package_manage"}:
+        if body.operation == "node_lifecycle":needs_approval=True;trusted_execution=False
+        temporary_policy_id = ""
+        if body.operation == "remote_ssh_admin" and temp_remote_policy and temp_remote_policy.get("skip_per_command_approval"):
+            needs_approval = False
+            trusted_execution = True
+            temporary_policy_id = str(temp_remote_policy["policy_id"])
+        elif body.operation in {"admin_exec", "package_manage", "remote_ssh_admin"}:
             # The owner-trusted execution optimization never skips this gate.
             needs_approval=True
             trusted_execution=False
@@ -197,6 +269,9 @@ def submit_task(
                     "Deploy only the Beeper CLI executor from exact reviewed Coneale main release "
                     f"{body.payload['release']} to the existing Oracle Beeper VM"
                 )
+            elif body.operation == OPERATION and body.payload.get("action") in SWAP_OPERATIONS:
+                operation = SWAP_OPERATIONS[body.payload["action"]]
+                reason = f"{operation.capitalize()} the dedicated Oracle swapfile using exact release {body.payload['release']}"
             else:
                 reason = f"Client {client['client_id']} requested {body.operation} on {body.target_node}; no more specific reason was supplied."
         if not consequences:
@@ -216,45 +291,175 @@ def submit_task(
                     "It preserves the authenticated Beeper profile and operation database, creates a protected backup, "
                     "checks the exact source checksum, performs a read-only account-list probe, and restores the prior executor if verification fails."
                 )
+            elif body.operation == OPERATION and body.payload.get("action") in SWAP_OPERATIONS:
+                operation = SWAP_OPERATIONS[body.payload["action"]]
+                consequences = (
+                    "Adds 4 GiB of swap on /var/oled and backs up fstab. Existing swap remains active."
+                    if operation == "activate" else
+                    "Removes the dedicated extension swap and its fstab entry after checking that it has no resident pages."
+                )
             elif body.operation == OPERATION:
                 consequences = "Applies the exact reviewed release to the Oracle control plane; service interruption is possible and health checks determine rollback."
             else:
                 consequences = f"Runs the requested {body.operation} operation on {body.target_node}; effects depend on the reviewed payload."
-    get_store().create_task(
-        {
-            "task_id": task_id,
-            "target_node": body.target_node,
-            "operation": body.operation,
-            "payload": body.payload,
-            "required_scope": required,
-            "client_id": client["client_id"],
-            "user_identity": client["user"],
-            "requires_approval": needs_approval,
-            # This is derived from the API's root-managed policy and authenticated
-            # OAuth identity, never copied from a caller-supplied field.
-            "trusted_execution": trusted_execution,
-            "approval_reason": reason,
-            "approval_consequences": consequences,
-        }
+    max_timeout = max_task_timeout_seconds()
+    payload_timeout = None
+    if isinstance(body.payload, dict):
+        raw_t = body.payload.get("timeout")
+        raw_ts = body.payload.get("timeout_seconds")
+        if raw_t is not None and raw_ts is not None and raw_t != raw_ts:
+            raise HTTPException(400, "Conflicting payload.timeout and payload.timeout_seconds")
+        payload_timeout = raw_ts if raw_ts is not None else raw_t
+    if payload_timeout is not None:
+        if type(payload_timeout) is not int or not 1 <= payload_timeout <= max_timeout:
+            raise HTTPException(400, f"payload timeout must be an integer from 1 to {max_timeout} seconds")
+    effective_timeout = body.timeout_seconds if body.timeout_seconds is not None else (
+        payload_timeout if payload_timeout is not None else default_task_timeout_seconds()
     )
-    AuditLogger().log(
-        client["client_id"],
-        client["user"],
-        body.target_node,
-        f"tasks:submit:{body.operation}",
-        body.payload.get("resource", ""),
-        "required" if needs_approval else "not_required",
-        "approval_required" if needs_approval else "queued",
-        request.client.host if request.client else None,
-        {
-            "task_id": task_id,
-            "execution_policy": "owner_trusted" if trusted_execution else "standard",
-        },
+    if not 1 <= effective_timeout <= max_timeout:
+        raise HTTPException(400, f"timeout_seconds must be between 1 and {max_timeout}")
+    initial_status = (
+        "approval_required"
+        if needs_approval
+        else ("waiting_for_worker" if body.operation != OPERATION and not locals().get("node_online", True) else "queued")
     )
-    response = get_store().get_task(task_id)
+    temporary_policy_id = locals().get("temporary_policy_id", "")
+    initial_approval_digest = ""
+    initial_approval_expires = None
+    if temporary_policy_id:
+        from control_plane.worker_admin import task_approval_digest
+        if not reason:
+            reason = f"Owner-authorized 24h temporary access policy ({temporary_policy_id})"
+        if not consequences:
+            consequences = f"Executes authorized remote SSH operation on {body.payload.get('target')} under temporary 24h policy expiring {temp_remote_policy.get('expires_at')}."
+        initial_approval_digest = task_approval_digest(
+            {
+                "task_id": task_id,
+                "target_node": resolved_target,
+                "operation": body.operation,
+                "payload": body.payload,
+                "client_id": client["client_id"],
+                "user_identity": client["user"],
+                "approval_reason": reason,
+                "approval_consequences": consequences,
+            }
+        )
+        initial_approval_expires = temp_remote_policy.get("expires_at")
+    try:
+        response, deduplicated = get_store().create_or_reuse_task(
+            {
+                "task_id": task_id,
+                "target_node": resolved_target,
+                "operation": body.operation,
+                "payload": body.payload,
+                "required_scope": required,
+                "client_id": client["client_id"],
+                "user_identity": client["user"],
+                "requires_approval": needs_approval,
+                # This is derived from the API's root-managed policy and authenticated
+                # OAuth identity, never copied from a caller-supplied field.
+                "trusted_execution": trusted_execution,
+                "approval_reason": reason,
+                "approval_consequences": consequences,
+                "approval_digest": initial_approval_digest,
+                "approval_expires_at": initial_approval_expires,
+                "temporary_policy_id": temporary_policy_id,
+                "timeout_seconds": effective_timeout,
+                "idempotency_key": body.idempotency_key,
+                "idempotent": body.idempotent,
+                "max_attempts": body.max_attempts,
+                "retry_backoff_seconds": body.retry_backoff_seconds,
+                "initial_status": initial_status,
+            }
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not deduplicated:
+        AuditLogger().log(
+            client["client_id"],
+            client["user"],
+            resolved_target,
+            f"tasks:submit:{body.operation}",
+            body.payload.get("resource", ""),
+            "required" if needs_approval else "not_required",
+            initial_status,
+            request.client.host if request.client else None,
+            {
+                "task_id": task_id,
+                "execution_policy": (
+                    f"temporary_access:{temporary_policy_id}"
+                    if temporary_policy_id
+                    else ("owner_trusted" if trusted_execution else "standard")
+                ),
+                "timeout_seconds": effective_timeout,
+                "idempotent": body.idempotent,
+            },
+        )
     if response:
         response.pop("trusted_execution", None)
+        if deduplicated:
+            response["deduplicated"] = True
     return _approval_metadata(response) if response else response
+
+
+@router.get("/tasks")
+def list_tasks(
+    status: str | None = None,
+    target_node: str | None = None,
+    operation: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    client: dict = Depends(get_current_client),
+):
+    """List task history scoped to the caller (or all clients for nodes:admin)."""
+    client_filter = None if "nodes:admin" in client["scopes"] else client["client_id"]
+    tasks = get_store().list_tasks(
+        client_id=client_filter,
+        status=status,
+        target_node=target_node,
+        operation=operation,
+        since=since,
+        until=until,
+        limit=limit,
+        offset=offset,
+    )
+    sanitized = []
+    for item in tasks:
+        item.pop("trusted_execution", None)
+        sanitized.append(_approval_metadata(item))
+    return {"tasks": sanitized, "count": len(sanitized), "limit": max(1, min(limit, 200)), "offset": max(0, offset)}
+
+
+@router.get("/deployments")
+def list_deployments(
+    limit: int = 10,
+    client: dict = Depends(require_scope("nodes:read")),
+):
+    """Return non-sensitive Coneale deployment status records without exposing private task payloads."""
+    bounded = max(1, min(limit, 50))
+    rows = get_store().list_tasks(operation=OPERATION, limit=bounded)
+    deployments = []
+    for row in rows:
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        result = row.get("result") if isinstance(row.get("result"), dict) else {}
+        deployments.append({
+            "task_id": row["task_id"],
+            "target_node": row.get("target_node"),
+            "action": payload.get("action"),
+            "release": payload.get("release") or payload.get("revision"),
+            "status": row.get("status"),
+            "lifecycle_state": row.get("lifecycle_state"),
+            "requires_approval": bool(row.get("requires_approval")),
+            "approved": bool(row.get("approved")),
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+            "completed_at": row.get("completed_at"),
+            "verification": result.get("verification"),
+            "error": row.get("error"),
+        })
+    return {"deployments": deployments, "count": len(deployments)}
 
 
 @router.get("/tasks/pending-approval")
@@ -304,6 +509,19 @@ def get_owner_overview(client: dict = Depends(require_scope("tasks:approve"))):
     return {"workers": workers, "pending": pending, "operations": [dict(row) for row in operations], "native_connector_clients": list(native.values())}
 
 
+@router.get("/tasks/provider-alerts")
+def provider_alerts(client: dict=Depends(require_scope("tasks:approve"))):
+    if client.get("client_type")!="approval-bridge":raise HTTPException(403,"Approval relay identity required")
+    from control_plane.cloud.lightning import manager
+    m=manager(get_store())
+    if m is None:return {"alerts":[]}
+    state=m.view()
+    if not state.get("owner_attention_required"):return {"alerts":[]}
+    import hashlib
+    code=hashlib.sha256(str(state.get("session_started_at")).encode()).hexdigest()[:20]
+    return {"alerts":[{"id":"lightning-"+code,"message":"Coneale cannot confirm Lightning Studio shutdown. Check scratch-studio-devbox immediately in Lightning to prevent paid usage. Automatic new work is blocked."}]}
+
+
 @router.get("/tasks/{task_id}")
 def get_task(
     task_id: str,
@@ -329,7 +547,7 @@ def get_task(
     if wait_seconds:
         initial_status = task.get("status")
         deadline = time.monotonic() + wait_seconds
-        terminal = {"completed", "failed", "rejected", "expired", "cancelled"}
+        terminal = {"completed", "failed", "rejected", "expired", "cancelled", "timed_out", "interrupted"}
         while time.monotonic() < deadline:
             if task.get("status") in terminal or task.get("status") != initial_status:
                 break
@@ -346,6 +564,34 @@ def get_task(
             task["wait_timed_out"] = True
     task.pop("trusted_execution", None)
     return _approval_metadata(task)
+
+
+@router.get("/tasks/{task_id}/logs")
+def get_task_logs(
+    task_id: str,
+    after_seq: int = 0,
+    limit: int = 100,
+    client: dict = Depends(get_current_client),
+):
+    """Retrieve bounded streaming log chunks and progress for an owned task."""
+    task = get_store().get_task(task_id)
+    if not task:
+        raise HTTPException(404, "Task not found")
+    if task["client_id"] != client["client_id"] and "nodes:admin" not in client["scopes"]:
+        raise HTTPException(403, "Task belongs to another client")
+    chunks = get_store().get_task_logs(task_id, after_seq=after_seq, limit=limit)
+    next_seq = chunks[-1]["seq"] if chunks else after_seq
+    return {
+        "task_id": task_id,
+        "status": task["status"],
+        "lifecycle_state": task.get("lifecycle_state"),
+        "progress_percent": task.get("progress_percent"),
+        "progress_message": task.get("progress_message", ""),
+        "stdout_tail": task.get("stdout_tail", ""),
+        "stderr_tail": task.get("stderr_tail", ""),
+        "chunks": chunks,
+        "next_seq": next_seq,
+    }
 
 
 @router.post("/tasks/{task_id}/approve")
@@ -420,24 +666,27 @@ def cancel_task(
     request: Request,
     client: dict = Depends(require_scope("tasks:approve")),
 ):
-    """Owner-only cancellation for work that has not started executing."""
+    """Owner-only cancellation for pending, queued, or running worker tasks."""
     if client["client_type"] == "external-brain":
         raise HTTPException(403, "External-brain clients cannot cancel owner tasks")
     task = get_store().get_task(task_id)
     if not task:
         raise HTTPException(404, "Task not found")
-    if task["status"] not in {"approval_required", "queued", APPROVED_STATUS}:
-        raise HTTPException(409, "Task has been claimed or is already terminal")
-    if not get_store().cancel_task(task_id):
-        raise HTTPException(409, "Task was claimed or changed before cancellation")
+    if task["status"] not in {"approval_required", "queued", "waiting_for_worker", "running", APPROVED_STATUS}:
+        raise HTTPException(409, "Task is already terminal or cancelling")
+    if task["status"] == "running" and task["operation"] == OPERATION:
+        raise HTTPException(409, "Active Oracle maintenance task cannot be aborted mid-rollback")
+    outcome = get_store().cancel_task(task_id)
+    if not outcome:
+        raise HTTPException(409, "Task state changed before cancellation")
     AuditLogger().log(
         client["client_id"],
         client["user"],
         task["target_node"],
-        "tasks:cancel",
+        "tasks:cancel" if outcome == "cancelled" else "tasks:cancel_requested",
         task_id,
-        "cancelled",
-        "cancelled",
+        outcome,
+        outcome,
         request.client.host if request.client else None,
     )
     cancelled = get_store().get_task(task_id)

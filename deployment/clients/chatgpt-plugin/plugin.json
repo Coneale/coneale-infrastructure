@@ -3,7 +3,7 @@
   "name": "coneale-personal-ai",
   "version": "0.1.0",
   "description": "Connect the owner's private Coneale infrastructure to an external reasoning client.",
-  "repository": "https://github.com/bchbenjamin/coneale-infrastructure",
+  "repository": "https://github.com/Coneale/coneale-infrastructure",
   "extensions": {
     "com.openai": {
       "interface": {

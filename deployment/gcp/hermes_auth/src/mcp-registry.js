@@ -2,6 +2,9 @@ import { randomBytes,createCipheriv,createDecipheriv,timingSafeEqual,createHash 
 import { readFile,writeFile,rename,unlink } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { endpoint,withMcp,discover } from './mcp-upstream.js';
+import { refreshOAuthTokens, revokeOAuthToken } from './mcp-oauth.js';
+
+function normalizeEndpointUrl(raw){const u=endpoint(raw);return `${u.origin}${u.pathname.replace(/\/+$/,'')||''}`;}
 
 const clientPattern=/^[A-Za-z0-9_.:-]{1,160}$/;
 const idPattern=/^[a-z][a-z0-9-]{1,39}$/;
@@ -23,7 +26,10 @@ export function selection(form){
   if(!idPattern.test(name)||!clients.length||clients.length>30||clients.some(value=>!clientPattern.test(value))||token.length>2048||/[\r\n\x00]/.test(token)||!tools.length||tools.length>100||tools.some(t=>!toolPattern.test(t)))throw Error('Invalid connection fields');
   const writes=[...new Set(values(form.writes??form.write).map(s=>String(s).trim()).filter(Boolean))];
   if(writes.some(tool=>!tools.includes(tool))||writes.length&&!['yes',true].includes(form.write_ack))throw Error('Write tools require explicit owner review');
-  return {name:'custom-'+name,url,token,inventorySelection:tools,clients,writes,credentialClients};
+  const explicitName=Boolean(String(form.name||'').trim());
+  const oauth=(form.oauth&&typeof form.oauth==='object')?form.oauth:null;
+  const authType=oauth?'oauth':(token?'bearer':'none');
+  return {name:'custom-'+name,explicitName,url,token,auth_type:authType,oauth,transport:String(form.transport||'streamable_http'),inventorySelection:tools,clients,writes,credentialClients};
 }
 export class Registry {
   constructor(path,key,transport=withMcp){if(key.length!==32)throw Error('Invalid registry key');this.path=path;this.key=key;this.transport=transport;this.queue=Promise.resolve();}
@@ -52,6 +58,34 @@ export class Registry {
     finally{await unlink(file).catch(()=>{});}
   }
   mutate(fn){const next=this.queue.then(async()=>{const rows=await this.load();await fn(rows);await this.save(rows);});this.queue=next.catch(()=>{});return next;}
+  async _activeToken(row, refreshFn = refreshOAuthTokens) {
+    if (row.oauth && row.oauth.access_token) {
+      if (row.oauth.expires_at && row.oauth.refresh_token && Date.now() >= row.oauth.expires_at - 60000) {
+        try {
+          const refreshed = await refreshFn(row.oauth.meta, row.oauth.client, row.oauth.refresh_token);
+          await this.mutate(rows => {
+            const target = rows.find(item => item.name === row.name);
+            if (target?.oauth) {
+              target.oauth.access_token = refreshed.access_token;
+              target.oauth.refresh_token = refreshed.refresh_token;
+              target.oauth.expires_at = refreshed.expires_at;
+              target.token = refreshed.access_token;
+              target.last_error = null;
+            }
+          });
+          return refreshed.access_token;
+        } catch {
+          await this.mutate(rows => {
+            const target = rows.find(item => item.name === row.name);
+            if (target) target.last_error = 'oauth_refresh_failed';
+          });
+          throw Error('Upstream HTTP 401');
+        }
+      }
+      return row.oauth.access_token;
+    }
+    return row.token || '';
+  }
   async preview(url,token){
     if(typeof token!=='string'||token.length>2048||/[\r\n\x00]/.test(token))throw Error('Invalid token');
     const tools=await this.transport(endpoint(url).href,token,discover);
@@ -62,7 +96,8 @@ export class Registry {
   }
   async add(form){
     const row=selection(form);
-    const tools=await this.transport(row.url,row.token,discover);
+    const tokenForDiscovery=row.oauth?.access_token||row.token||'';
+    const tools=await this.transport(row.url,tokenForDiscovery,discover);
     const approved=tools.filter(t=>row.inventorySelection.includes(t.name));
     if(approved.length!==row.inventorySelection.length||new Set(approved.map(t=>t.name)).size!==approved.length)throw Error('Every selected tool must be present in the discovered inventory');
     if(approved.some(t=>!t.read_only&&!row.writes.includes(t.name)))throw Error('Non-read-only tools require an explicit write grant');
@@ -71,16 +106,27 @@ export class Registry {
     // tool grant does not silently activate the connection.
     row.enabled=false;
     row.created_at=new Date().toISOString();
+    if(row.oauth?.access_token&&!row.token)row.token=row.oauth.access_token;
     if(Buffer.byteLength(JSON.stringify(row.inventory))>16000)throw Error('Tool schema inventory too large');
     row.grants=row.clients.map(client=>({client,read_tools:approved.filter(t=>t.read_only&&!row.writes.includes(t.name)).map(t=>t.name),write_tools:row.writes.filter(name=>approved.some(t=>t.name===name)),use_owner_credential:row.credentialClients.includes(client)}));
-    delete row.clients;delete row.writes;delete row.inventorySelection;delete row.credentialClients;
+    const explicitName=row.explicitName;
+    delete row.clients;delete row.writes;delete row.inventorySelection;delete row.credentialClients;delete row.explicitName;
     await this.mutate(rows=>{
-      if(rows.some(r=>r.name===row.name))throw Error('Connection already exists; remove first to replace');
+      const norm=normalizeEndpointUrl(row.url);
+      if(rows.some(r=>r.name===row.name||(!explicitName&&normalizeEndpointUrl(r.url)===norm)))throw Error('Connection already exists; remove first to replace');
       if(rows.length>=30)throw Error('Registry is full');
       rows.push(row);
     });
   }
-  async remove(name){if(!/^custom-[a-z][a-z0-9-]{1,39}$/.test(name))throw Error('Invalid ID');await this.mutate(rows=>{const i=rows.findIndex(r=>r.name===name);if(i<0)throw Error('Unknown connection');rows.splice(i,1);});}
+  async remove(name){
+    if(!/^custom-[a-z][a-z0-9-]{1,39}$/.test(name))throw Error('Invalid ID');
+    let removed=null;
+    await this.mutate(rows=>{const i=rows.findIndex(r=>r.name===name);if(i<0)throw Error('Unknown connection');removed=rows[i];rows.splice(i,1);});
+    if(removed?.oauth?.meta&&removed?.oauth?.client){
+      const tok=removed.oauth.refresh_token||removed.oauth.access_token;
+      if(tok)await revokeOAuthToken(removed.oauth.meta,removed.oauth.client,tok).catch(()=>{});
+    }
+  }
   async setEnabled(name,enabled){
     if(typeof enabled!=='boolean')throw Error('Invalid connection state');
     await this.mutate(rows=>{
@@ -93,7 +139,8 @@ export class Registry {
     const row=(await this.load()).find(r=>r.name===name);
     if(!row)throw Error('Unknown connection');
     try{
-      const current=await this.transport(row.url,row.token,discover);
+      const activeToken=await this._activeToken(row);
+      const current=await this.transport(row.url,activeToken,discover);
       const unchanged=row.inventory.every(approved=>current.some(tool=>tool.name===approved.name&&tool.read_only===approved.read_only
         &&tool.description===approved.description&&JSON.stringify(tool.inputSchema)===JSON.stringify(approved.inputSchema)));
       await this.mutate(rows=>{const target=rows.find(item=>item.name===name);if(target){target.last_checked_at=new Date().toISOString();if(unchanged){target.last_success_at=target.last_checked_at;target.last_error=null;}else target.last_error='tool_inventory_changed';}});
@@ -104,11 +151,11 @@ export class Registry {
     }
   }
   grants(row){return row.grants||((row.client&&Array.isArray(row.tools))?[{client:row.client,read_tools:row.tools,write_tools:[]}]:[]);}
-  async adminList(){return (await this.load()).map(row=>({name:row.name,url:row.url,enabled:row.enabled!==false,credential_configured:typeof row.token==='string'&&row.token.length>0,created_at:row.created_at||null,last_checked_at:row.last_checked_at||null,last_success_at:row.last_success_at||null,last_error:row.last_error||null,tools:(row.inventory||[]).map(t=>({name:t.name,description:t.description,read_only:t.read_only===true})),clients:this.grants(row).map(g=>({client:g.client,read_tools:g.read_tools||[],write_tools:g.write_tools||[],uses_owner_credential:g.use_owner_credential===true}))}));}
+  async adminList(){return (await this.load()).map(row=>({name:row.name,url:row.url,auth_type:row.auth_type||(row.oauth?'oauth':(row.token?'bearer':'none')),transport:row.transport||'streamable_http',enabled:row.enabled!==false,credential_configured:(typeof row.token==='string'&&row.token.length>0)||Boolean(row.oauth?.access_token),oauth_expires_at:row.oauth?.expires_at||null,created_at:row.created_at||null,last_checked_at:row.last_checked_at||null,last_success_at:row.last_success_at||null,last_error:row.last_error||null,tools:(row.inventory||[]).map(t=>({name:t.name,description:t.description,read_only:t.read_only===true})),clients:this.grants(row).map(g=>({client:g.client,read_tools:g.read_tools||[],write_tools:g.write_tools||[],uses_owner_credential:g.use_owner_credential===true}))}));}
   async list(client){return (await this.load()).filter(r=>r.enabled!==false).flatMap(row=>{
     const grant=this.grants(row).find(g=>g.client===client);if(!grant)return [];
     const allowed=[...new Set([...(grant.read_tools||[]),...(grant.write_tools||[])])];
-    return [{name:row.name,configured:true,allowed_tools:allowed,read_tools:grant.read_tools||[],write_tools:grant.write_tools||[],authenticated:grant.use_owner_credential===true,tools:(row.inventory||[]).filter(t=>allowed.includes(t.name))}];
+    return [{name:row.name,configured:true,auth_type:row.auth_type||(row.oauth?'oauth':(row.token?'bearer':'none')),transport:row.transport||'streamable_http',allowed_tools:allowed,read_tools:grant.read_tools||[],write_tools:grant.write_tools||[],authenticated:grant.use_owner_credential===true,tools:(row.inventory||[]).filter(t=>allowed.includes(t.name))}];
   });}
   async setGrant(name,client,readTools,writeTools=[],writeAck=false,useOwnerCredential=false){
     if(!clientPattern.test(client)||!Array.isArray(readTools)||!Array.isArray(writeTools)||readTools.length+writeTools.length>100)throw Error('Invalid client permission');
@@ -125,18 +172,54 @@ export class Registry {
     const row=(await this.load()).find(r=>r.enabled!==false&&r.name===name&&this.grants(r).some(g=>g.client===client&&(mode==='read'?(g.read_tools||[]).includes(tool):(g.write_tools||[]).includes(tool))));
     if(!row)throw Error('Tool not authorized for this client');
     const grant=this.grants(row).find(g=>g.client===client);
-    const upstreamToken=grant?.use_owner_credential?row.token:'';
+    const upstreamToken=grant?.use_owner_credential?await this._activeToken(row):'';
     try{return await this.transport(row.url,upstreamToken,async send=>{
       const tools=await discover(send),current=tools.find(t=>t.name===tool),approved=row.inventory.find(t=>t.name===tool);
       if(!current||JSON.stringify(current.inputSchema)!==JSON.stringify(approved.inputSchema)||current.description!==approved.description||current.read_only!==approved.read_only)throw Error('Tool changed; owner must review again');
       const result=await send('tools/call',{name:tool,arguments:args});
       const clean={integration:name,tool,is_error:!!result.isError,result:result.structuredContent??(result.content||[]).filter(x=>x.type==='text').map(x=>String(x.text))};
       let output=JSON.stringify(clean);
-      if(row.token&&output.includes(row.token))throw Error('Credential-like output withheld');
+      if(upstreamToken&&output.includes(upstreamToken))throw Error('Credential-like output withheld');
       if(Buffer.byteLength(output)>64000)throw Error('Result exceeds limit');
       return clean;
     }).then(async result=>{await this.mutate(rows=>{const target=rows.find(item=>item.name===name);if(target){target.last_checked_at=new Date().toISOString();target.last_success_at=target.last_checked_at;target.last_error=null;}});return result;});
     }catch(error){await this.mutate(rows=>{const target=rows.find(item=>item.name===name);if(target){target.last_checked_at=new Date().toISOString();target.last_error=error?.message==='Upstream HTTP 401'?'authentication_required':'connection_failed';}});throw error;}
+  }
+  async migrateNativeConnections(entries, defaultClients = []) {
+    const summary = { migrated: [], skipped: [] };
+    if (!Array.isArray(entries)) return summary;
+    for (const entry of entries) {
+      try {
+        const url = endpoint(String(entry.url || '')).href;
+        const norm = normalizeEndpointUrl(url);
+        const existing = await this.load();
+        if (existing.some(r => normalizeEndpointUrl(r.url) === norm)) {
+          summary.skipped.push({ url, reason: 'already_registered' });
+          continue;
+        }
+        const tools = (entry.tools || []).filter(t => toolPattern.test(t));
+        const writes = (entry.writes || []).filter(t => tools.includes(t));
+        if (!tools.length || !defaultClients.length) {
+          summary.skipped.push({ url, reason: 'missing_tools_or_clients' });
+          continue;
+        }
+        await this.add({
+          url,
+          name: entry.name || '',
+          token: entry.bearer || '',
+          oauth: entry.oauth || null,
+          tools,
+          writes,
+          write_ack: writes.length > 0,
+          clients: defaultClients,
+          credential_clients: (entry.bearer || entry.oauth) ? defaultClients : [],
+        });
+        summary.migrated.push({ url, name: entry.name || norm });
+      } catch {
+        summary.skipped.push({ url: String(entry?.url || ''), reason: 'invalid_or_unreachable' });
+      }
+    }
+    return summary;
   }
 }
 export function broker(registry,token){
