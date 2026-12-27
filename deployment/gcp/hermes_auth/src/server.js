@@ -25,6 +25,7 @@ import { availableParallelism, loadavg } from 'node:os';
 import { renderInteraction, loginBody, consentBody, escapeHtml } from './interaction-ui.js';
 import { createPgAdapter, getPool, audit } from './pg-adapter.js';
 import { authenticateOwner, recordOwnerLogin, requestId, setAuthDatabaseForTests } from './owner-auth.js';
+import { OWNER_SESSION_MS, ownerSessionExpiry, isOwnerSessionActive } from './owner-session.js';
 import { selectedConsentScopes, MCP_RESOURCE, OIDC_SCOPES, PUBLIC_SCOPES, PORTFOLIO_SCOPES, portfolioClients, resourceScopesFor, consentRequest, canIntrospect, supportedClientIdDocument, supportedChatGptCimdClient } from './policy.js';
 
 const REQUIRED = ['OIDC_ISSUER','OIDC_RESOURCE','OIDC_COOKIE_KEY','PAI_OAUTH_INTROSPECTION_ID','PAI_OAUTH_INTROSPECTION_SECRET','HERMES_AUTH_DATABASE_URL','HERMES_OWNER_USER_ID','HERMES_OWNER_EMAIL','HERMES_PASSWORD_HASH','HERMES_TOTP_SECRET'];
@@ -227,7 +228,7 @@ function interactionPage(ctx, { title, subtitle, body, status=200, ownerControls
   // Owner controls have their own token, shared across review tabs. OAuth
   // interactions retain their independently rotated token.
   const csrf=typeof existing==='string'&&/^[A-Za-z0-9_-]{43}$/.test(existing)?existing:csrfToken();
-  ctx.cookies.set(cookieName, csrf, { httpOnly: true, secure: true, sameSite: 'strict', path: '/', maxAge: ownerControls?600000:300000 });
+  ctx.cookies.set(cookieName, csrf, { httpOnly: true, secure: true, sameSite: 'strict', path: '/', maxAge: ownerControls?OWNER_SESSION_MS:300000 });
   const page=renderInteraction({ title, subtitle, body, csrf, clientId });
   ctx.status=status;
   ctx.type='html';
@@ -335,10 +336,7 @@ router.post('/auth/interaction/:uid/deny', async (ctx) => {
 // The existing owner identity protects management. Never expose these actions
 // through an external MCP token or an inference model. Telegram links here.
 const ADMIN_COOKIE='__Host-hermes-grant-admin';
-function adminActive(ctx) {
-  const expiry=Number(ctx.cookies.get(ADMIN_COOKIE,{signed:true}));
-  return Number.isFinite(expiry) && expiry>Date.now() && expiry<=Date.now()+600000;
-}
+function adminActive(ctx) { return isOwnerSessionActive(ctx.cookies.get(ADMIN_COOKIE,{signed:true}),Date.now()); }
 const APPROVAL_COOKIE='__Host-hermes-approval-session';
 const APPROVAL_SESSION_MS=8*60*60*1000;
 function approvalActive(ctx) {
@@ -387,7 +385,7 @@ router.post('/auth/sessions/login', async ctx => {
   const owner=await authenticateOwner(ctx.request.body?.method,ctx.request.body?.email,ctx.request.body?.credential,requestId(ctx));
   if (!owner) return adminPage(ctx,'Invalid credentials or too many attempts.',401);
   await recordOwnerLogin(owner,requestId(ctx));
-  ctx.cookies.set(ADMIN_COOKIE,String(Date.now()+600000),{signed:true,secure:true,httpOnly:true,sameSite:'strict',path:'/',maxAge:600000});
+  ctx.cookies.set(ADMIN_COOKIE,String(ownerSessionExpiry()),{signed:true,secure:true,httpOnly:true,sameSite:'strict',path:'/',maxAge:OWNER_SESSION_MS});
   ctx.redirect('/pi/auth/sessions');ctx.status=303;
 });
 router.post('/auth/sessions/change', async ctx => {
@@ -621,7 +619,9 @@ async function nodesPage(ctx){
       +'<dt>Memory / Storage</dt><dd>'+escapeHtml(memAvail+' free / '+memTot+' · '+storage)+'</dd>'
       +'<dt>Desktop / Browser</dt><dd>'+escapeHtml(desktopLabel+' · '+(m.browser_binary||'none'))+'</dd>'
       +'<dt>Workload eligibility</dt><dd>'+escapeHtml(workloads.join(', ')||'offline/blocked')+'</dd>'
-      +'<dt>Capabilities / Tools</dt><dd>'+escapeHtml(caps+' | '+tools)+'</dd></dl></article>';
+      +'<dt>Capabilities / Tools</dt><dd>'+escapeHtml(caps+' | '+tools)+'</dd></dl>'
+      +((n.tier==='control_plane'||n.tier==='primary_worker'||n.execution_role==='control_plane'||['oracle','control-plane','pi5'].includes(n.node_id))?'':'<form method="post" action="/pi/auth/nodes" class="node-revoke-form"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="node_id" value="'+escapeHtml(n.node_id)+'"><label class="permission-check"><input type="checkbox" name="confirm" value="yes" required><span>Confirm removal of this execution-node registration. This does not shut down or erase the machine.</span></label><div class="actions"><button class="secondary" name="action" value="remove">Remove execution node</button></div></form>')
+      +'</article>';
   }).join('');
   const previewBox='<section class="panel"><h2>Execution placement preview</h2>'
     +'<form method="get" action="/pi/auth/nodes" class="inline-grid">'
@@ -632,7 +632,8 @@ async function nodesPage(ctx){
     +(preview?'<p>Decision: '+statusPill(preview.reason_code)+' Selected: <span class="mono">'+escapeHtml(preview.selected_node||'none')+'</span> — '+escapeHtml(preview.explanation||'')+'</p>'
       +(preview.rejected_workers?.length?'<ul>'+preview.rejected_workers.map(r=>'<li><span class="mono">'+escapeHtml(r.node_id)+'</span> ('+escapeHtml(r.status)+'): '+escapeHtml((r.reasons||[]).join('; '))+'</li>').join('')+'</ul>':'')
       :'<p class="hint">Placement preview unavailable.</p>')+'</section>';
-  ownerPage(ctx,{title:'Execution nodes',subtitle:'Authoritative worker inventory, hardware utilization, workload eligibility, and placement preview.',body:ownerNavigation+nodes.map(managedNodePanel).join('')+previewBox+(nodes.length?'<div class="console-grid">'+cards+'</div>':'<p class="empty-state">No execution workers registered or API unavailable.</p>')});
+  const notice=String(ctx.query?.notice||'').slice(0,300);
+  ownerPage(ctx,{title:'Execution nodes',subtitle:'Authoritative worker inventory, hardware utilization, workload eligibility, and placement preview.',body:ownerNavigation+(notice?'<p class="admin-feedback" role="status">'+escapeHtml(notice)+'</p>':'')+nodes.map(managedNodePanel).join('')+previewBox+(nodes.length?'<div class="console-grid">'+cards+'</div>':'<p class="empty-state">No execution workers registered or API unavailable.</p>')});
 }
 async function cloudPage(ctx,notice=''){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
@@ -790,6 +791,17 @@ router.get('/auth/overview',overviewPage);
 router.get('/auth/nodes',nodesPage);
 router.post('/auth/nodes',async ctx=>{
  if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+ const nodeId=String(ctx.request.body?.node_id||'');
+ if(ctx.request.body?.action==='remove'){
+  if(!/^[A-Za-z0-9._-]{1,80}$/.test(nodeId)||ctx.request.body?.confirm!=='yes'){ctx.status=400;return;}
+  const node=await paiApi('/v1/nodes/'+encodeURIComponent(nodeId));
+  if(!node){ctx.status=404;ctx.body='Execution node not found. Nothing was removed.';return;}
+  if(node.tier==='control_plane'||node.tier==='primary_worker'||node.execution_role==='control_plane'||['oracle','control-plane','pi5'].includes(nodeId)){ctx.status=403;ctx.body='Protected control-plane registrations cannot be removed here.';return;}
+  const removed=await paiApi('/v1/nodes/'+encodeURIComponent(nodeId),'DELETE');
+  if(removed?.status!=='revoked'){ctx.status=503;ctx.body='Node revocation was not confirmed. Refresh inventory before retrying.';return;}
+  await audit(db,'owner_node_revoke',process.env.HERMES_OWNER_USER_ID,nodeId,'success',requestId(ctx));
+  ctx.redirect('/pi/auth/nodes?notice='+encodeURIComponent('Registration '+nodeId+' revoked. Machine not shut down or erased.'));ctx.status=303;return;
+ }
  if(ctx.request.body?.node_id!=='lightning-01'||ctx.request.body?.action!=='stop'||ctx.request.body?.confirm!=='yes'){ctx.status=400;return;}
  const result=await paiApi('/v1/tasks','POST',{target_node:'lightning-01',operation:'node_lifecycle',payload:{action:'stop'},timeout_seconds:300,allow_offline_queue:true,reason:'Owner requested Lightning provider shutdown',expected_consequences:'Interrupts active workloads and asks Lightning to stop the Studio. Completion requires provider confirmation.'});
  if(!result?.task_id){ctx.status=503;ctx.body='Lifecycle request was not accepted. No shutdown is confirmed.';return;}
@@ -887,10 +899,14 @@ router.get('/auth/settings',settingsPage);
 router.get('/auth/skills',skillsPage);
 async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativeNotice='',previewUrl='',manualAuth=false,failed=false,oauthState=null){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  const [overview,skills,entries,nativeData,grants,beeperHealth,cloudSummary]=await Promise.all([
+  const [overview,skills,entries,nativeData,grants,beeperHealth,cloudSummary,cliStatus,nodeInventory]=await Promise.all([
     overviewSections(),sharedSkills(),mcpRegistry?.adminList().catch(()=>null),nativeRequest({operation:'list'}).catch(()=>null),
-    listGrants(db,process.env.HERMES_OWNER_USER_ID).catch(()=>[]),mcpApi('/beeper/health'),paiApi('/v1/cloud/summary')
+    listGrants(db,process.env.HERMES_OWNER_USER_ID).catch(()=>[]),mcpApi('/beeper/health'),paiApi('/v1/cloud/summary'),
+    paiApi('/v1/cloud/cli-status?run_auth_check=true'),paiApi('/v1/nodes')
   ]);
+  const cliRows=cliStatus?.control_plane_clis||[];
+  const instaboxNode=(nodeInventory?.nodes||[]).find(n=>n.node_id==='instabox');
+  const cliForProvider={neon:'neonctl',turso:'turso',cloudflare:'wrangler',github:'gh',render:'render',vercel:'vercel',lightning:'lightning'};
   const serviceProviders=(cloudSummary?.providers||[]).filter(p=>!['oci','gcp'].includes(p.provider));
   const builtinPanel='<section class="panel"><h2>Core &amp; provider integrations</h2><div class="console-grid">'
     +'<article class="console-card"><h3>Beeper (Oracle VM) '+(beeperHealth?statusPill(beeperHealth.state):statusPill('unknown'))+'</h3>'
@@ -900,13 +916,26 @@ async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativ
     +'<article class="console-card"><h3>Monid MCP '+statusPill(entries?.some(e=>String(e.url||'').includes('monid.ai'))?'connected':'available_to_connect')+'</h3>'
     +'<p class="mono">https://mcp.monid.ai/v1</p><p>Supports MCP OAuth PKCE via Clerk discovery.</p>'
     +'<form method="post" action="/pi/auth/connections"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="url" value="https://mcp.monid.ai/v1"><button class="secondary" name="operation" value="discover">Connect Monid</button></form></article>'
-    +'<article class="console-card"><h3>InstaBox MCP '+statusPill(entries?.some(e=>String(e.url||'').includes('instabox.sh'))?'connected':'authorization_required')+'</h3>'
-    +'<p class="mono">https://api.instabox.sh/mcp</p><p>Independent provider MCP requiring an <span class="mono">ibk_...</span> bearer key (distinct from Simular Box and the offline instabox Tailscale node).</p>'
-    +'<form method="post" action="/pi/auth/connections"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="url" value="https://api.instabox.sh/mcp"><button class="secondary" name="operation" value="discover">Discover / Enter key</button></form></article>'
+    +'<article class="console-card"><h3>InstaBox account &amp; execution node</h3>'
+    +'<p>'+statusPill(instaboxNode?.status||'not_enrolled')+' '+escapeHtml(instaboxNode?.hostname||'No enrolled worker reported')+'</p>'
+    +'<p class="hint">'+(instaboxNode?.last_seen?'Last worker heartbeat: '+escapeHtml(instaboxNode.last_seen):'No worker heartbeat has been received.')+'</p>'
+    +'<p>Account OAuth and the hosted MCP connection are different. InstaBox supports Public OAuth apps with PKCE. Register the app in the InstaBox dashboard, add the exact redirect URI below, and request only <span class="mono">machines:read machines:write</span>.</p>'
+    +'<p><a href="https://dashboard.instabox.sh/settings/oauth-apps" rel="noopener noreferrer">Create / manage InstaBox OAuth app</a></p>'
+    +'<p class="hint">Redirect URI: <code>https://ai.bchbenjamin.in/pi/auth/connections/oauth/callback</code></p>'
+    +'<p class="hint">The OAuth app client ID starts with <span class="mono">ibapp_</span>. Coneale must be configured with that public client ID before it can start the account authorization redirect. No client ID is currently configured, so no fake Connect button is shown.</p>'
+    +'<p>The separate hosted MCP endpoint <span class="mono">api.instabox.sh/mcp</span> uses an <span class="mono">ibk_...</span> API credential. Configure that only if you want its MCP tools.</p>'
+    +'<p class="hint">The existing <span class="mono">instabox</span> execution worker is offline. Once account OAuth is configured, Coneale can inspect and start the registered machine; the running Coneale worker and Tailscale agent must still reconnect and send a heartbeat. Account authorization alone does not enroll a new node.</p></article>'
     +'</div></section>';
   const nativePanel=renderNative(nativeData,nativePreview,nativeNotice,{showAdd:!!nativeNotice});
-  const cloudProviderPanel='<section id="cloud-integrations"><h2>Cloud and developer service connections</h2><p class="hint">These are service providers, not compute infrastructure. Configure their credentials on the Oracle control plane, then verify them here.</p><div class="console-grid">'
-    +serviceProviders.map(p=>'<article class="console-card provider-connection-card"><h3>'+escapeHtml(p.display_name||p.provider)+' '+statusPill(p.auth_state)+'</h3>'
+  const cloudProviderPanel='<section id="cloud-integrations"><h2>Cloud and developer services</h2><p class="hint">CLI-backed services are authenticated on the Oracle host over SSH. This page reports their state; it does not pretend to perform a remote CLI login.</p><p><a href="/pi/auth/connections?refresh-cli=1">Refresh Oracle CLI status</a></p><div class="console-grid">'
+    +serviceProviders.map(p=>{
+      const cliName=cliForProvider[p.provider];
+      if(cliName){
+        const cli=cliRows.find(row=>row.cli===cliName);
+        const message=cli?.status==='operational'?'Authenticated and operational on the Oracle control-plane host.':cli?.status==='unauthenticated'?'Installed, but not authenticated. Sign in on Oracle through your authorized SSH session, then refresh status.':cli?.status==='missing'?'Not installed on the Oracle control-plane host. Install and authenticate it there only when needed.':cli?.status==='insufficient_permissions'?'The Oracle CLI session lacks required permissions. Correct them on the host.':'Oracle-side CLI state is unavailable.';
+        return '<article class="console-card provider-connection-card"><h3>'+escapeHtml(p.display_name||p.provider)+' '+statusPill(cli?.status||'unknown')+'</h3><p>Oracle control-plane CLI: <span class="mono">'+escapeHtml(cliName)+'</span></p><p>'+escapeHtml(message)+'</p><p class="hint">'+escapeHtml(cli?.detail||'No CLI diagnostics returned.')+'</p>'+(cli?.version?'<p class="hint">Version: '+escapeHtml(cli.version)+'</p>':'')+'</article>';
+      }
+      return '<article class="console-card provider-connection-card"><h3>'+escapeHtml(p.display_name||p.provider)+' '+statusPill(p.auth_state)+'</h3>'
       +'<p>Account: '+escapeHtml(p.account_name||p.account_id||'Not configured')+'</p>'
       +(p.error?'<p class="hint">'+escapeHtml(p.error)+'</p>':'')
       +'<form method="post" action="/pi/auth/cloud"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="provider" value="'+escapeHtml(p.provider)+'"><input type="hidden" name="return_to" value="connections">'
@@ -914,7 +943,8 @@ async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativ
       +'<label>Account / project ID <input name="account_id" maxlength="128" value="'+escapeHtml(p.account_id||'')+'" placeholder="Optional account or project ID"></label>'
       +'<label>Credential file path <input name="credential_path" maxlength="256" value="'+escapeHtml(p.config?.credential_path||'')+'" placeholder="/etc/personal-ai/cloud/provider-token"></label>'
       +'<p class="hint">Credential paths are read by the Oracle API. Do not paste secrets here; store the secret in the protected Oracle credential directory first.</p>'
-      +'<div class="actions"><button class="primary" name="action" value="connect">Authenticate / configure</button><button class="secondary" name="action" value="sync">Test &amp; sync</button><button class="secondary" name="action" value="revoke">Revoke</button></div></form></article>').join('')
+      +'<div class="actions"><button class="primary" name="action" value="connect">Authenticate / configure</button><button class="secondary" name="action" value="sync">Test &amp; sync</button><button class="secondary" name="action" value="revoke">Revoke</button></div></form></article>';
+    }).join('')
     +'</div></section>';
   const clientLabel=id=>{try{const host=new URL(id).hostname.replace(/^www\./,'');if(/chatgpt\.com$/.test(host))return 'ChatGPT';if(/claude\.ai$/.test(host))return 'Claude';if(/gemini\.google\.com$/.test(host))return 'Gemini';return host;}catch{return 'Connected application';}};
   if(!entries)return ownerPage(ctx,{title:'Integrations',body:ownerNavigation+cloudProviderPanel+'<section id="integrations"><h2>Integrations</h2><p role="alert">The central encrypted integration registry is unavailable. Existing sessions are preserved.</p></section><details class="advanced-admin"><summary>Existing runtime sessions</summary>'+nativePanel+'</details><details class="advanced-admin"><summary>System overview and shared skills</summary>'+overview+skills+'</details>'});
