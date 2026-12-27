@@ -1,10 +1,10 @@
 {
   "kind": "coneale-authored-adapter",
   "name": "beeper-cli",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "upstream": "https://github.com/beeper/cli",
   "upstream_version": "0.6.4",
   "license": "MIT",
-  "sha256": "99a1b1e668241f2ad2edf6af90771644d4afd2da6bb1f988acd8fdab442b90aa",
+  "sha256": "94b26e2d2a2652ded4452d49ed2efe9492ab9007dbe4fdc27bb5ac8da6fa3175",
   "review": "Command names and bounded read/write operations checked against installed `beeper man --json` and official CLI docs; no upstream scripts copied."
 }

@@ -4,17 +4,22 @@ Canonical repository for Coneale (Cognitive Orchestration Network for Execution,
 
 ## Architecture
 
-The design has two isolated layers:
+The product unifies the control plane and **Coneale Gateway** while retaining isolated
+runtime services, credentials, data and release lifecycles. The intended main
+application is `https://ai.bchbenjamin.in`; `https://coneale.bchbenjamin.in` remains
+the public static landing page. Gateway is managed under **Settings → Coneale Gateway**.
+Existing inference API paths and canonical relay-gcp OAuth/MCP identifiers remain
+compatible. Gateway cannot initiate access to messages, files or device credentials.
 
-1. **AI Gateway — https://ai.bchbenjamin.in**: model inference and provider routing only. It has no access to personal files, credentials, messages, memory, devices or node-management APIs.
-2. **Coneale Personal AI — Layer 2**:
-   - `https://hermes.bchbenjamin.in`: existing web frontend compatibility hostname; a new Coneale hostname is not active yet.
-   - `https://relay-gcp.bchbenjamin.in/pi/api/`: authenticated API/control-plane relay.
-   - `https://relay-gcp.bchbenjamin.in/pi/mcp/mcp`: OAuth-authenticated MCP Streamable HTTP relay.
+Gateway source is pinned at `services/gateway` with its upstream history and
+signed-release identity preserved. Oracle remains the authoritative controller;
+Pi5 and other enrolled devices remain independent optional execution workers.
+Beeper and Coneale Tasks remain together on their separate Oracle VM.
 
-Oracle VM `hermes-network-vnic` (`10.0.1.42`) is the authoritative Coneale control plane, running the upstream Hermes Agent orchestration runtime. It owns the API/MCP services, OAuth authorization service, persistent control-plane database, credentials and task queue. The dedicated Cloudflare Tunnel for Coneale terminates on Oracle; the legacy `relay-gcp.bchbenjamin.in` OAuth/MCP hostname remains stable for existing clients. GCP retains the independent AI Gateway and portfolio services. The Raspberry Pi (`100.73.46.31`) is an independently optional execution/desktop/hardware worker and is not an intermediary for Oracle Beeper. Oracle Beeper (`10.0.1.152`) is reached by the restricted CLI executor over the private VCN. Authenticated MCP account listing, three-page history retrieval and a small attachment download were verified; the current ChatGPT grant is read-only.
-
-The API and MCP adapter do not route personal context to the AI Gateway. Nodes call the gateway for inference independently; the gateway cannot initiate calls into Layer 2.
+This hostname transition is **not deployed by this source change**. Read the
+[development scope, deployment gates and rollback procedure](docs/deployment/coneale-gateway-unification.md)
+before making production changes. Existing endpoint and deployment inventory must
+be revalidated rather than inferred from this target architecture.
 
 ## Runtime components
 

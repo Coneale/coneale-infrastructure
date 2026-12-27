@@ -1,6 +1,6 @@
 import pytest
 from fastapi.testclient import TestClient
-from control_plane.execution_placement import is_control_plane_node, placement_info
+from control_plane.execution_placement import is_control_plane_node, placement_info, PLACEMENT_POLICY
 
 @pytest.mark.parametrize("node",[
     {"node_id":"ORACLE"},
@@ -15,6 +15,19 @@ def test_reserved_control_plane(node):
 
 def test_worker_eligible():
     assert placement_info({"node_id":"pi5","hostname":"raspberrypi","tier":"primary_worker"}) == {"execution_allowed":True,"execution_role":"worker"}
+
+def test_capability_guidance_uses_live_node_inventory_not_a_static_offline_claim():
+    policy = PLACEMENT_POLICY["offline_behavior"]
+    assert "list_nodes" in policy and "requested node is offline" in policy
+    assert "No execution nodes are online" not in policy
+
+def test_external_capability_guidance_has_client_schema_fallback(monkeypatch):
+    from pai_mcp import server as m
+    monkeypatch.setattr(m, "_api", lambda *a, **k: {"scopes": ["context:read"]})
+    result = m.client_capabilities()
+    assert "if it is exposed by this client" in result["owner_policy"]
+    assert "only when it is present in this client's tool list" in result["addon_discovery"]
+    assert "cached client tool list" in result["addon_discovery"]
 
 def test_mcp_refuses_direct_control_plane(monkeypatch):
     from pai_mcp import server as m

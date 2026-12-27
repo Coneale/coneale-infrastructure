@@ -14,6 +14,7 @@ import logging
 import os
 import pathlib
 import posixpath
+import pwd
 import re
 import shutil
 import stat
@@ -21,20 +22,31 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from typing import Any
 
 from control_plane.audit.logger import AuditLogger
-from control_plane.owner_maintenance import ACTION, BEEPER_EXECUTOR_ACTION, TASKS_ACTION, TARGET, validate_request
+from control_plane.owner_maintenance import (
+    ACTION, BEEPER_EXECUTOR_ACTION, NATIVE_PROFILE_ACTION, SWAP_OPERATIONS,
+    TASKS_ACTION, TARGET, validate_request,
+)
 from control_plane.storage import get_store
 
 LOG = logging.getLogger("coneale-maintenance-executor")
-REPO = "https://github.com/bchbenjamin/coneale-infrastructure.git"
+REPO = "https://github.com/Coneale/coneale-infrastructure.git"
 STAGE_ROOT = pathlib.Path("/var/lib/coneale-maintenance/staging")
+NATIVE_INPUT_ROOT = pathlib.Path("/run/coneale-native-profile-inputs")
 ALLOWED_DEPLOY_SCRIPT = "deployment/oracle/update-owner-controls.sh"
 ALLOWED_DEPLOY_SCRIPTS = {
     ACTION: ALLOWED_DEPLOY_SCRIPT,
     BEEPER_EXECUTOR_ACTION: "deployment/oracle/update-beeper-cli-executor.sh",
+    NATIVE_PROFILE_ACTION: "deployment/oracle/install-native-worker-profile.py",
 }
+SWAP_INSTALLER = "deployment/oracle/manage-extension-swap.py"
+SWAP_UNIT = "deployment/oracle/coneale-oracle-extension-swap@.service"
+INSTALLED_SWAP_INSTALLER = pathlib.Path("/usr/local/libexec/coneale-manage-extension-swap.py")
+INSTALLED_SWAP_UNIT = pathlib.Path("/etc/systemd/system/coneale-oracle-extension-swap@.service")
+SWAP_STATE_DIRECTORY = pathlib.Path("/var/lib/coneale-maintenance")
 POLL_SECONDS = 5
 MAX_SECONDS = 900
 SCRIPT_PATH = pathlib.Path(__file__)
@@ -47,12 +59,23 @@ SAFE_INSTALL_FAILURE = re.compile(
 SAFE_NATIVE_FAILURE = re.compile(
     r"CONEALE_NATIVE_FAILURE stage=([a-zA-Z0-9_-]{1,48}) category=([a-zA-Z0-9_-]{1,64}) status=([0-9]{1,3})"
 )
+SAFE_NATIVE_STAGE = re.compile(r"CONEALE_NATIVE_STAGE stage=([a-zA-Z0-9_-]{1,48})")
 SAFE_NATIVE_ROLLBACK = re.compile(
     r"CONEALE_NATIVE_ROLLBACK status=(verified|failed)(?: stage=([a-zA-Z0-9_-]{1,48}))?"
 )
 SAFE_BEEPER_FAILURE = re.compile(
     r"CONEALE_BEEPER_EXECUTOR_FAILURE phase=([a-z_]{1,40}) status=([0-9]{1,3}) rollback=(verified|failed|not_needed)"
 )
+
+
+class NativeInstallerFailure(RuntimeError):
+    """Sanitized native installer failure with explicit rollback evidence."""
+
+    def __init__(self, message: str, *, rollback: str = "unverified",
+                 diagnostics: dict[str, str] | None = None):
+        super().__init__(message)
+        self.rollback_status = rollback
+        self.diagnostics = diagnostics or {}
 
 
 def deployment_failure(stderr: str) -> tuple[str, dict[str, str]]:
@@ -261,6 +284,375 @@ bash "$script" '{run_id}' '{revision}' '{digest}'
     return {"revision": revision, "artifact_sha256": digest, "workflow_run_id": run_id}
 
 
+NATIVE_PROFILE_INPUTS = (
+    "deployment/oracle/install-native-worker-profile.py",
+    "deployment/oracle/worker-only-native-config.py",
+    "integrations/hermes/worker-routing.md",
+    "integrations/hermes/skills/worker-routing/SKILL.md",
+    "integrations/hermes/skills/browser-workflow/SKILL.md",
+    "pai_mcp/shared_skills/study-notes/SKILL.md",
+    "pai_mcp/shared_skills/video-production/SKILL.md",
+)
+
+
+def prepare_native_profile_inputs(checkout: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """Make only reviewed, non-secret installer inputs readable by opc.
+
+    Release extraction remains under the root-only staging directory. The
+    native installer must run as opc to write the profile, so copy its fixed
+    source inputs to a root-owned directory that opc may traverse and read but
+    cannot alter. This avoids relaxing permissions on the release checkout.
+    """
+    NATIVE_INPUT_ROOT.mkdir(mode=0o711, parents=True, exist_ok=True)
+    info = NATIVE_INPUT_ROOT.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022 or info.st_mode & 0o700 != 0o700):
+        raise RuntimeError("Native installer handoff directory permissions are unsafe")
+    NATIVE_INPUT_ROOT.chmod(0o711)
+    root = pathlib.Path(tempfile.mkdtemp(prefix="native-profile-", dir=NATIVE_INPUT_ROOT))
+    root.chmod(0o711)
+    try:
+        for relative in NATIVE_PROFILE_INPUTS:
+            source = checkout / relative
+            if source.is_symlink() or not source.is_file():
+                raise RuntimeError("Approved native profile input is missing or unsafe")
+            destination = root / relative
+            destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            parent = destination.parent
+            while parent != root:
+                parent.chmod(0o755)
+                parent = parent.parent
+            shutil.copyfile(source, destination, follow_symlinks=False)
+            destination.chmod(0o644)
+        installer = root / NATIVE_PROFILE_INPUTS[0]
+        # Root owns the parent and the diagnostic inode. opc may append fixed
+        # markers but cannot read, replace, truncate, or unlink the file.
+        status_file = root / ".status"
+        status_fd = os.open(status_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o200)
+        os.close(status_fd)
+        if os.geteuid() == 0:
+            gateway_user = pwd.getpwnam("opc")
+            os.chown(status_file, gateway_user.pw_uid, gateway_user.pw_gid)
+            status_file.chmod(0o200)
+        else:
+            # Unit tests run unprivileged; production executes this helper as
+            # root and uses the write-only gateway-owned inode above.
+            status_file.chmod(0o600)
+        return root, installer, status_file
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+
+
+def native_launcher_diagnostic(output: str) -> str:
+    """Map known systemd/Python launcher failures to fixed safe reason codes."""
+    value = output.lower()
+    for marker, code in (
+        ("transport endpoint is not connected", "transport_endpoint_not_connected"),
+        ("connection reset by peer", "connection_reset_by_peer"),
+        ("remote peer disconnected", "remote_peer_disconnected"),
+        ("failed to connect to bus", "dbus_unavailable"),
+        ("connection timed out", "connection_timeout"),
+        ("invalid argument", "invalid_argument"),
+        ("permission denied", "permission_denied"),
+        ("access denied", "access_denied"),
+        ("no such file or directory", "path_unavailable"),
+        ("resource temporarily unavailable", "resource_unavailable"),
+        ("failed with result 'oom-kill'", "unit_oom_kill"),
+        ("failed with result 'timeout'", "unit_timeout"),
+        ("failed with result 'exit-code'", "unit_exit_code"),
+        ("failed with result 'signal'", "unit_signal"),
+    ):
+        if marker in value:
+            return code
+    return "unclassified"
+
+
+def native_launcher_message(output: str, unit: str) -> str:
+    """Keep one bounded systemd launcher message after removing sensitive values."""
+    candidates = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not re.match(r"(?i)^(?:failed to (?:start|create|connect)|systemd-run:)", line):
+            continue
+        line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).replace(unit, "<native-unit>")
+        line = re.sub(r"(?i)\b(token|secret|password|authorization)(?:[=: ]+)\S+", r"\1=<redacted>", line)
+        line = re.sub(r"(?<![A-Za-z0-9])/(?:[^\s:'\"]+/?)+", "<path>", line)
+        line = re.sub(r"[^A-Za-z0-9_.,:;()<>=' -]", "?", line)
+        if line:
+            candidates.append(line[:200])
+    return candidates[-1] if candidates else "unavailable"
+
+
+def install_native_profile(release: str, checkout: pathlib.Path) -> dict[str, str]:
+    """Run only the reviewed native profile installer as the gateway owner."""
+    readable_root, installer, status_file = prepare_native_profile_inputs(checkout)
+    unit = "coneale-native-profile-" + uuid.uuid4().hex
+    try:
+        result = None
+        status_output = ""
+        for attempt in range(1, 4):
+            # Give each attempt an independent unit name. A disconnected
+            # systemd control socket can make StartTransientUnit's response
+            # ambiguous, so retry only when the unit has not started and the
+            # private status channel is still empty. This prevents duplicate
+            # profile writes if the manager accepted the first request.
+            unit = "coneale-native-profile-" + uuid.uuid4().hex
+            result = subprocess.run(
+                [
+                "systemd-run",
+                "--wait", "--pipe", "--service-type=exec",
+                "--unit=" + unit, "--uid=opc",
+                "--setenv=HOME=/home/opc", "--setenv=PYTHONDONTWRITEBYTECODE=1",
+                "--setenv=PYTHONUNBUFFERED=1",
+                "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
+                "--setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+                "--setenv=CONEALE_NATIVE_STATUS_FILE=" + str(status_file),
+                "--property=NoNewPrivileges=yes", "--property=RestrictSUIDSGID=yes",
+                "--property=ProtectSystem=full", "--property=ProtectHome=read-only",
+                "--property=ReadWritePaths=/home/opc/.hermes-pi " + str(status_file),
+                "--property=PrivateTmp=yes", "--property=UMask=0077",
+                # The profile check plus Hermes MCP discovery peaks at ~161 MiB
+                # on this host. Keep bounded headroom so the verified child
+                # processes don't get killed inside a 128 MiB cgroup.
+                "--property=MemoryMax=192M", "--property=CPUQuota=30%",
+                "--property=RuntimeMaxSec=900", "--property=TimeoutStopSec=15s",
+                    "--", "/usr/bin/python3", str(installer), "--apply", "--release", release,
+                ],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=MAX_SECONDS + 20, check=False,
+                env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
+            )
+            # Capture the fixed-format diagnostic channel before removing
+            # staged inputs. The child's stdout may be redirected by systemd.
+            try:
+                status_output = status_file.read_text(encoding="ascii")
+            except (OSError, UnicodeError):
+                status_output = ""
+            transient_transport_error = (
+                result.returncode != 0
+                and any(marker in (result.stdout + "\n" + result.stderr).lower() for marker in (
+                    "transport endpoint is not connected", "connection reset by peer",
+                ))
+            )
+            if not transient_transport_error or attempt == 3 or status_output.strip():
+                break
+            state = subprocess.run(
+                ["systemctl", "show", unit + ".service",
+                 "--property=LoadState", "--property=ExecMainStartTimestamp",
+                 "--property=ExecMainPID", "--no-pager"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=8, check=False,
+                env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
+            )
+            state_fields = dict(line.split("=", 1) for line in state.stdout.splitlines() if "=" in line)
+            state_text = (state.stdout + "\n" + state.stderr).lower()
+            unit_started = (
+                state_fields.get("ExecMainStartTimestamp", "") not in {"", "n/a"}
+                or state_fields.get("ExecMainPID", "0") not in {"", "0"}
+            )
+            never_started = not unit_started and (
+                (state.returncode == 0 and state_fields.get("LoadState") in {"loaded", "not-found"})
+                # The same disconnected user-manager transport can also make
+                # the read-only unit query unavailable. systemd-run's explicit
+                # "failed to start" response plus an empty child marker proves
+                # this launch did not reach the installer entry point.
+                or (state.returncode != 0 and any(marker in state_text for marker in (
+                    "transport endpoint is not connected", "remote peer disconnected",
+                    "connection reset by peer",
+                )))
+            )
+            if not never_started:
+                break
+            LOG.warning(json.dumps({"event": "native_profile_launcher_retry", "attempt": attempt,
+                                    "category": "transport_endpoint_not_connected"}))
+            time.sleep(0.5 * attempt)
+        assert result is not None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        # Persist only a stable category, never the full exception/path.
+        category = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "spawn_or_access_error"
+        raise NativeInstallerFailure(
+            f"Native profile installer {category}", rollback="unverified",
+            diagnostics={"native_failure_stage": "user_manager_start",
+                         "native_failure_category": category,
+                         "native_failure_status": "124" if category == "timeout" else "127"},
+        ) from None
+    finally:
+        shutil.rmtree(readable_root, ignore_errors=True)
+    output = status_output + "\n" + result.stdout + "\n" + result.stderr
+    if result.returncode != 0:
+        stages = [match.group(1) for line in output.splitlines()
+                  if (match := SAFE_NATIVE_STAGE.fullmatch(line.strip()))]
+        last_stage = stages[-1] if stages else None
+        failure = next((SAFE_NATIVE_FAILURE.fullmatch(line.strip()) for line in output.splitlines()
+                        if SAFE_NATIVE_FAILURE.fullmatch(line.strip())), None)
+        rollback = next((SAFE_NATIVE_ROLLBACK.fullmatch(line.strip()) for line in output.splitlines()
+                         if SAFE_NATIVE_ROLLBACK.fullmatch(line.strip())), None)
+        if failure:
+            stage, category, status = failure.groups()
+            suffix = f"; rollback {rollback.group(1)}" if rollback else ""
+            raise NativeInstallerFailure(
+                f"Native profile installation failed at {stage} ({category}, status {status}){suffix}",
+                rollback=rollback.group(1) if rollback else "unverified",
+                diagnostics={"native_failure_stage": stage, "native_failure_category": category,
+                             "native_failure_status": status,
+                             **({"native_rollback_status": rollback.group(1)} if rollback else {})},
+            )
+        # Retain the failed transient unit long enough to read systemd's
+        # structured result. Raw stderr can contain local paths or profile
+        # data, so persist only the allowlisted result/code/status fields.
+        unit_state = subprocess.run(
+            ["systemctl", "show", unit + ".service",
+             "--property=Result", "--property=ExecMainCode", "--property=ExecMainStatus",
+             "--property=StatusErrno", "--property=ActiveState", "--property=SubState", "--no-pager"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=8, check=False,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
+        )
+        fields = {}
+        if unit_state.returncode == 0:
+            fields = dict(line.split("=", 1) for line in unit_state.stdout.splitlines()
+                          if "=" in line)
+        allowed_results = {"success", "resources", "protocol", "timeout", "exit-code", "signal",
+                           "core-dump", "watchdog", "start-limit-hit", "oom-kill"}
+        unit_result = fields.get("Result", "unknown")
+        if unit_result not in allowed_results:
+            unit_result = "unknown"
+        systemd_result = unit_result
+        child_output = result.stdout + "\n" + result.stderr
+        child_exception = None
+        child_module = None
+        if "Traceback (most recent call last)" in child_output:
+            exception = re.search(
+                r"(?m)^([A-Za-z_][A-Za-z0-9_.]*)(?::|$)", child_output.splitlines()[-1]
+                if child_output.splitlines() else "",
+            )
+            if exception:
+                child_exception = exception.group(1).rsplit(".", 1)[-1]
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,47}", child_exception):
+                    child_exception = "Other"
+        module = re.search(r"No module named ['\"]([A-Za-z0-9_.-]{1,80})['\"]", child_output)
+        if module:
+            child_module = module.group(1).replace(".", "_").replace("-", "_")
+            child_module = re.sub(r"[^A-Za-z0-9_]", "_", child_module)[:80]
+        # systemd-run can return a non-zero child status while Result=success,
+        # and Python's early launcher errors do not contain a traceback or our
+        # in-script marker. Classify only a small set of fixed, non-sensitive
+        # diagnostics before falling back to the generic category. Never save
+        # or return the raw child output.
+        child_diagnostic = None
+        if child_module:
+            child_diagnostic = "python_module_missing"
+            systemd_result = child_diagnostic
+        elif "failed to connect to bus" in child_output.lower():
+            child_diagnostic = "user_manager_unavailable"
+            systemd_result = child_diagnostic
+        elif "failed to start transient service" in child_output.lower() or "failed to create transient" in child_output.lower():
+            child_diagnostic = "transient_start_failed"
+            systemd_result = child_diagnostic
+        elif re.search(r"(?i)can't open file|cannot open file", child_output):
+            child_diagnostic = "child_script_unavailable"
+            systemd_result = child_diagnostic
+        elif re.search(r"(?i)permission denied", child_output):
+            child_diagnostic = "child_permission_denied"
+            systemd_result = child_diagnostic
+        elif re.search(r"(?i)no such file or directory", child_output):
+            child_diagnostic = "child_path_unavailable"
+            systemd_result = child_diagnostic
+        elif child_exception:
+            child_diagnostic = "python_child_exception"
+            systemd_result = child_diagnostic
+        elif result.stdout.strip() or result.stderr.strip():
+            child_diagnostic = "child_output_unclassified"
+            if systemd_result in {"success", "unknown"}:
+                systemd_result = child_diagnostic
+        elif systemd_result == "success" and result.returncode != 0:
+            child_diagnostic = "child_exit_without_diagnostic"
+            systemd_result = child_diagnostic
+        if systemd_result == "unknown":
+            stderr = child_output.lower()
+            for text, category in (
+                ("failed to connect to bus", "user_manager_unavailable"),
+                ("failed to start transient service", "transient_start_failed"),
+                ("failed to create transient", "transient_start_failed"),
+                ("permission denied", "permission_denied"),
+                ("no such file or directory", "missing_executable_or_input"),
+                ("already exists", "unit_name_conflict"),
+                ("timed out", "timeout"),
+            ):
+                if text in stderr:
+                    systemd_result = category
+                    break
+        raw_code = fields.get("ExecMainCode", "0")
+        main_code = raw_code if raw_code in {"0", "1", "2"} else "0"
+        raw_status = fields.get("ExecMainStatus", "0")
+        main_status = raw_status if raw_status.isdigit() and int(raw_status) <= 255 else "0"
+        if main_status == "0":
+            main_status = str(result.returncode) if 0 < result.returncode <= 255 else "0"
+        if systemd_result == "success" and main_status != "0":
+            systemd_result = "child_exit_without_diagnostic"
+        elif systemd_result == "unknown" and not last_stage:
+            systemd_result = "child_exit_before_stage_marker"
+        subprocess.run(
+            ["systemctl", "reset-failed", unit + ".service"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=8, check=False,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
+        )
+        diagnostics = {
+            "native_failure_stage": "user_manager_unit",
+            "native_failure_category": systemd_result,
+            "native_failure_status": main_status,
+            "native_failure_systemd_code": main_code,
+            "native_failure_output_captured": "yes" if child_output.strip() else "no",
+            "native_failure_marker_captured": "yes" if (last_stage or failure) else "no",
+            **({"native_failure_last_stage": last_stage} if last_stage else {}),
+            **({"native_failure_module": child_module} if child_module else {}),
+            **({"native_failure_exception": child_exception} if child_exception else {}),
+            **({"native_failure_diagnostic": child_diagnostic} if child_diagnostic else {}),
+        }
+        if child_diagnostic == "transient_start_failed":
+            diagnostics.update({
+                "native_failure_operation": "systemd-run-uid-system-unit",
+                "native_failure_unit": unit,
+                "native_failure_unit_result": unit_result,
+                "native_failure_active_state": fields.get("ActiveState", "unknown")
+                if fields.get("ActiveState") in {"active", "inactive", "failed", "activating", "deactivating"}
+                else "unknown",
+                "native_failure_substate": fields.get("SubState", "unknown")
+                if fields.get("SubState") in {"dead", "failed", "running", "start", "stop", "exited", "auto-restart"}
+                else "unknown",
+                "native_failure_status_errno": fields.get("StatusErrno", "0")
+                if fields.get("StatusErrno", "0").isdigit() else "0",
+                "native_failure_launcher_reason": native_launcher_diagnostic(child_output),
+                "native_failure_launcher_message": native_launcher_message(child_output, unit),
+            })
+        raise NativeInstallerFailure(
+            f"Native profile user-manager unit {unit} exited before emitting a safe failure marker "
+            f"(systemd {systemd_result}, stage {last_stage or 'unknown'}, main status {main_status})",
+            rollback="unverified",
+            diagnostics=diagnostics,
+        )
+    marker = f"CONEALE_NATIVE_PROFILE status=installed release={release} "
+    records = [line for line in result.stdout.splitlines() if line.startswith(marker)]
+    if len(records) != 1 or records[0] not in {
+        marker + "gateway=active", marker + "gateway=stopped",
+    }:
+        raise NativeInstallerFailure(
+            "Native profile installer did not return verified completion evidence",
+            rollback="unverified",
+            diagnostics={"native_failure_stage": "completion_evidence",
+                         "native_failure_category": "missing_marker", "native_failure_status": "1"},
+        )
+    subprocess.run(
+        ["systemctl", "reset-failed", unit + ".service"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=8, check=False,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"},
+    )
+    return {"release": release, "gateway": records[0].rsplit("=", 1)[-1]}
+
+
 def execute(task: dict[str, Any]) -> None:
     task_id = task["task_id"]
     phase = "artifact-verification"
@@ -295,8 +687,61 @@ def execute(task: dict[str, Any]) -> None:
 
         release = payload["release"]
         stage, archive_path, archive_sha256 = stage_release(release)
-        installer_relative = ALLOWED_DEPLOY_SCRIPTS[payload["action"]]
-        installer = stage / installer_relative
+        if payload["action"] in SWAP_OPERATIONS:
+            phase = "oracle-extension-swap"
+            for relative, installed in ((SWAP_INSTALLER, INSTALLED_SWAP_INSTALLER), (SWAP_UNIT, INSTALLED_SWAP_UNIT)):
+                reviewed = stage / relative
+                if (not reviewed.is_file() or reviewed.is_symlink()
+                        or not installed.is_file() or installed.is_symlink()
+                        or installed.read_bytes() != reviewed.read_bytes()):
+                    raise RuntimeError("Installed Oracle swap service or installer differs from the approved release")
+            operation = SWAP_OPERATIONS[payload["action"]]
+            require_protected_staging(SWAP_STATE_DIRECTORY)
+            receipt = SWAP_STATE_DIRECTORY / f"swap-{operation}.json"
+            receipt.unlink(missing_ok=True)
+            unit = f"coneale-oracle-extension-swap@{operation}.service"
+            try:
+                run_checked(["systemctl", "start", unit], timeout=330)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                status = run_checked(["systemctl", "show", unit, "--property=Result", "--value"], timeout=8)
+                if status in {"exit-code", "timeout", "resources", "signal", "oom-kill", "start-limit-hit"}:
+                    raise RuntimeError(f"Oracle swap unit failed with systemd result {status}") from None
+                raise RuntimeError("Oracle swap unit did not report a terminal result") from None
+            meta = receipt.lstat()
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o077:
+                raise RuntimeError("Oracle swap unit receipt permissions are unsafe")
+            evidence = json.loads(receipt.read_text(encoding="ascii"))
+            expected = {"active", "already-active"} if operation == "activate" else {"inactive", "already-inactive"}
+            if evidence.get("state") not in expected:
+                raise RuntimeError("Oracle swap maintenance did not report the expected state")
+            verified = {"state": evidence["state"]}
+            if operation == "activate":
+                for key in ("swap_kib", "priority"):
+                    if type(evidence.get(key)) is not int:
+                        raise RuntimeError("Oracle swap maintenance did not report capacity and priority")
+                    verified[key] = evidence[key]
+            if not get_store().finish_task(task_id, {"returncode": 0, "swap": verified}):
+                raise RuntimeError("Could not record Oracle swap maintenance completion")
+            audit(task, "oracle_extension_swap_completed", "completed", {
+                "release": release, "source_archive_sha256": archive_sha256, **verified,
+            })
+            return
+        installer = stage / ALLOWED_DEPLOY_SCRIPTS[payload["action"]]
+        if payload["action"] == NATIVE_PROFILE_ACTION:
+            phase = "native-profile-installation"
+            installed = install_native_profile(release, stage)
+            verification = (
+                f"Native profile from release {release} installed; gateway {installed['gateway']}; "
+                "Telegram settings, required MCP tool discovery, and rollback behavior verified by installer."
+            )
+            if not get_store().finish_task(task_id, {"returncode": 0, "verification": verification}):
+                raise RuntimeError("Could not record native profile installation completion")
+            audit(task, "native_profile_installation_completed", "completed", {
+                "release": release, "source_archive_sha256": archive_sha256, "gateway": installed["gateway"],
+            })
+            LOG.info(json.dumps({"event": "native_profile_installation_completed", "task_id": task_id,
+                                 "release": release, "gateway": installed["gateway"]}))
+            return
         # The installer independently verifies the running approved task,
         # exact payload and SHA before making changes. No SHA prompt or shell
         # command from the requester is accepted.
@@ -364,6 +809,8 @@ def execute(task: dict[str, Any]) -> None:
         })
         LOG.info(json.dumps({"event": "maintenance_completed", "task_id": task_id, "release": release}))
     except Exception as exc:
+        rollback = getattr(exc, "rollback_status", rollback)
+        diagnostic.update(getattr(exc, "diagnostics", {}))
         message = str(exc)
         # Child output is never persisted. Only the installer's strict
         # fixed-format failure record may add phase/line/status context.

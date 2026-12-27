@@ -50,6 +50,40 @@ AVAILABLE_TOOLS = [
         },
     },
     {
+        "name": "get_task_logs",
+        "description": "Retrieve bounded streaming log chunks and progress for an owned task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "after_seq": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "list_tasks",
+        "description": "List recent tasks and statuses visible to the authenticated client.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string"},
+                "target_node": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+            },
+        },
+    },
+    {
+        "name": "cancel_task",
+        "description": "Request cancellation of a pending, queued, or running task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string"}},
+            "required": ["task_id"],
+        },
+    },
+    {
         "name": "query_context",
         "description": "Search explicitly indexed personal context.",
         "inputSchema": {
@@ -61,6 +95,8 @@ AVAILABLE_TOOLS = [
     {"name": "client_capabilities", "description": "Inspect authenticated scopes.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "read_context_document", "description": "Read a bounded memory page.", "inputSchema": {"type": "object", "properties": {"document_id": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}, "required": ["document_id"]}},
     {"name": "remember_context", "description": "Save explicitly owner-approved memory.", "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}, "body": {"type": "string"}, "kind": {"type": "string"}, "owner_confirmed": {"type": "boolean"}}, "required": ["title", "body", "owner_confirmed"]}},
+    {"name": "save_workflow_checkpoint", "description": "Create or revision-checkpoint your own compact durable workflow state. Do not include secrets or raw tool output.", "inputSchema": {"type": "object", "properties": {"workflow_id": {"type": "string", "maxLength": 128}, "record": {"type": "object", "properties": {"revision": {"type": "integer", "minimum": 0}, "objective": {"type": "string", "maxLength": 2000}, "status": {"type": "string", "enum": ["planned", "running", "approval_required", "blocked", "completed", "failed", "rejected", "expired", "cancelled"]}, "completed": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "pending": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "next_action": {"type": "string", "maxLength": 2000}, "references": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "artifact_refs": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "task_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "dependencies": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "repositories": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "acceptance": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "evidence": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "blockers": {"type": "array", "items": {"type": "string"}, "maxItems": 50}}, "required": ["revision", "objective", "status"], "additionalProperties": False}}, "required": ["workflow_id", "record"]}},
+    {"name": "read_workflow_checkpoint", "description": "Read your own workflow checkpoint by id; checkpoints are isolated by OAuth client and owner identity.", "inputSchema": {"type": "object", "properties": {"workflow_id": {"type": "string", "maxLength": 128}}, "required": ["workflow_id"]}},
 ]
 
 
@@ -73,7 +109,9 @@ class MCPProtocolAdapter:
     ):
         self.api_base_url = api_base_url.rstrip("/")
         self.client_token = client_token
-        self.http = http_client or httpx.Client(timeout=30, trust_env=False)
+        self.http = http_client or httpx.Client(
+            timeout=httpx.Timeout(45.0, connect=10.0), trust_env=False
+        )
 
     def _request(
         self,
@@ -103,6 +141,16 @@ class MCPProtocolAdapter:
         routes = {
             "client_capabilities": ("GET", "/v1/auth/me", None),
             "remember_context": ("POST", "/v1/context/remember", arguments),
+            "save_workflow_checkpoint": (
+                "POST",
+                f"/v1/context/workflows/{quote(str(arguments.get('workflow_id', '')), safe='')}",
+                arguments.get("record", {}),
+            ),
+            "read_workflow_checkpoint": (
+                "GET",
+                f"/v1/context/workflows/{quote(str(arguments.get('workflow_id', '')), safe='')}",
+                None,
+            ),
             "read_context_document": (
                 "GET",
                 f"/v1/context/documents/{quote(str(arguments.get('document_id', '')), safe='')}?offset={int(arguments.get('offset', 0))}&limit={int(arguments.get('limit', 12000))}",
@@ -128,6 +176,30 @@ class MCPProtocolAdapter:
             "get_task": (
                 "GET",
                 f"/v1/tasks/{quote(str(arguments.get('task_id', '')), safe='')}?wait_seconds={float(arguments.get('wait_seconds', 0))}",
+                None,
+            ),
+            "get_task_logs": (
+                "GET",
+                f"/v1/tasks/{quote(str(arguments.get('task_id', '')), safe='')}/logs?after_seq={int(arguments.get('after_seq', 0))}&limit={int(arguments.get('limit', 100))}",
+                None,
+            ),
+            "list_tasks": (
+                "GET",
+                "/v1/tasks?"
+                + "&".join(
+                    p
+                    for p in [
+                        f"limit={int(arguments.get('limit', 20))}",
+                        f"status={quote(str(arguments['status']), safe='')}" if arguments.get("status") else "",
+                        f"target_node={quote(str(arguments['target_node']), safe='')}" if arguments.get("target_node") else "",
+                    ]
+                    if p
+                ),
+                None,
+            ),
+            "cancel_task": (
+                "POST",
+                f"/v1/tasks/{quote(str(arguments.get('task_id', '')), safe='')}/cancel",
                 None,
             ),
             "query_context": (

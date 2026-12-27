@@ -85,8 +85,8 @@ const form=(name,body)=>'<form method="post" action="'+path+'"><input type="hidd
 const btn=(op,label,primary=false)=>'<button class="'+(primary?'primary':'secondary')+'" name="operation" value="native-'+op+'">'+e(label)+'</button>';
 const input=(name,label,opts='')=>'<div class="field"><label for="native-'+name+'">'+e(label)+'</label><input id="native-'+name+'" name="'+name+'" '+opts+'></div>';
 
-export function renderNative(data,preview=null,notice=''){
- let html='<section id="native-connectors"><h2>Native Hermes connectors</h2><p>Connect a service using its MCP URL. Sign in with the provider, then review the tools Hermes can use.</p>';
+export function renderNative(data,preview=null,notice='',options={}){
+ let html='<section id="native-connectors" class="integration-list"><p>Previously registered sessions remain available while their authorization is migrated safely.</p>';
  if(notice)html+='<p role="status">'+e(notice)+'</p>';
  if(!data)return html+'<p role="alert">Native connector manager is not installed or unavailable. Shared connections remain independent.</p></section>';
  const flow=data.flow||{};
@@ -106,6 +106,7 @@ export function renderNative(data,preview=null,notice=''){
   html+='<section class="panel"><h2>Review tools · '+e(preview.name)+'</h2>'+form(preview.name,'<ul class="permissions">'+rows+'</ul><label class="permission-check"><input type="checkbox" name="write_ack" value="yes"><span>Allow selected write-capable tools subject to native approval policy.</span></label>'+btn('select','Save tool selection',true))+'</section>';
  }
 
- html+='<section class="native-add"><h2>Add a connection</h2><p>Paste the MCP server URL. OAuth opens the provider’s sign-in page; no password or token needs to be pasted here.</p>'+form('',input('url','MCP server URL','required type="url" maxlength="2048" placeholder="https://service.example.com/mcp"')+'<details class="native-advanced"><summary>Advanced options · manual credentials</summary>'+input('name','Connection name (optional)','pattern="[a-z][a-z0-9-]{1,31}" maxlength="32" placeholder="Generated from server URL"')+'<div class="field"><label for="native-auth">Authentication</label><select id="native-auth" name="auth"><option value="oauth" selected>OAuth — sign in with provider</option><option value="none">No authentication</option><option value="header">Manual bearer token</option></select></div>'+input('bearer','Bearer credential (only for manual authentication)','type="password" autocomplete="off" maxlength="2048"')+'</details>'+btn('create','Connect',true))+'<p class="hint">The connection stays disabled until you review and enable its tools. Only connect services you trust.</p></section></section>';
+ if(options.showAdd!==false)html+='<section class="native-add"><h2>Add a connection</h2><p>Paste the MCP server URL. OAuth opens the provider’s sign-in page; no password or token needs to be pasted here.</p>'+form('',input('url','MCP server URL','required type="url" maxlength="2048" placeholder="https://service.example.com/mcp"')+'<details class="native-advanced"><summary>Advanced options · manual credentials</summary>'+input('name','Connection name (optional)','pattern="[a-z][a-z0-9-]{1,31}" maxlength="32" placeholder="Generated from server URL"')+'<div class="field"><label for="native-auth">Authentication</label><select id="native-auth" name="auth"><option value="oauth" selected>OAuth — sign in with provider</option><option value="none">No authentication</option><option value="header">Manual bearer token</option></select></div>'+input('bearer','Bearer credential (only for manual authentication)','type="password" autocomplete="off" maxlength="2048"')+'</details>'+btn('create','Connect',true))+'<p class="hint">The connection stays disabled until you review and enable its tools. Only connect services you trust.</p></section>';
+ html+='</section>';
  return html;
 }

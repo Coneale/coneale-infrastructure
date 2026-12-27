@@ -156,7 +156,7 @@ def test_existing_task_database_receives_additive_trusted_flag_migration(tmp_pat
     assert "approval_consequences" in columns
 
 
-def test_expired_task_lease_is_requeued(tmp_path):
+def test_expired_task_lease_marks_non_idempotent_interrupted_and_requeues_idempotent(tmp_path):
     from datetime import datetime, timedelta, timezone
 
     store = SQLiteStore(str(tmp_path / "pai.sqlite3"))
@@ -186,10 +186,48 @@ def test_expired_task_lease_is_requeued(tmp_path):
     expired = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
     with store.connect() as db:
         db.execute(
-            "UPDATE tasks SET claimed_at=? WHERE task_id='task-lease'", (expired,)
+            "UPDATE tasks SET claimed_at=?, lease_expires_at=? WHERE task_id='task-lease'",
+            (expired, expired),
+        )
+    # Non-idempotent task must NOT be automatically re-executed.
+    assert store.claim_next_task("pi5") is None
+    interrupted = store.get_task("task-lease")
+    assert interrupted["status"] == "interrupted"
+    assert interrupted["lifecycle_state"] == "INTERRUPTED"
+
+    # Explicitly idempotent task with retries remaining IS re-queued after backoff.
+    store.create_task(
+        {
+            "task_id": "task-idem",
+            "target_node": "pi5",
+            "operation": "exec",
+            "payload": {"argv": ["/bin/echo", "idem"]},
+            "required_scope": "terminal:execute",
+            "client_id": "hermes",
+            "user_identity": "owner",
+            "requires_approval": False,
+            "idempotent": True,
+            "max_attempts": 2,
+            "retry_backoff_seconds": 1,
+        }
+    )
+    assert store.claim_next_task("pi5")["task_id"] == "task-idem"
+    with store.connect() as db:
+        db.execute(
+            "UPDATE tasks SET claimed_at=?, lease_expires_at=? WHERE task_id='task-idem'",
+            (expired, expired),
+        )
+    assert store.claim_next_task("pi5") is None
+    requeued = store.get_task("task-idem")
+    assert requeued["status"] == "queued"
+    assert requeued["attempt"] == 2
+    with store.connect() as db:
+        db.execute(
+            "UPDATE tasks SET next_attempt_at=? WHERE task_id='task-idem'",
+            (expired,),
         )
     reclaimed = store.claim_next_task("pi5")
-    assert reclaimed["task_id"] == "task-lease" and reclaimed["status"] == "running"
+    assert reclaimed["task_id"] == "task-idem" and reclaimed["status"] == "running"
 
 
 def test_audit_chain_detects_tampering(tmp_path):

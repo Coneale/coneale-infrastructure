@@ -33,7 +33,7 @@ def test_all_registered_skills_have_pinned_files(monkeypatch):
     monkeypatch.setattr(m,"client_capabilities",lambda:{"scopes":["context:read"]})
     rows=json.loads((ROOT/"pai_mcp/capability_catalog.json").read_text())["capabilities"]
     skills=[r["id"] for r in rows if r["kind"]=="skill"]
-    assert len(skills)==28
+    assert len(skills)==29
     for name in skills:
         data=m.read_shared_skill(name)
         assert data["text"].startswith("---")
@@ -65,7 +65,7 @@ def test_all_registered_skills_have_pinned_files(monkeypatch):
 
 def test_native_design_and_engineering_skills_are_discoverable(monkeypatch):
     monkeypatch.setattr(m,"client_capabilities",lambda:{"scopes":["context:read"]})
-    for name in ("claude-design","popular-web-designs","systematic-debugging","dogfood","humanizer","coneale-project-audit","coneale-branch-finish"):
+    for name in ("claude-design","popular-web-designs","systematic-debugging","dogfood","humanizer","coneale-project-audit","coneale-branch-finish","coneale-motion-design"):
         rows=m.discover_addons(name)["addons"]
         assert any(row["id"]==name and "read_shared_skill" in row["tools"] for row in rows)
         assert m.read_shared_skill(name)["text"].startswith("---")

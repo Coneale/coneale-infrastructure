@@ -31,6 +31,25 @@ def test_external_brain_shared_memory_and_approval(tmp_path, monkeypatch):
         second = c.get(f"/v1/context/documents/{doc}?offset={first['next_offset']}", headers=reader_headers).json()
         assert first["body"] + second["body"] == body["body"]
         assert second["next_offset"] is None
+        checkpoint = {
+            "revision": 0,
+            "objective": "STQA notes release",
+            "status": "running",
+            "completed": ["inspect source prompt"],
+            "pending": ["verify figures"],
+            "next_action": "continue source review",
+            "task_ids": ["task-safe-reference"],
+        }
+        saved = c.post("/v1/context/workflows/stqa-notes", headers=headers, json=checkpoint)
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["revision"] == 1
+        assert c.get("/v1/context/workflows/stqa-notes", headers=reader_headers).status_code == 404
+        assert c.get("/v1/context/workflows/stqa-notes", headers=headers).json()["record"]["pending"] == ["verify figures"]
+        assert c.post("/v1/context/workflows/stqa-notes", headers=headers, json=checkpoint).status_code == 409
+        checkpoint["revision"] = 1
+        checkpoint["status"] = "blocked"
+        assert c.post("/v1/context/workflows/stqa-notes", headers=headers, json=checkpoint).json()["revision"] == 2
+        assert c.post("/v1/context/workflows/stqa-notes", headers=headers, json={**checkpoint, "raw_output": "must not persist"}).status_code == 422
         assert c.post("/v1/nodes/register", headers={"X-Node-Enrollment-Token": "external-enrollment"}, json={"node_id": "pi5", "hostname": "raspberrypi", "architecture": "aarch64", "ram_mb": 4096, "tier": "primary_worker", "capabilities": ["terminal"]}).status_code == 200
         def submit(argv):
             return c.post("/v1/tasks", headers=headers, json={"target_node": "pi5", "operation": "exec", "payload": {"argv": argv}}).json()

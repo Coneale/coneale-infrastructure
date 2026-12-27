@@ -1,5 +1,15 @@
 import Koa from 'koa';
+import {managedNodePanel} from './managed-node-ui.js';
+import {renderGatewaySettings, gatewaySections} from './gateway-settings.js';
+import {gatewayManagement, gatewayForm} from './gateway-client.js';
 import { Registry, broker, resolveDestination } from './mcp-registry.js';
+import {
+  buildAuthorizationUrl,
+  createPkceChallenge,
+  discoverOAuthMetadata,
+  exchangeCodeForTokens,
+  registerDynamicClient,
+} from './mcp-oauth.js';
 import {nativeRequest,nativeForm,callbackRequest,renderNative,startNativeConnection} from './native-mcp-admin.js';
 import { ApprovalBridge, validTask, validIntent, taskDigest, approvalPath } from './approval-bridge.js';
 import { SameBotRelay } from './same-bot-relay.js';
@@ -120,11 +130,49 @@ const provider = new Provider(issuer, {
   extraTokenClaims: async (ctx) => ({ resource: ctx.oidc.entities?.ResourceServer?.audience || resource }),
 });
 
+async function invalidateApiIntrospectionCache() {
+  const url = testMode ? process.env.PAI_TEST_INVALIDATE_URL : 'http://127.0.0.1:8000/v1/auth/internal/cache-invalidate';
+  if (!url || !internalClientId || !internalClientSecret) return { ok: true, skipped: true, attempts: 0 };
+  const retryDelaysMs = [0, 150, 400];
+  let lastStatus = null;
+  let lastError = null;
+  for (let attempt = 0; attempt < retryDelaysMs.length; attempt += 1) {
+    if (retryDelaysMs[attempt] > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+    }
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          authorization: 'Basic ' + Buffer.from(internalClientId + ':' + internalClientSecret).toString('base64'),
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(1500),
+      });
+      if (res.ok) {
+        return { ok: true, status: res.status, attempts: attempt + 1 };
+      }
+      lastStatus = res.status;
+      lastError = 'http_' + res.status;
+    } catch (err) {
+      lastStatus = null;
+      lastError = err?.name || 'Error';
+    }
+  }
+  console.error(JSON.stringify({
+    event: 'oauth_cache_invalidate_failed',
+    status: lastStatus,
+    error: lastError,
+    attempts: retryDelaysMs.length,
+  }));
+  return { ok: false, status: lastStatus, error: lastError, attempts: retryDelaysMs.length };
+}
 provider.on('authorization.success', async (ctx) => {
   const clientId = ctx.oidc.client?.clientId;
   await audit(db, 'authorization_success', ctx.oidc.session?.accountId, clientId, 'success', requestId(ctx));
 });
 provider.on('grant.revoked', async (ctx) => {
+  await invalidateApiIntrospectionCache();
   await audit(db, 'grant_revoked', ctx.oidc.session?.accountId, ctx.oidc.client?.clientId, 'success', requestId(ctx));
 });
 provider.on('server_error', (ctx, error) => {
@@ -206,7 +254,7 @@ router.get('/auth/interaction/:uid', async (ctx) => {
     const requested=policy?.requested;
     if (!requested) { ctx.status = 400; ctx.body = 'Unsupported scope requested'; return; }
     const client = await provider.Client.find(details.params.client_id);
-    return interactionPage(ctx,{title:'Authorize access',subtitle:'Stay in control.',clientId:details.params.client_id,body:consentBody(ctx.params.uid,client?.clientName || details.params.client_id,requested,{clientId:details.params.client_id,implicitRefresh:trustedPersistentClient(client)&&!requested.includes('offline_access')})});
+    return interactionPage(ctx,{title:'Authorize access',subtitle:'Stay in control.',clientId:details.params.client_id,body:consentBody(ctx.params.uid,client?.clientName || details.params.client_id,requested,{clientId:details.params.client_id,implicitRefresh:trustedPersistentClient(client)&&!requested.includes('offline_access'),defaultDuration:DEFAULT_GRANT_SECONDS})});
   }
   ctx.status = 400; ctx.body = 'Unsupported authorization interaction';
 });
@@ -231,7 +279,7 @@ router.post('/auth/interaction/:uid/consent', async (ctx) => {
   const requested=policy?.requested;
   if (!requested || !ownerId || details.session?.accountId !== ownerId) { ctx.status=403; ctx.body='Owner approval required'; return; }
   try {
-    const requestedDuration = duration(ctx.request.body?.duration || 3600);
+    const requestedDuration = duration(ctx.request.body?.duration || DEFAULT_GRANT_SECONDS);
     const clientId = details.params.client_id;
     const client=await provider.Client.find(clientId);
     const {allowed,denied}=selectedConsentScopes(requested,ctx.request.body);
@@ -323,14 +371,16 @@ function durationOptions() {
 }
 router.get('/auth/sessions', async ctx => {
   if (!adminActive(ctx)) return adminPage(ctx);
-  const rows=await listGrants(db,process.env.HERMES_OWNER_USER_ID);
+  const [rows,auditData]=await Promise.all([listGrants(db,process.env.HERMES_OWNER_USER_ID),paiApi('/v1/audit?limit=25')]);
   const cards=rows.map(row=>{
     const id=escapeHtml(row.id);
     const fields='<p>'+escapeHtml(row.client)+'</p><p>Created: '+escapeHtml(row.created)+'<br>Maximum expiry: '+escapeHtml(row.hard_expires)+'</p><p>Status: '+escapeHtml(row.status)+'<br>Expires: '+escapeHtml(row.expires)+'<br>Last access token issued: '+escapeHtml(row.last_issued||'Not recorded')+'</p><p>Scopes: '+escapeHtml(row.scopes||'')+'</p>';
     const controls=row.status==='active' ? '<form method="post" action="/pi/auth/sessions/change"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="grant" value="'+id+'"><label>Valid from now (capped at original grant expiry)</label><select name="duration">'+durationOptions()+'</select><div class="actions"><input type="hidden" name="operation" value="extend"><button class="primary" type="submit">Set validity</button></div></form><form method="post" action="/pi/auth/sessions/change" class="actions"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="grant" value="'+id+'"><input type="hidden" name="operation" value="revoke"><button class="secondary" type="submit">Revoke access</button></form>' : '';
     return '<section class="panel"><h2>Client authorization</h2>'+fields+controls+'</section>';
   }).join('');
-  ownerPage(ctx,{title:'Connected sessions',subtitle:'Owner controls.',body:ownerNavigation+'<p>Each entry is an OAuth grant, not a conversation. Changes do not cancel tasks already running.</p>'+(cards||'<p>No grants found.</p>')+'<div class="panel"><form method="post" action="/pi/auth/sessions/logout"><input type="hidden" name="csrf" value="{{CSRF}}"><button>Sign out of session manager</button></form></div>'});
+  const auditRows=(auditData?.events||[]).map(e=>'<tr><td>'+escapeHtml(e.timestamp||'')+'</td><td>'+escapeHtml(e.client_id||'')+'</td><td>'+escapeHtml(e.target_node||'')+'</td><td>'+escapeHtml(e.operation||'')+'</td><td>'+statusPill(e.outcome||e.approval_status)+'</td></tr>').join('');
+  const auditPanel='<section class="panel"><h2>Recent control-plane audit events</h2>'+(auditRows?'<div class="console-table-wrap"><table class="console-table"><thead><tr><th>Timestamp</th><th>Client</th><th>Target</th><th>Operation</th><th>Outcome</th></tr></thead><tbody>'+auditRows+'</tbody></table></div>':'<p class="empty-state">No audit records returned.</p>')+'</section>';
+  ownerPage(ctx,{title:'Connected sessions',subtitle:'Security & access · Authorized OAuth clients, session grants, scopes, and recent audit events.',body:ownerNavigation+'<p>Each entry is an OAuth grant, not a conversation. Changes do not cancel tasks already running.</p>'+(cards||'<p>No grants found.</p>')+auditPanel+'<div class="panel"><form method="post" action="/pi/auth/sessions/logout"><input type="hidden" name="csrf" value="{{CSRF}}"><button>Sign out of session manager</button></form></div>'});
 });
 router.post('/auth/sessions/login', async ctx => {
   if (!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)) {ctx.status=403;return;}
@@ -349,6 +399,7 @@ router.post('/auth/sessions/change', async ctx => {
     if (!ok) {ctx.status=409;ctx.body='Grant no longer active or unavailable.';return;}
   } catch {ctx.status=400;ctx.body='Unable to update this grant.';return;}
   await audit(db,'owner_grant_'+operation,process.env.HERMES_OWNER_USER_ID,null,'success',requestId(ctx));
+  await invalidateApiIntrospectionCache();
   ctx.redirect('/pi/auth/sessions');ctx.status=303;
 });
 router.post('/auth/sessions/logout',ctx=>{
@@ -357,8 +408,13 @@ router.post('/auth/sessions/logout',ctx=>{
   ctx.redirect('/pi/auth/sessions');ctx.status=303;
 });
 
-const ADMIN_ORIGIN='https://coneale.bchbenjamin.in';
-function adminSameOrigin(ctx){return sameOrigin(ctx)||ctx.get('origin')===ADMIN_ORIGIN;}
+const ADMIN_ORIGIN='https://ai.bchbenjamin.in';
+const LEGACY_ADMIN_ORIGIN='https://coneale.bchbenjamin.in';
+const CENTRAL_OAUTH_CALLBACK=`${ADMIN_ORIGIN}/pi/auth/connections/oauth/callback`;
+const pendingMcpOAuthFlows=new Map();
+const pendingMcpOAuthTokens=new Map();
+function prunePendingOAuth(){const now=Date.now();for(const [k,v] of pendingMcpOAuthFlows)if(v.expiresAt<=now)pendingMcpOAuthFlows.delete(k);for(const [k,v] of pendingMcpOAuthTokens)if(v.expiresAt<=now)pendingMcpOAuthTokens.delete(k);}
+function adminSameOrigin(ctx){return sameOrigin(ctx)||ctx.get('origin')===ADMIN_ORIGIN||ctx.get('origin')===LEGACY_ADMIN_ORIGIN;}
 let mcpRegistry=null,registryBroker=null;
 if(!testMode){
   try{
@@ -366,6 +422,7 @@ if(!testMode){
     const token=(await readFile('/etc/hermes-auth/mcp-registry-broker-token','utf8')).trim();
     if(key.length!==32||! /^[a-f0-9]{64}$/.test(token))throw Error('Registry configuration invalid');
     mcpRegistry=new Registry('/var/lib/hermes-auth/coneale-mcp-registry.enc',key);
+    await mcpRegistry.migrateLegacy();
     registryBroker=broker(mcpRegistry,token);
     registryBroker.requestTimeout=15000;
     await new Promise((resolve,reject)=>registryBroker.once('error',reject).listen(18086,'127.0.0.1',resolve));
@@ -375,8 +432,51 @@ if(!testMode){
   }
 }
 const connectionsPath='/pi/auth/connections';
-const overviewPath=connectionsPath+'#overview';
-const ownerNavigation='<nav aria-label="Administration"><a href="'+overviewPath+'">Overview</a> · <a href="/pi/auth/sessions">Connected sessions</a> · <a href="'+connectionsPath+'">Shared MCP</a> · <a href="/pi/auth/connections#native-connectors">Native MCP</a> · <a href="/pi/auth/connections#skills">Skills</a> · <a href="/pi/auth/approvals">Approvals</a></nav>';
+const overviewPath='/pi/auth/overview';
+const ownerNavigation='<nav aria-label="Administration">'
+  +'<a href="/pi/auth/overview">Overview</a>'
+  +'<a href="/pi/auth/nodes">Nodes</a>'
+  +'<a href="/pi/auth/tasks">Tasks</a>'
+  +'<a href="/pi/auth/cloud">Cloud</a>'
+  +'<a href="/pi/auth/connections">Integrations</a>'
+  +'<a href="/pi/auth/skills">Skills</a>'
+  +'<a href="/pi/auth/workflows">Workflows</a>'
+  +'<a href="/pi/auth/sessions">Security &amp; access</a>'
+  +'<a href="/pi/auth/browser">Browser sessions</a>'
+  +'<a href="/pi/auth/approvals">Approvals</a>'
+  +'<a href="/pi/auth/settings">Settings</a>'
+  +'</nav>';
+
+async function paiApi(path,method='GET',body=null){
+  const apiToken = consoleApiToken || approvalBridge?.token;
+  if(!apiToken)return null;
+  try{
+    const opts={method,headers:{Authorization:'Bearer '+apiToken,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(8000)};
+    if(body!==null){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}
+    const res=await fetch((approvalBridge?.apiBase||(testMode&&process.env.PAI_TEST_APPROVAL_API_BASE)||'http://127.0.0.1:8000')+path,opts);
+    if(!res.ok)return null;
+    return await res.json();
+  }catch{return null;}
+}
+
+async function mcpApi(path){
+  const apiToken = consoleApiToken || approvalBridge?.token;
+  if(!apiToken)return null;
+  try{
+    const base=(testMode&&process.env.PAI_TEST_MCP_BASE)||'http://127.0.0.1:8765';
+    const res=await fetch(base+path,{headers:{Authorization:'Bearer '+apiToken,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(8000)});
+    if(!res.ok)return null;
+    return await res.json();
+  }catch{return null;}
+}
+
+function statusPill(state){
+  const s=String(state||'unknown').toLowerCase();
+  const cls=['online','connected','connected_operational','succeeded','completed','active','healthy','operational','eligible'].includes(s)?'is-ok'
+    :(['running','queued','cancelling','waiting_for_worker','insufficient_permissions','authorization_required','connected_degraded','degraded','upstream_sync_delayed','runtime_incompatible'].includes(s)?'is-warn'
+    :(['failed','timed_out','interrupted','expired','revoked','offline','error','unreachable','rate_limited'].includes(s)?'is-err':'is-muted'));
+  return '<span class="pill '+cls+'">'+escapeHtml(String(state||'unknown'))+'</span>';
+}
 
 async function controllerResources(){
   const [memory,disk]=await Promise.all([readFile('/proc/meminfo','utf8'),statfs('/var/lib/hermes-auth')]);
@@ -407,15 +507,30 @@ async function sharedSkills(){
   }catch{
     return '<section class="panel" id="skills"><h2>Shared skills</h2><p role="alert">The deployed shared catalog could not be loaded.</p></section>';
   }
-  const cards=rows.map(skill=>'<section class="panel"><h2>'+escapeHtml(skill.id)+'</h2><p>'
-    +escapeHtml(skill.access||'Availability is not recorded')+'</p><p>Scope: '
-    +escapeHtml(skill.scope||'Unspecified')+'</p></section>').join('');
-  return '<section class="panel" id="skills"><h2>Shared skills</h2><p>Use the MCP skill reader to verify retrieval for each client.</p>'
-    +'<details><summary>Browse '+rows.length+' reviewed skills</summary>'+cards+'</details></section>';
+  const nodesData=await paiApi('/v1/nodes');
+  const onlineWorkers=(nodesData?.nodes||[]).filter(n=>n.status==='online'&&n.tier!=='control_plane');
+  const cards=rows.map(skill=>{
+    const reqCaps=(skill.required_capabilities||[]).map(c=>String(c).toLowerCase());
+    const eligible=onlineWorkers.filter(n=>{
+      const caps=new Set((n.capabilities||[]).map(c=>String(c).toLowerCase()));
+      return reqCaps.every(r=>caps.has(r));
+    }).map(n=>n.node_id);
+    const deps=(skill.runtime_dependencies||skill.dependencies||[]).join(', ')||'None';
+    const plats=(skill.supported_platforms||['any']).join(', ');
+    const badge=reqCaps.length?(eligible.length?statusPill('eligible'):statusPill('worker_offline')):statusPill('central');
+    return '<article class="console-card"><h2>'+escapeHtml(skill.id)+' '+badge+'</h2>'
+      +'<p>'+escapeHtml(skill.access||'Central Oracle skill catalog')+'</p>'
+      +'<dl><dt>Version / Scope</dt><dd>'+escapeHtml((skill.version||'1.0.0')+' · '+(skill.scope||'context:read'))+'</dd>'
+      +'<dt>Required capabilities</dt><dd>'+escapeHtml(reqCaps.join(', ')||'None (portable)')+'</dd>'
+      +'<dt>Dependencies / Platforms</dt><dd>'+escapeHtml(deps+' · '+plats)+'</dd>'
+      +'<dt>Preferred / Eligible online</dt><dd>'+escapeHtml((skill.preferred_worker||'auto')+' · '+(eligible.length?eligible.join(', '):'none online'))+'</dd></dl></article>';
+  }).join('');
+  return '<section class="panel" id="skills"><h2>Central skill &amp; capability catalogue ('+rows.length+' skills)</h2><p>Authoritative catalog lives on Oracle and stays discoverable even when Pi or other execution workers are offline.</p>'
+    +'<div class="console-grid">'+cards+'</div></section>';
 }
 async function skillsPage(ctx){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  ownerPage(ctx,{title:'Shared skills',body:ownerNavigation+await sharedSkills()});
+  ownerPage(ctx,{title:'Skills & capabilities',subtitle:'Portable skill catalog, worker eligibility, and runtime dependencies.',body:ownerNavigation+await sharedSkills()});
 }
 
 async function overviewSections(){
@@ -424,71 +539,440 @@ async function overviewSections(){
     listGrants(db,process.env.HERMES_OWNER_USER_ID),mcpRegistry?.adminList(),
     loopbackProbe('http://127.0.0.1:8000/health',200),
     loopbackProbe('http://127.0.0.1:8765/mcp',401),
-    loopbackProbe('http://127.0.0.1:23375/health',200)
+    mcpApi('/beeper/health'),
+    paiApi('/v1/cloud/summary'),
+    paiApi('/v1/tasks?limit=10'),
+    paiApi('/v1/diagnostics'),
+    paiApi('/v1/deployments?limit=5')
   ]);
   const result=i=>responses[i].status==='fulfilled'?responses[i].value:null;
   const pair=(label,value)=>'<dt>'+escapeHtml(label)+'</dt><dd>'+escapeHtml(String(value))+'</dd>';
   const panel=(title,content)=>'<section class="panel"><h2>'+title+'</h2>'+content+'</section>';
   const facts=pairs=>'<dl>'+pairs.map(([label,value])=>pair(label,value)).join('')+'</dl>';
-  const live=result(1);
-  const rows=live?.workers?.map(w=>'<li>'+escapeHtml(w.node_id)+' · '+escapeHtml(w.status)
+  const live=result(1),beeper=result(6),cloud=result(7),tasksData=result(8),diag=result(9),deps=result(10);
+  const workersOnline=(live?.workers||[]).filter(w=>w.status==='online').length;
+  const activeTasks=(tasksData?.tasks||[]).filter(t=>['running','queued','cancelling','waiting_for_worker'].includes(t.status)).length;
+  const beeperLabel=beeper?(beeper.state+(beeper.latency_ms!=null?' ('+beeper.latency_ms+' ms)':'')):'Probe unavailable';
+  const metrics='<div class="metric-grid">'
+    +'<article class="metric-card"><p class="metric-label">Control plane</p><p class="metric-value">'+(result(4)&&result(5)?'Healthy':'Degraded')+'</p><p class="metric-sub">API &amp; MCP loopback probes</p></article>'
+    +'<article class="metric-card"><p class="metric-label">Connected workers</p><p class="metric-value">'+(live?workersOnline+' / '+live.workers.length:'Unknown')+'</p><p class="metric-sub">Active execution nodes</p></article>'
+    +'<article class="metric-card"><p class="metric-label">Active tasks</p><p class="metric-value">'+(tasksData?activeTasks:'Unknown')+'</p><p class="metric-sub">Pending approvals: '+(live?.pending??'Unknown')+'</p></article>'
+    +'<article class="metric-card"><p class="metric-label">Cloud &amp; Beeper</p><p class="metric-value">'+(cloud?cloud.resources_total:'Unknown')+'</p><p class="metric-sub">Providers: '+(cloud?cloud.providers_connected+'/'+cloud.providers_total:'Unknown')+' · Beeper: '+escapeHtml(beeper?.state||'unknown')+'</p></article>'
+    +'</div>';
+  const rows=live?.workers?.map(w=>'<li>'+escapeHtml(w.node_id)+' · '+escapeHtml(w.status)+' '+statusPill(w.status)
     +' · Last heartbeat '+escapeHtml(w.last_seen||'unavailable')+'</li>').join('');
-  const operations=live?.operations?.map(o=>'<li>'+[o.updated_at,o.task_id,o.target_node,o.operation,o.status]
-    .map(v=>escapeHtml(String(v))).join(' · ')+'</li>').join('');
-  return '<div id="overview">'
-    +panel('Controller',facts([['OAuth revision','owner-controls-v8'],
+  const warnings=(diag?.findings||[]).slice(0,8).map(f=>'<li>'+statusPill(f.category)+' '+escapeHtml(f.component+': '+f.detail)+'</li>').join('');
+  const deploys=(deps?.deployments||[]).map(d=>'<li><span class="mono">'+escapeHtml(String(d.release||d.revision||d.task_id))+'</span> · '+statusPill(d.status)+' · '+escapeHtml(d.completed_at||d.created_at||'')+'</li>').join('');
+  return metrics+'<div id="overview">'
+    +panel('Controller &amp; Beeper health',facts([['OAuth &amp; console revision','owner-controls-v9'],
       ['Control-plane API',result(4)?'Health endpoint responding':'Health probe unavailable'],
-      ['MCP',result(5)?'Authentication challenge responding':'Authentication probe unavailable'],
-      ['Telegram',sameBotRelay?.isReady()?'Approval polling responding':'Approval polling unavailable'],
-      ['Beeper',result(6)?'Tunnel endpoint responding. Account authorization requires a separate check.':'Tunnel health probe unavailable'],
+      ['MCP endpoint',result(5)?'Authentication challenge responding':'Authentication probe unavailable'],
+      ['Telegram relay',sameBotRelay?.isReady()?'Approval polling responding':'Approval polling unavailable'],
+      ['Beeper integration',beeperLabel],
       ...(result(0)||[['Resource readings','Unavailable']])]))
-    +panel('Access and approvals',facts([
+    +panel('Access &amp; deployments',facts([
       ['Active OAuth grants',result(2)?.filter(row=>row.status==='active').length??'Unavailable'],
       ['Saved MCP connections',result(3)?.length??'Unavailable'],
-      ['Pending Telegram approvals',live?.pending??'Unavailable']
-    ]))
+      ['Pending Telegram approvals',live?.pending??'Unavailable'],
+      ['Open diagnostics',diag?String(diag.finding_count):'Unavailable']
+    ])+(deploys?'<h3>Recent deployments</h3><ul>'+deploys+'</ul>':''))
     +panel('Workers',rows?'<ul>'+rows+'</ul>':'<p>'+(live?'No workers registered.':'Worker status unavailable.')+'</p>')
-    +panel('Recent maintenance and failures',operations?'<ul>'+operations+'</ul>':'<p>'+(live?'No matching operations.':'Operation history unavailable.')+'</p>')+'</div>';
+    +panel('Incidents &amp; resource warnings',warnings?'<ul>'+warnings+'</ul>':'<p>No active resource warnings or recent failures recorded.</p>')+'</div>';
 }
 async function overviewPage(ctx){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  ownerPage(ctx,{title:'Coneale overview',subtitle:'Controller, worker and authorization status.',body:ownerNavigation+await overviewSections()});
+  ownerPage(ctx,{title:'Coneale overview',subtitle:'Control plane health, connected workers, Beeper functional telemetry, cloud inventory, and warnings.',body:ownerNavigation+await overviewSections()});
+}
+async function nodesPage(ctx){
+  if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
+  const previewTarget=String(ctx.query?.target_node||'auto').slice(0,80);
+  const previewCaps=String(ctx.query?.required_capabilities||'').slice(0,200);
+  const previewTools=String(ctx.query?.required_tools||'').slice(0,200);
+  const reqBrowser=ctx.query?.require_browser==='1'||ctx.query?.require_browser==='true';
+  const reqDesktop=ctx.query?.require_desktop==='1'||ctx.query?.require_desktop==='true';
+  const previewQuery=new URLSearchParams({
+    target_node:previewTarget,
+    ...(previewCaps?{required_capabilities:previewCaps}:{}),
+    ...(previewTools?{required_tools:previewTools}:{}),
+    ...(reqBrowser?{require_browser:'true'}:{}),
+    ...(reqDesktop?{require_desktop:'true'}:{}),
+  });
+  const [data,preview]=await Promise.all([paiApi('/v1/nodes'),paiApi('/v1/nodes/placement-preview?'+previewQuery.toString())]);
+  const nodes=data?.nodes||[];
+  const cards=nodes.map(n=>{
+    const m=n.metadata||{};
+    const memAvail=m.memory_available_kb?Math.round(m.memory_available_kb/1024)+' MiB':'Unknown';
+    const memTot=m.memory_total_kb?Math.round(m.memory_total_kb/1024)+' MiB':(n.ram_mb?n.ram_mb+' MiB':'Unknown');
+    const storage=m.storage_total_mb?m.storage_available_mb+' MiB free / '+m.storage_total_mb+' MiB'+(m.low_disk_warning?' (LOW DISK)':''):'Unknown';
+    const desktopLabel=(m.desktop_session||'headless')+(m.desktop_via?' ('+m.desktop_via+')':'');
+    const caps=(n.capabilities||[]).join(', ')||'None';
+    const tools=m.installed_tools?Object.entries(m.installed_tools).filter(([,v])=>v).map(([k])=>k).join(', ')||'None':'Not reported';
+    const workloads=[];
+    if(n.status==='online'){
+      workloads.push('portable-exec');
+      if(m.browser_available)workloads.push('browser');
+      if(m.desktop_available)workloads.push('graphical');
+      if((n.capabilities||[]).includes('study'))workloads.push('study');
+    }
+    return '<article class="console-card"><h2>'+escapeHtml(n.node_id)+' '+statusPill(n.status)+'</h2>'
+      +'<dl><dt>Host / Architecture</dt><dd>'+escapeHtml((n.hostname||'unknown')+' · '+(n.architecture||'unknown'))+'</dd>'
+      +'<dt>Tier / Tailscale</dt><dd>'+escapeHtml((n.tier||'worker')+' · '+(n.tailscale_ip||'Unknown'))+'</dd>'
+      +'<dt>Last heartbeat</dt><dd>'+escapeHtml(n.last_seen||'Never')+'</dd>'
+      +'<dt>Memory / Storage</dt><dd>'+escapeHtml(memAvail+' free / '+memTot+' · '+storage)+'</dd>'
+      +'<dt>Desktop / Browser</dt><dd>'+escapeHtml(desktopLabel+' · '+(m.browser_binary||'none'))+'</dd>'
+      +'<dt>Workload eligibility</dt><dd>'+escapeHtml(workloads.join(', ')||'offline/blocked')+'</dd>'
+      +'<dt>Capabilities / Tools</dt><dd>'+escapeHtml(caps+' | '+tools)+'</dd></dl></article>';
+  }).join('');
+  const previewBox='<section class="panel"><h2>Execution placement preview</h2>'
+    +'<form method="get" action="/pi/auth/nodes" class="inline-grid">'
+    +'<div><label for="pv-target">Target mode / node</label><input id="pv-target" name="target_node" value="'+escapeHtml(previewTarget)+'" placeholder="auto or pi5"></div>'
+    +'<div><label for="pv-caps">Required capabilities</label><input id="pv-caps" name="required_capabilities" value="'+escapeHtml(previewCaps)+'" placeholder="terminal,graphical,study"></div>'
+    +'<div><label for="pv-tools">Required tools</label><input id="pv-tools" name="required_tools" value="'+escapeHtml(previewTools)+'" placeholder="gh,wrangler,render"></div>'
+    +'<div><button class="primary" type="submit">Preview placement</button></div></form>'
+    +(preview?'<p>Decision: '+statusPill(preview.reason_code)+' Selected: <span class="mono">'+escapeHtml(preview.selected_node||'none')+'</span> — '+escapeHtml(preview.explanation||'')+'</p>'
+      +(preview.rejected_workers?.length?'<ul>'+preview.rejected_workers.map(r=>'<li><span class="mono">'+escapeHtml(r.node_id)+'</span> ('+escapeHtml(r.status)+'): '+escapeHtml((r.reasons||[]).join('; '))+'</li>').join('')+'</ul>':'')
+      :'<p class="hint">Placement preview unavailable.</p>')+'</section>';
+  ownerPage(ctx,{title:'Execution nodes',subtitle:'Authoritative worker inventory, hardware utilization, workload eligibility, and placement preview.',body:ownerNavigation+nodes.map(managedNodePanel).join('')+previewBox+(nodes.length?'<div class="console-grid">'+cards+'</div>':'<p class="empty-state">No execution workers registered or API unavailable.</p>')});
+}
+async function cloudPage(ctx,notice=''){
+  if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
+  const [summary,cliData,resData,nodeData]=await Promise.all([paiApi('/v1/cloud/summary'),paiApi('/v1/cloud/cli-status?run_auth_check=false'),paiApi('/v1/cloud/resources?limit=100'),paiApi('/v1/nodes')]);
+  const providers=(summary?.providers||[]).filter(p=>['oci','gcp'].includes(p.provider));
+  const clis=(cliData?.clis||[]).filter(c=>['oci','gcp'].includes(c.provider));
+  const resources=(resData?.resources||[]).filter(r=>['oci','gcp'].includes(r.provider));
+  const nodes=nodeData?.nodes||[];
+  const nodeTelemetry=await Promise.all(nodes.map(async node=>{
+    const metrics=await paiApi('/v1/nodes/'+encodeURIComponent(node.node_id)+'/metrics?window=1h');
+    return {node,metrics:metrics?.metrics||[]};
+  }));
+  const nodeCards=nodeTelemetry.map(({node,metrics})=>{
+    const latest=metrics[metrics.length-1]||{};
+    const spark=(key)=>{
+      const values=metrics.map(sample=>sample[key]).filter(value=>typeof value==='number'&&Number.isFinite(value));
+      if(values.length<2)return '<p class="telemetry-empty">Collecting samples…</p>';
+      const low=Math.min(...values), span=Math.max(1,Math.max(...values)-low);
+      const points=values.map((value,index)=>(index/(values.length-1)*260).toFixed(1)+','+(44-(value-low)/span*36).toFixed(1)).join(' ');
+      return '<svg class="health-spark" viewBox="0 0 260 52" role="img" aria-label="'+escapeHtml(key.replaceAll('_',' '))+' last hour"><polyline points="'+points+'"/></svg>';
+    };
+    const percent=value=>typeof value==='number'?value.toFixed(1)+'%':'—';
+    const seen=node.last_seen?new Date(node.last_seen).toLocaleString():'Never';
+    return '<article class="console-card node-health-card" data-node-health data-node-id="'+escapeHtml(node.node_id)+'" data-metrics-url="/pi/auth/cloud/node-metrics?node='+encodeURIComponent(node.node_id)+'&amp;window=1h">'
+      +'<div class="node-health-head"><h2>'+escapeHtml(node.hostname||node.node_id)+'</h2>'+statusPill(node.status||'unknown')+'</div>'
+      +'<p class="hint mono">'+escapeHtml(node.node_id)+' · '+escapeHtml(node.architecture||'architecture unknown')+'</p>'
+      +'<p class="hint">Last heartbeat: <span data-node-seen>'+escapeHtml(seen)+'</span></p>'
+      +(metrics.length
+        ?'<div class="node-health-metrics"><div><span>CPU</span><strong data-metric="cpu_percent">'+percent(latest.cpu_percent)+'</strong>'+spark('cpu_percent')+'</div>'
+          +'<div><span>RAM</span><strong data-metric="memory_used_percent">'+percent(latest.memory_used_percent)+'</strong>'+spark('memory_used_percent')+'</div>'
+          +'<div><span>Disk</span><strong data-metric="storage_used_percent">'+percent(latest.storage_used_percent)+'</strong>'+spark('storage_used_percent')+'</div></div>'
+          +'<p class="hint">Load average: <span data-metric="load1">'+(latest.load1!=null?escapeHtml(String(latest.load1)):'—')+'</span> / <span data-metric="load5">'+(latest.load5!=null?escapeHtml(String(latest.load5)):'—')+'</span></p>'
+        :'<p class="empty-state">Telemetry not reporting yet. This node needs to send CPU, memory and storage heartbeat samples before graphs can be drawn.</p>')
+      +'<label class="node-window-label">History <select data-node-window><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="24h">24 hours</option><option value="7d">7 days</option></select></label>'
+      +'</article>';
+  }).join('');
+  const nodeSection='<section id="infrastructure-health"><div class="node-health-heading"><div><h2>Live infrastructure health</h2><p class="hint">Measured heartbeat telemetry from registered nodes. New nodes appear automatically; missing telemetry is never filled with estimates.</p></div><span class="hint" data-last-refresh>Auto-refresh every 15 seconds</span></div>'
+    +(nodeCards?'<div class="console-grid">'+nodeCards+'</div>':'<p class="empty-state">No registered nodes are reporting yet.</p>')+'</section>';
+  const gcpProvider=providers.find(provider=>provider.provider==='gcp');
+  const additionalSources=[
+    {name:'Oracle control-plane VM',state:'not_reporting',detail:'The control-plane host is not yet publishing host-level metrics to the node history store.'},
+    {name:'AWARESPAN training VM',state:'ssh_verified',detail:'Pi-to-Oracle SSH and remote root execution are verified. A telemetry-only heartbeat agent has not been installed on this VM.'},
+    {name:'Google Cloud compute',state:gcpProvider?.auth_state||'not_connected',detail:'Connect GCP and grant Cloud Monitoring read access before VM CPU/RAM/disk history can be collected.'},
+  ];
+  const coverageSection='<section id="monitoring-coverage"><div class="node-health-heading"><div><h2>Additional monitoring sources</h2><p class="hint">These machines are in the initial monitoring scope but do not yet have a reporting source. They will get graphs when telemetry is connected.</p></div></div><div class="console-grid">'
+    +additionalSources.map(source=>'<article class="console-card"><div class="node-health-head"><h3>'+escapeHtml(source.name)+'</h3>'+statusPill(source.state)+'</div><p class="hint">'+escapeHtml(source.detail)+'</p></article>').join('')
+    +'</div></section>';
+  const providerCards=providers.map(p=>'<article class="console-card"><h2>'+escapeHtml(p.display_name||p.provider)+' '+statusPill(p.auth_state)+'</h2>'
+    +'<p>Account: '+escapeHtml(p.account_name||p.account_id||'Not configured')+'</p>'
+    +'<p>Last sync: '+escapeHtml(p.last_synced_at||'Not synced yet')+'</p>'
+    +'<p>Capabilities: '+escapeHtml((p.capabilities||[]).join(', ')||'None synced')+'</p>'
+    +'<p>Estimated / actual cost: '+escapeHtml(String(p.expenditure?.estimated||'unknown')+' / '+String(p.expenditure?.actual||'unknown'))+'</p>'
+    +(p.missing_permissions?.length?'<p class="hint">Missing permissions: '+escapeHtml(p.missing_permissions.join(', '))+'</p>':'')
+    +(p.error?'<p class="hint">'+escapeHtml(p.error)+'</p>':'')
+    +'<form method="post" action="/pi/auth/cloud"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="provider" value="'+escapeHtml(p.provider)+'">'
+    +'<label>Account name <input name="account_name" maxlength="128" value="'+escapeHtml(p.account_name||'')+'" placeholder="Optional display name"></label>'
+    +'<label>Account / project ID <input name="account_id" maxlength="128" value="'+escapeHtml(p.account_id||'')+'" placeholder="Optional account or project ID"></label>'
+    +'<label>Credential file path <input name="credential_path" maxlength="256" value="'+escapeHtml(p.config?.credential_path||'')+'" placeholder="/etc/personal-ai/cloud/'+escapeHtml(p.provider)+'-credential"></label>'
+    +'<p class="hint">Store the secret in the protected Oracle credential directory first. This form sends only the file path, not the secret.</p>'
+    +'<div class="actions"><button class="primary" name="action" value="connect">Authenticate / configure</button><button class="secondary" name="action" value="sync">Test &amp; sync</button><button class="secondary" name="action" value="revoke">Revoke</button></div></form></article>').join('');
+  const cliRows=clis.map(c=>'<tr><td>'+escapeHtml(c.cli)+'</td><td>'+escapeHtml(c.provider)+'</td><td>'+escapeHtml((c.node_id||'control-plane')+' · '+(c.availability_scope||c.installation_scope||'system'))+'</td><td>'+statusPill(c.status)+'</td><td class="mono">'+escapeHtml(c.version||'—')+'</td><td class="mono">'+escapeHtml(c.path||'—')+'</td><td>'+escapeHtml(c.detail||'')+'</td></tr>').join('');
+  const resRows=resources.slice(0,40).map(r=>'<tr><td>'+escapeHtml(r.provider)+'</td><td>'+escapeHtml(r.resource_type)+'</td><td>'+escapeHtml(r.name)+'</td><td>'+escapeHtml(r.region||'unknown')+'</td><td>'+statusPill(r.health)+'</td></tr>').join('');
+  const guidance='<section class="panel"><h2>Central Oracle cloud credentials</h2><p>Place scoped provider credentials on Oracle under <span class="mono">/etc/personal-ai/cloud/</span> (<span class="mono">0640 root:pai-api</span>, e.g. <span class="mono">cloudflare-api.token</span>, <span class="mono">render-api.key</span>, <span class="mono">github-token</span>, <span class="mono">neon-api.key</span>, <span class="mono">turso-token</span>) so central sync works even while workers are offline.</p></section>';
+  const body=ownerNavigation+(notice?'<p class="admin-feedback" role="status">'+escapeHtml(notice)+'</p>':'')
+    +nodeSection
+    +coverageSection
+    +guidance
+    +(providers.length?'<section><h2>Cloud providers</h2><div class="console-grid">'+providerCards+'</div></section>':'<p class="empty-state">Cloud inventory unavailable.</p>')
+    +(clis.length?'<section><h2>Native CLI capabilities</h2><div class="console-table-wrap"><table class="console-table"><thead><tr><th>CLI</th><th>Provider</th><th>Node / Scope</th><th>Status</th><th>Version</th><th>Path</th><th>Detail</th></tr></thead><tbody>'+cliRows+'</tbody></table></div></section>':'')
+    +(resources.length?'<section><h2>Central resource inventory ('+resources.length+')</h2><div class="console-table-wrap"><table class="console-table"><thead><tr><th>Provider</th><th>Type</th><th>Name</th><th>Region</th><th>Health</th></tr></thead><tbody>'+resRows+'</tbody></table></div></section>':'<p class="empty-state">No cloud resources synced yet. Run Sync inventory on a connected provider.</p>');
+  ownerPage(ctx,{title:'Cloud & infrastructure',subtitle:'OCI and Google Cloud inventory plus live health telemetry for enrolled infrastructure nodes.',body});
+}
+async function tasksPage(ctx,notice=''){
+  if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
+  const selectedId=String(ctx.query?.task_id||'').replace(/[^a-zA-Z0-9_-]/g,'');
+  const [data,detail,logsData]=await Promise.all([
+    paiApi('/v1/tasks?limit=50'),
+    selectedId?paiApi('/v1/tasks/'+encodeURIComponent(selectedId)):Promise.resolve(null),
+    selectedId?paiApi('/v1/tasks/'+encodeURIComponent(selectedId)+'/logs?after_seq=0&limit=100'):Promise.resolve(null),
+  ]);
+  const tasks=data?.tasks||[];
+  const rows=tasks.map(t=>{
+    const cancellable=['approval_required','queued','waiting_for_worker','running'].includes(t.status)&&t.operation!=='owner_maintenance';
+    const cancelBtn=cancellable?'<form method="post" action="/pi/auth/tasks"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="task_id" value="'+escapeHtml(t.task_id)+'"><button class="secondary" name="action" value="cancel">Cancel</button></form>':'';
+    return '<tr><td><a class="mono" href="/pi/auth/tasks?task_id='+encodeURIComponent(t.task_id)+'">'+escapeHtml(t.task_id)+'</a></td><td>'+escapeHtml(t.target_node)+'</td><td>'+escapeHtml(t.operation)+'</td><td>'+statusPill(t.lifecycle_state||t.status)+'</td><td>'+escapeHtml(String(t.timeout_seconds||300))+'s</td><td>'+escapeHtml(t.updated_at||t.created_at||'')+'</td><td>'+cancelBtn+'</td></tr>';
+  }).join('');
+  let detailPanel='';
+  if(detail){
+    const logText=(logsData?.logs||[]).map(l=>'['+l.seq+' '+l.stream+'] '+l.chunk).join('\n')||'No streamed logs recorded.';
+    detailPanel='<section class="panel"><h2>Task detail: <span class="mono">'+escapeHtml(detail.task_id)+'</span> '+statusPill(detail.lifecycle_state||detail.status)+'</h2>'
+      +'<dl><dt>Node / Operation</dt><dd>'+escapeHtml(detail.target_node+' · '+detail.operation)+'</dd>'
+      +'<dt>Timeout / Attempts</dt><dd>'+escapeHtml(String(detail.timeout_seconds||300)+'s · attempt '+String(detail.attempts||0)+'/'+String(detail.max_attempts||1))+'</dd>'
+      +'<dt>Failure / Error</dt><dd>'+escapeHtml(detail.error||'None')+'</dd></dl>'
+      +'<pre class="approval-payload">'+escapeHtml(logText)+'</pre>'
+      +'<p><a href="/pi/auth/tasks">Clear selection</a></p></section>';
+  }
+  const body=ownerNavigation+(notice?'<p class="admin-feedback" role="status">'+escapeHtml(notice)+'</p>':'')
+    +detailPanel
+    +(tasks.length?'<div class="console-table-wrap"><table class="console-table"><thead><tr><th>Task ID (click for logs)</th><th>Node</th><th>Operation</th><th>State</th><th>Deadline</th><th>Updated</th><th>Action</th></tr></thead><tbody>'+rows+'</tbody></table></div>':'<p class="empty-state">No tasks recorded or task API unavailable.</p>');
+  ownerPage(ctx,{title:'Tasks & execution',subtitle:'Asynchronous task queue, execution logs, failure inspection, and lifecycle control.',body});
+}
+async function workflowsPage(ctx,notice=''){
+  if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
+  const [schedData,nodesData]=await Promise.all([paiApi('/v1/workflows/schedules'),paiApi('/v1/nodes')]);
+  const schedules=schedData?.schedules||[];
+  const workers=(nodesData?.nodes||[]).filter(n=>n.tier!=='control_plane').map(n=>n.node_id);
+  const workerOpts=(workers.length?workers:['pi5']).map(w=>'<option value="'+escapeHtml(w)+'">'+escapeHtml(w)+'</option>').join('');
+  const rows=schedules.map(s=>'<tr><td class="mono">'+escapeHtml(s.schedule_id)+'</td><td>'+escapeHtml(s.target_node)+'</td><td>'+escapeHtml(s.operation)+'</td><td>'+escapeHtml(String(s.interval_seconds))+'s</td><td>'+escapeHtml(s.next_run_at||'')+'</td><td>'+escapeHtml((s.last_run_at||'Never')+(s.last_task_id?' ('+s.last_task_id+')':''))+'</td><td>'+statusPill(s.enabled?(s.last_status||'enabled'):'cancelled')+'</td><td>'+(s.enabled?'<form method="post" action="/pi/auth/workflows"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="schedule_id" value="'+escapeHtml(s.schedule_id)+'"><button class="secondary" name="action" value="cancel">Cancel</button></form>':'')+'</td></tr>').join('');
+  const createForm='<section class="panel"><h2>Create persistent workflow schedule</h2><form method="post" action="/pi/auth/workflows" class="inline-grid">'
+    +'<div><label for="wf-id">Schedule ID</label><input id="wf-id" name="schedule_id" required pattern="[A-Za-z0-9._-]+" placeholder="pi-health-check"></div>'
+    +'<div><label for="wf-node">Worker</label><select id="wf-node" name="target_node">'+workerOpts+'</select></div>'
+    +'<div><label for="wf-cmd">Command</label><input id="wf-cmd" name="command" required placeholder="uptime"></div>'
+    +'<div><label for="wf-int">Interval (s)</label><input id="wf-int" type="number" name="interval_seconds" min="60" max="2592000" value="3600"></div>'
+    +'<div><button class="primary" name="action" value="create">Create schedule</button></div></form></section>';
+  const body=ownerNavigation+(notice?'<p class="admin-feedback" role="status">'+escapeHtml(notice)+'</p>':'')
+    +createForm
+    +(schedules.length?'<div class="console-table-wrap"><table class="console-table"><thead><tr><th>Schedule ID</th><th>Worker</th><th>Operation</th><th>Interval</th><th>Next run</th><th>Last run</th><th>Status</th><th>Action</th></tr></thead><tbody>'+rows+'</tbody></table></div>':'<p class="empty-state">No workflow schedules persisted on Oracle yet.</p>');
+  ownerPage(ctx,{title:'Workflows & schedules',subtitle:'Central Oracle workflow scheduling; due schedules enqueue even when workers are offline.',body});
+}
+async function browserPage(ctx,notice=''){
+  if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
+  const data=await paiApi('/v1/browser/sessions?include_inactive=true');
+  const sessions=data?.sessions||[];
+  const workers=data?.graphical_workers||[];
+  const workerCards=workers.map(w=>'<article class="console-card"><h3>'+escapeHtml(w.node_id)+' '+statusPill(w.status)+'</h3><p>Desktop: '+escapeHtml(w.desktop_session||'unknown')+' · Browser: '+escapeHtml(w.browser_binary||'unavailable')+'</p></article>').join('');
+  const sessionCards=sessions.map(s=>'<article class="console-card"><h3>'+escapeHtml(s.browser)+' · '+escapeHtml(s.profile_label)+' '+statusPill(s.status)+'</h3><p class="mono">'+escapeHtml(s.session_id)+'</p><p>Node: '+escapeHtml(s.node_id)+' · Expires: '+escapeHtml(s.expires_at)+'</p><p>Permissions: '+escapeHtml((s.permissions||[]).join(', ')||'None')+'</p>'+(s.status==='active'?'<form method="post" action="/pi/auth/browser"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="session_id" value="'+escapeHtml(s.session_id)+'"><div class="actions"><button class="secondary" name="action" value="revoke">Disconnect &amp; revoke</button></div></form>':'')+'</article>').join('');
+  const body=ownerNavigation+(notice?'<p class="admin-feedback" role="status">'+escapeHtml(notice)+'</p>':'')
+    +'<section><h2>Graphical workers</h2>'+(workers.length?'<div class="console-grid">'+workerCards+'</div>':'<p class="empty-state">No graphical workers reported.</p>')+'</section>'
+    +'<section><h2>Authorized browser sessions</h2>'+(sessions.length?'<div class="console-grid">'+sessionCards+'</div>':'<p class="empty-state">No active consent-based browser sessions. Install the Coneale Browser Bridge extension to connect a tab.</p>')+'</section>';
+  ownerPage(ctx,{title:'Browser sessions',subtitle:'Explicit, consent-based browser connections and Wayland worker availability.',body});
+}
+async function gatewayPage(ctx,notice='',issued=null){
+  if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
+  const section=ctx.params?.section||'overview';
+  if(!gatewaySections.includes(section)){ctx.status=404;return;}
+  const operations={providers:'providers',models:'models',routes:'routes',keys:'keys',usage:'usage',failures:'failures',health:'health',releases:'release'};
+  const status=section==='overview'?await paiApi('/v1/gateway/status'):null;
+  const result=operations[section]?await gatewayManagement(operations[section]):null;
+  const body=ownerNavigation+renderGatewaySettings(status,{section,result,notice,issued});
+  ownerPage(ctx,{title:'Coneale Gateway',subtitle:'Settings',body});
+}
+async function settingsPage(ctx){
+  if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
+  const [depsData,diagData]=await Promise.all([paiApi('/v1/deployments?limit=8'),paiApi('/v1/diagnostics')]);
+  const depRows=(depsData?.deployments||[]).map(d=>'<li><span class="mono">'+escapeHtml(String(d.release||d.revision||d.task_id))+'</span> · '+statusPill(d.status)+' · '+escapeHtml(d.completed_at||d.created_at||'')+'</li>').join('');
+  const warnRows=(diagData?.findings||[]).slice(0,8).map(f=>'<li>'+statusPill(f.category)+' '+escapeHtml(f.component+': '+f.detail)+'</li>').join('');
+  const body=ownerNavigation+'<section><h2>Coneale Gateway</h2><p>Manage the inference component without changing controller identity or execution settings.</p><a href="/pi/auth/settings/gateway">Open Gateway settings</a></section><div class="console-grid">'
+    +'<article class="console-card"><h2>Platform revision &amp; placement</h2><dl><dt>Auth &amp; Console</dt><dd>owner-controls-v9</dd><dt>Default placement</dt><dd>auto (prefers eligible pi5; falls back to compatible online workers without moving pinned tasks)</dd><dt>Control-plane DB</dt><dd class="mono">/var/lib/pai-api/control-plane.sqlite3</dd><dt>MCP registry</dt><dd class="mono">/var/lib/hermes-auth/coneale-mcp-registry.enc</dd><dt>Oracle / Pi backups</dt><dd class="mono">/var/backups/hermes-owner-controls* · /var/backups/coneale/</dd></dl></article>'
+    +'<article class="console-card"><h2>Deployment history</h2>'+(depRows?'<ul>'+depRows+'</ul>':'<p>No deployments recorded.</p>')+'</article>'
+    +'<article class="console-card"><h2>Diagnostics &amp; worker enrollment</h2>'+(warnRows?'<ul>'+warnRows+'</ul>':'<p>No open warnings.</p>')+'<p>Linux enrollment: <span class="mono">deployment/install/provision-linux-worker.sh</span> · Windows: <span class="mono">deployment/install/enroll-windows-worker.ps1</span>.</p></article>'
+    +'</div>';
+  ownerPage(ctx,{title:'Platform settings &amp; infrastructure',subtitle:'Execution placement policy, deployment revisions, backups, and diagnostics.',body});
 }
 router.get('/auth/overview',overviewPage);
+router.get('/auth/nodes',nodesPage);
+router.post('/auth/nodes',async ctx=>{
+ if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+ if(ctx.request.body?.node_id!=='lightning-01'||ctx.request.body?.action!=='stop'||ctx.request.body?.confirm!=='yes'){ctx.status=400;return;}
+ const result=await paiApi('/v1/tasks','POST',{target_node:'lightning-01',operation:'node_lifecycle',payload:{action:'stop'},timeout_seconds:300,allow_offline_queue:true,reason:'Owner requested Lightning provider shutdown',expected_consequences:'Interrupts active workloads and asks Lightning to stop the Studio. Completion requires provider confirmation.'});
+ if(!result?.task_id){ctx.status=503;ctx.body='Lifecycle request was not accepted. No shutdown is confirmed.';return;}
+ await audit(db,'owner_lightning_stop_request',process.env.HERMES_OWNER_USER_ID,null,'submitted',requestId(ctx));
+ ctx.redirect('/pi/auth/tasks?task_id='+encodeURIComponent(result.task_id));ctx.status=303;
+});
+router.get('/auth/cloud/node-metrics',async ctx=>{
+  if(!adminActive(ctx)){ctx.status=401;return;}
+  const node=String(ctx.query?.node||'').trim();
+  const windowKey=String(ctx.query?.window||'1h');
+  if(!/^[a-zA-Z0-9._-]{1,80}$/.test(node)||!['1h','6h','24h','7d'].includes(windowKey)){ctx.status=400;ctx.body={error:'Invalid node or telemetry window.'};return;}
+  const result=await paiApi('/v1/nodes/'+encodeURIComponent(node)+'/metrics?window='+windowKey);
+  ctx.set('Cache-Control','no-store');
+  ctx.body=result||{node_id:node,window:windowKey,metrics:[],sample_count:0,telemetry_available:false,message:'Telemetry API unavailable.'};
+});
+router.get('/auth/cloud',ctx=>cloudPage(ctx));
+router.post('/auth/cloud',async ctx=>{
+  if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+  const provider=String(ctx.request.body?.provider||'').replace(/[^a-z0-9-]/g,'');
+  const returnToConnections=ctx.request.body?.return_to==='connections';
+  const renderResult=message=>returnToConnections?connectionsPage(ctx,message):cloudPage(ctx,message);
+  if(ctx.request.body?.action==='sync'&&provider){
+    const res=await paiApi('/v1/cloud/providers/'+encodeURIComponent(provider)+'/sync','POST');
+    return renderResult(res?'Synced '+provider+' ('+(res.resources_synced??0)+' resources).':'Cloud sync failed. Check owner permission and central Oracle credentials.');
+  }
+  if(ctx.request.body?.action==='connect'&&provider){
+    const body={
+      account_id:String(ctx.request.body?.account_id||'').trim()||null,
+      account_name:String(ctx.request.body?.account_name||'').trim()||null,
+      credential_path:String(ctx.request.body?.credential_path||'').trim()||null,
+    };
+    const res=await paiApi('/v1/cloud/providers/'+encodeURIComponent(provider)+'/connect','POST',body);
+    return renderResult(res?'Configured '+provider+' -> '+res.auth_state+(res.error?': '+res.error:''):'Provider authentication/configuration failed. Check the central credential path, file permissions and owner/deploy scope.');
+  }
+  if(ctx.request.body?.action==='revoke'&&provider){
+    const res=await paiApi('/v1/cloud/providers/'+encodeURIComponent(provider)+'/revoke','POST');
+    return renderResult(res?'Revoked '+provider+' connection.':'Provider revocation unavailable.');
+  }
+  ctx.redirect('/pi/auth/cloud');ctx.status=303;
+});
+router.get('/auth/tasks',ctx=>tasksPage(ctx));
+router.post('/auth/tasks',async ctx=>{
+  if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+  const taskId=String(ctx.request.body?.task_id||'').replace(/[^a-zA-Z0-9_-]/g,'');
+  if(ctx.request.body?.action==='cancel'&&taskId){
+    const res=await paiApi('/v1/tasks/'+encodeURIComponent(taskId)+'/cancel','POST');
+    return tasksPage(ctx,res?'Task '+taskId+' -> '+res.status:'Cancellation rejected or unavailable.');
+  }
+  ctx.redirect('/pi/auth/tasks');ctx.status=303;
+});
+router.get('/auth/workflows',ctx=>workflowsPage(ctx));
+router.post('/auth/workflows',async ctx=>{
+  if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+  const action=String(ctx.request.body?.action||'');
+  if(action==='cancel'){
+    const sid=String(ctx.request.body?.schedule_id||'').replace(/[^A-Za-z0-9._-]/g,'');
+    const res=sid?await paiApi('/v1/workflows/schedules/'+encodeURIComponent(sid)+'/cancel','POST'):null;
+    return workflowsPage(ctx,res?'Cancelled schedule '+sid:'Schedule cancellation failed or unavailable.');
+  }
+  if(action==='create'){
+    const sid=String(ctx.request.body?.schedule_id||'').replace(/[^A-Za-z0-9._-]/g,'');
+    const node=String(ctx.request.body?.target_node||'pi5').replace(/[^a-zA-Z0-9._-]/g,'');
+    const cmd=String(ctx.request.body?.command||'').trim();
+    const interval=Math.max(60,Math.min(2592000,Number(ctx.request.body?.interval_seconds||3600)));
+    const res=(sid&&cmd)?await paiApi('/v1/workflows/schedules','POST',{schedule_id:sid,target_node:node,operation:'exec',payload:{argv:cmd.split(/\s+/)},interval_seconds:interval}):null;
+    return workflowsPage(ctx,res?'Saved schedule '+res.schedule_id+' (next run '+res.next_run_at+').':'Could not create schedule; ensure valid ID, command, and worker target.');
+  }
+  ctx.redirect('/pi/auth/workflows');ctx.status=303;
+});
+router.get('/auth/browser',ctx=>browserPage(ctx));
+router.post('/auth/browser',async ctx=>{
+  if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+  const sessionId=String(ctx.request.body?.session_id||'').replace(/[^a-zA-Z0-9_-]/g,'');
+  if(ctx.request.body?.action==='revoke'&&sessionId){
+    const res=await paiApi('/v1/browser/sessions/'+encodeURIComponent(sessionId)+'/revoke','POST');
+    return browserPage(ctx,res?'Browser session revoked.':'Could not revoke browser session.');
+  }
+  ctx.redirect('/pi/auth/browser');ctx.status=303;
+});
+router.get('/auth/gateway',ctx=>{ctx.redirect('/pi/auth/settings/gateway');ctx.status=303;});
+router.get('/auth/settings/gateway',ctx=>gatewayPage(ctx));
+router.get('/auth/settings/gateway/:section',ctx=>gatewayPage(ctx));
+router.post('/auth/settings/gateway',async ctx=>{
+  if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+  let command;
+  try{command=gatewayForm(ctx.request.body);}catch{ctx.status=400;ctx.body='Invalid Gateway operation or missing confirmation';return;}
+  const result=await gatewayManagement(command.action,command.payload);
+  await audit(db,'owner_gateway_'+command.action,process.env.HERMES_OWNER_USER_ID,null,result.ok?'success':'failed',requestId(ctx));
+  ctx.params={section:command.action.startsWith('provider')||command.action==='test'?'providers':command.action.startsWith('route')?'routes':'keys'};
+  // No persistent storage of issued API keys in the auth server; no redirect that would lose the one-time secret.
+  await gatewayPage(ctx,result.ok?'Gateway operation completed. Verify affected clients before removing their previous configuration.':result.error,command.action==='keyCreate'&&result.ok?result.data:null);
+  if(!result.ok)ctx.status=result.status>=500?503:400;
+});
+router.get('/auth/settings',settingsPage);
 router.get('/auth/skills',skillsPage);
-async function nativeConnectorClients(){
-  try{
-    const state=await approvalBridge?.api('/owner-overview');
-    return Array.isArray(state?.native_connector_clients)?state.native_connector_clients:[];
-  }catch{return [];}
-}
-async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativeNotice=''){
+async function connectionsPage(ctx,notice='',preview=[],nativePreview=null,nativeNotice='',previewUrl='',manualAuth=false,failed=false,oauthState=null){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
-  const [overview,skills,entries,nativeData]=await Promise.all([
-    overviewSections(),sharedSkills(),mcpRegistry?.adminList().catch(()=>null),nativeRequest({operation:'list'}).catch(()=>null)
+  const [overview,skills,entries,nativeData,grants,beeperHealth,cloudSummary]=await Promise.all([
+    overviewSections(),sharedSkills(),mcpRegistry?.adminList().catch(()=>null),nativeRequest({operation:'list'}).catch(()=>null),
+    listGrants(db,process.env.HERMES_OWNER_USER_ID).catch(()=>[]),mcpApi('/beeper/health'),paiApi('/v1/cloud/summary')
   ]);
-  const nativePanel=renderNative(nativeData,nativePreview,nativeNotice);
-  if(!entries)return ownerPage(ctx,{title:'Coneale administration',body:ownerNavigation+nativePanel+overview
-    +'<section class="panel"><h2>MCP connections</h2><p role="alert">The encrypted connection store is unavailable.</p></section>'+skills});
-  const rows=entries.map(r=>'<section class="panel"><h2>'+escapeHtml(r.name)+'</h2><p>'+escapeHtml(r.url)
-    +'</p><p>Client: '+escapeHtml(r.client)+' · '+(r.enabled?'Enabled':'Disabled')
-    +'</p><p>Authorized read-only tools: '+escapeHtml(r.tools.join(', '))
+  const serviceProviders=(cloudSummary?.providers||[]).filter(p=>!['oci','gcp'].includes(p.provider));
+  const builtinPanel='<section class="panel"><h2>Core &amp; provider integrations</h2><div class="console-grid">'
+    +'<article class="console-card"><h3>Beeper (Oracle VM) '+(beeperHealth?statusPill(beeperHealth.state):statusPill('unknown'))+'</h3>'
+    +'<p>Latency: '+escapeHtml(beeperHealth?.latency_ms!=null?beeperHealth.latency_ms+' ms':'Unknown')+' · Accounts: '+escapeHtml(String(beeperHealth?.account_count??'Unknown'))+'</p>'
+    +'<p class="hint">'+escapeHtml(beeperHealth?.last_error||'Scoped forced-command REST/CLI bridge independent of Pi.')+'</p>'
+    +'<form method="post" action="/pi/auth/connections"><input type="hidden" name="csrf" value="{{CSRF}}"><button class="secondary" name="operation" value="beeper-probe">Probe Beeper health</button></form></article>'
+    +'<article class="console-card"><h3>Monid MCP '+statusPill(entries?.some(e=>String(e.url||'').includes('monid.ai'))?'connected':'available_to_connect')+'</h3>'
+    +'<p class="mono">https://mcp.monid.ai/v1</p><p>Supports MCP OAuth PKCE via Clerk discovery.</p>'
+    +'<form method="post" action="/pi/auth/connections"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="url" value="https://mcp.monid.ai/v1"><button class="secondary" name="operation" value="discover">Connect Monid</button></form></article>'
+    +'<article class="console-card"><h3>InstaBox MCP '+statusPill(entries?.some(e=>String(e.url||'').includes('instabox.sh'))?'connected':'authorization_required')+'</h3>'
+    +'<p class="mono">https://api.instabox.sh/mcp</p><p>Independent provider MCP requiring an <span class="mono">ibk_...</span> bearer key (distinct from Simular Box and the offline instabox Tailscale node).</p>'
+    +'<form method="post" action="/pi/auth/connections"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="url" value="https://api.instabox.sh/mcp"><button class="secondary" name="operation" value="discover">Discover / Enter key</button></form></article>'
+    +'</div></section>';
+  const nativePanel=renderNative(nativeData,nativePreview,nativeNotice,{showAdd:!!nativeNotice});
+  const cloudProviderPanel='<section id="cloud-integrations"><h2>Cloud and developer service connections</h2><p class="hint">These are service providers, not compute infrastructure. Configure their credentials on the Oracle control plane, then verify them here.</p><div class="console-grid">'
+    +serviceProviders.map(p=>'<article class="console-card provider-connection-card"><h3>'+escapeHtml(p.display_name||p.provider)+' '+statusPill(p.auth_state)+'</h3>'
+      +'<p>Account: '+escapeHtml(p.account_name||p.account_id||'Not configured')+'</p>'
+      +(p.error?'<p class="hint">'+escapeHtml(p.error)+'</p>':'')
+      +'<form method="post" action="/pi/auth/cloud"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="provider" value="'+escapeHtml(p.provider)+'"><input type="hidden" name="return_to" value="connections">'
+      +'<label>Account name <input name="account_name" maxlength="128" value="'+escapeHtml(p.account_name||'')+'" placeholder="Optional display name"></label>'
+      +'<label>Account / project ID <input name="account_id" maxlength="128" value="'+escapeHtml(p.account_id||'')+'" placeholder="Optional account or project ID"></label>'
+      +'<label>Credential file path <input name="credential_path" maxlength="256" value="'+escapeHtml(p.config?.credential_path||'')+'" placeholder="/etc/personal-ai/cloud/provider-token"></label>'
+      +'<p class="hint">Credential paths are read by the Oracle API. Do not paste secrets here; store the secret in the protected Oracle credential directory first.</p>'
+      +'<div class="actions"><button class="primary" name="action" value="connect">Authenticate / configure</button><button class="secondary" name="action" value="sync">Test &amp; sync</button><button class="secondary" name="action" value="revoke">Revoke</button></div></form></article>').join('')
+    +'</div></section>';
+  const clientLabel=id=>{try{const host=new URL(id).hostname.replace(/^www\./,'');if(/chatgpt\.com$/.test(host))return 'ChatGPT';if(/claude\.ai$/.test(host))return 'Claude';if(/gemini\.google\.com$/.test(host))return 'Gemini';return host;}catch{return 'Connected application';}};
+  if(!entries)return ownerPage(ctx,{title:'Integrations',body:ownerNavigation+cloudProviderPanel+'<section id="integrations"><h2>Integrations</h2><p role="alert">The central encrypted integration registry is unavailable. Existing sessions are preserved.</p></section><details class="advanced-admin"><summary>Existing runtime sessions</summary>'+nativePanel+'</details><details class="advanced-admin"><summary>System overview and shared skills</summary>'+overview+skills+'</details>'});
+  const rows=entries.map(r=>{let provider='MCP integration',host='';try{host=new URL(r.url).hostname.replace(/^www\./,'');provider=host;}catch{}const last=r.last_success_at?'Last successful connection '+r.last_success_at:r.last_error?'Needs attention · '+r.last_error:'Not connected yet';return '<article class="integration-row"><div class="integration-mark" aria-hidden="true">'+escapeHtml((host.split('.')[0]||'M').slice(0,2).toUpperCase())+'</div><div class="integration-summary"><h2>'+escapeHtml(provider)+'</h2><p>'+escapeHtml(r.url)+'</p><p><span class="status-dot '+(r.enabled?'is-enabled':'is-disabled')+'"></span>'+(r.enabled?'Enabled':'Disabled')+' · '+r.tools.length+' tools · '+r.clients.length+' clients · '+(r.credential_configured?'Provider credential stored':'No bearer credential stored')+'</p><p class="integration-health">'+escapeHtml(last)+'</p></div><details><summary>Permissions and diagnostics</summary><ul>'+r.tools.map(t=>'<li>'+escapeHtml(t.name)+' · '+(t.read_only?'read-capable':'write requires review')+'</li>').join('')+'</ul>'+r.clients.map(client=>'<section class="client-permissions"><h3>'+escapeHtml(clientLabel(client.client))+'</h3><form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="name" value="'+escapeHtml(r.name)+'"><input type="hidden" name="client" value="'+escapeHtml(client.client)+'"><input type="hidden" name="operation" value="grant"><div class="integration-tool-grants">'+r.tools.map(t=>'<label><input type="checkbox" name="read" value="'+escapeHtml(t.name)+'" '+((client.read_tools||[]).includes(t.name)?'checked':'')+' '+(!t.read_only?'disabled':'')+'> Read · '+escapeHtml(t.name)+'</label><label><input type="checkbox" name="write" value="'+escapeHtml(t.name)+'" '+((client.write_tools||[]).includes(t.name)?'checked':'')+'> Write · '+escapeHtml(t.name)+'</label>').join('')+'</div><label class="write-review"><input type="checkbox" name="write_ack" value="yes"> Confirm reviewed write permissions</label><label class="write-review"><input type="checkbox" name="use_owner_credential" value="yes" '+(client.uses_owner_credential?'checked':'')+'> Allow this client to use the owner-authorized provider session</label><button class="secondary">Save '+escapeHtml(clientLabel(client.client))+' access</button></form></section>').join('')+'</details>'
     +'</p><form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}">'
     +'<input type="hidden" name="name" value="'+escapeHtml(r.name)+'"><div class="actions">'
     +'<button class="secondary" name="operation" value="test">Test connection</button>'
     +'<button class="secondary" name="operation" value="'+(r.enabled?'disable':'enable')+'">'+(r.enabled?'Disable':'Enable')+'</button>'
-    +'<button class="secondary" name="operation" value="remove">Remove</button></div></form></section>').join('');
-  const native=await nativeConnectorClients();
-  const destinations=native.map(c=>'<option value="native:'+escapeHtml(c.client_id)+'">Native Hermes · '+escapeHtml(c.client_id)+'</option>').join('');
-  const destinationField='<div class="field"><label for="destination">Connect to</label><select id="destination" name="destination">'+destinations+'<option value="external">External client (enter ID below)</option></select></div>';
-  const fields=destinationField+'<div class="field"><label for="name">Connection name</label><input id="name" name="name" placeholder="example-service" maxlength="40" pattern="[a-z][a-z0-9-]{1,39}"></div><div class="field"><label for="url">HTTPS MCP endpoint</label><input id="url" name="url" type="url" required placeholder="https://service.example.com/mcp" maxlength="2048"></div><div class="field"><label for="token">Upstream bearer token (optional)</label><input id="token" type="password" name="token" autocomplete="off" maxlength="2048"></div><div class="field"><label for="client">External client ID (only for external clients)</label><input id="client" name="client" maxlength="160" placeholder="Copy from client_capabilities"></div><div class="field"><label for="tools">Approved read-only tool names</label><input id="tools" name="tools" maxlength="4000" placeholder="search, fetch"></div>';
-  const results=preview.length?'<section class="panel"><h2>Discovered tools</h2>'+preview.map(t=>'<p><strong>'+escapeHtml(t.name)+'</strong> — '+(t.read_only?'Read-only hint':'Not eligible')+'<br>'+escapeHtml(t.description)+'</p><details><summary>Input schema</summary><pre>'+escapeHtml(JSON.stringify(t.inputSchema,null,2))+'</pre></details>').join('')+'<p>Review the upstream provider. Re-enter credentials and copy only trusted tool names to save.</p></section>':'';
-  ownerPage(ctx,{title:'Coneale administration',body:ownerNavigation+nativePanel+'<details class="native-advanced"><summary>Shared MCP for external clients</summary><section id="connections"><h2>MCP connections</h2><p>Connect remote MCP services to native Hermes or an external Coneale client. Only reviewed read-only tools are eligible. Read-only metadata is not proof of safety; trust the upstream before enabling.</p>'+(notice?'<p role="status">'+escapeHtml(notice)+'</p>':'')+results+'<section class="panel"><h2>Add connection</h2><form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}">'+fields+'<div class="actions"><button class="secondary" name="operation" value="discover">Discover tools</button><button class="primary" name="operation" value="add">Save reviewed connection</button></div></form><p class="hint">Credentials are not displayed after submission. Shared registry remains read-only. Use Native Hermes connectors for upstream OAuth and managed write tools.</p></section>'+(rows||'<p>No custom connections configured.</p>')+'</section></details><details class="native-advanced"><summary>System overview</summary>'+overview+'</details><details class="native-advanced"><summary>Shared skills</summary>'+skills+'</details>'});
+    +'<button class="secondary" name="operation" value="remove">Remove</button></div></form></article>';}).join('');
+  const clientRows=[...new Map(grants.filter(row=>row.status==='active').map(row=>{const host=(()=>{try{return new URL(row.client).hostname.replace(/^www\./,'');}catch{return '';}})();const label=/chatgpt\.com$/.test(host)?'ChatGPT':/claude\.ai$/.test(host)?'Claude':/gemini\.google\.com$/.test(host)?'Gemini':host||'Connected application';return [row.client,{id:row.client,label}];})).values()];
+  const oauthRefField=oauthState?.oauthRef?'<input type="hidden" name="oauth_ref" value="'+escapeHtml(oauthState.oauthRef)+'">':'';
+  const tokenField=oauthState?.tokenRef?'<input type="hidden" name="token_ref" value="'+escapeHtml(oauthState.tokenRef)+'">':'';
+  const results=preview.length?'<section class="integration-review"><h2>Review discovered tools</h2><p>Annotations are advisory. Select capabilities and clients explicitly.</p><form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="url" value="'+escapeHtml(previewUrl)+'">'+oauthRefField+tokenField+'<fieldset><legend>Available authorized clients</legend>'+(clientRows.map(c=>'<div class="integration-client-row"><label class="integration-client"><input type="checkbox" name="client" value="'+escapeHtml(c.id)+'"> '+escapeHtml(c.label)+'</label><label class="integration-client"><input type="checkbox" name="credential_client" value="'+escapeHtml(c.id)+'"> Use owner-authorized provider session</label></div>').join('')||'<p>No active client grants are available. Authorize a client in Connected sessions first.</p>')+'</fieldset><p class="hint">Each client receives an independent tool allowlist. Upstream credentials are used only for clients you explicitly authorize.</p><div class="permission-presets" role="group" aria-label="Tool permission presets"><button type="button" data-permission-preset="read" aria-pressed="false">Read-only access</button><button type="button" data-permission-preset="read-write" aria-pressed="false">Read and write access</button><button type="button" data-permission-preset="custom" aria-pressed="false">Custom selection</button></div><p class="selection-count" role="status" aria-atomic="true"></p><ul class="integration-tools">'+preview.map(t=>'<li><div><strong>'+escapeHtml(t.name)+'</strong><p>'+escapeHtml(t.description||'No description supplied.')+'</p><details><summary>Input schema</summary><pre>'+escapeHtml(JSON.stringify(t.inputSchema,null,2))+'</pre></details></div><label><input type="checkbox" data-read-only="'+(t.read_only?'true':'false')+'" name="tool" value="'+escapeHtml(t.name)+'"> Include</label><label><input type="checkbox" name="write" value="'+escapeHtml(t.name)+'" '+(t.read_only?'disabled':'')+'> Allow write</label></li>').join('')+'</ul><label class="write-review"><input type="checkbox" name="write_ack" value="yes"> I reviewed the selected write tools and their effects.</label><button class="primary" name="operation" value="add">Save integration permissions</button></form></section>':'';
+  const connectForm='<section class="integration-connect"><h2>Connect an integration</h2><p>Discover tools first. You’ll choose which clients can use them before saving.</p><form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}"><label for="integration-url">MCP server URL</label><input id="integration-url" type="url" name="url" required maxlength="2048" placeholder="https://service.example/mcp"><button class="primary" name="operation" value="discover">Discover tools</button></form></section>';
+  const oauthAction=oauthState?.oauthSupported?'<form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="url" value="'+escapeHtml(previewUrl||'')+'"><button class="primary" name="operation" value="oauth-start">Authorize with provider (OAuth)</button></form>':'';
+  const authFallback=manualAuth?'<section class="integration-auth-fallback"><h2>Provider requires authorization</h2><p>Coneale detected an unauthenticated response. '+(oauthState?.oauthSupported?'Continue with OAuth PKCE authorization below, or enter a provider-issued bearer credential if applicable.':'Enter a provider-issued bearer API key (for example an InstaBox key) or initiate OAuth if supported.')+'</p>'+oauthAction+'<form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="url" value="'+escapeHtml(previewUrl||'')+'"><label for="integration-token-fallback">Provider bearer credential</label><input id="integration-token-fallback" type="password" name="token" autocomplete="off" maxlength="2048"><button class="secondary" name="operation" value="discover">Retry discovery</button></form></section>':'';
+  const migrateForm=(nativeData?.connections?.length)?'<form method="post" action="'+connectionsPath+'"><input type="hidden" name="csrf" value="{{CSRF}}"><button class="secondary" name="operation" value="migrate-native">Migrate compatible native sessions to central registry</button></form>':'';
+  const legacyNative=(nativeNotice||nativeData?.connections?.length)?'<details class="advanced-admin legacy-native-integrations"><summary>Existing Hermes runtime connections · migration pending</summary><p>These prior sessions are retained until their provider credentials and permissions can be safely moved into the central registry.</p>'+migrateForm+nativePanel+'</details>':'';
+  const feedback=notice?'<p class="admin-feedback" role="'+(failed||manualAuth?'alert':'status')+'">'+escapeHtml(notice)+'</p>':'';
+  const setup=results||authFallback
+    ? results+authFallback+'<a href="'+connectionsPath+'">Use a different server URL</a>'
+    : connectForm;
+  ownerPage(ctx,{title:'Integrations',body:ownerNavigation+feedback+builtinPanel+cloudProviderPanel+setup+'<section id="integrations" class="integration-list"><h2>Connected integrations</h2>'+(rows||'<p>No integrations connected.</p>')+'</section>'+legacyNative+'<details class="advanced-admin"><summary>System overview and shared skills</summary>'+overview+skills+'</details>'});
 }
 router.get('/auth/connections',ctx=>{
   if(ctx.query.view==='overview')return overviewPage(ctx);
   if(ctx.query.view==='skills')return skillsPage(ctx);
   return connectionsPage(ctx);
+});
+router.get('/auth/connections/oauth/callback',async ctx=>{
+  ctx.set('Cache-Control','no-store');
+  ctx.set('Referrer-Policy','no-referrer');
+  if(!adminActive(ctx))return adminPage(ctx,'Sign in to complete the provider authorization.',401);
+  prunePendingOAuth();
+  const state=String(ctx.query.state||'');
+  const code=String(ctx.query.code||'');
+  const err=String(ctx.query.error||'');
+  const flow=pendingMcpOAuthFlows.get(state);
+  pendingMcpOAuthFlows.delete(state);
+  if(!flow||!state||flow.ownerId!==process.env.HERMES_OWNER_USER_ID||!!code===!!err){
+    return connectionsPage(ctx,'Provider authorization expired or did not match this session. Start again.',[],null,'','',false,true);
+  }
+  if(err){
+    return connectionsPage(ctx,'Provider declined authorization.',[],null,'',flow.url,true,true,{oauthSupported:true});
+  }
+  try{
+    const tokens=await exchangeCodeForTokens(flow.meta,flow.client,code,flow.pkce.codeVerifier,CENTRAL_OAUTH_CALLBACK);
+    const preview=await mcpRegistry.preview(flow.url,tokens.access_token);
+    const oauthRef=randomBytes(16).toString('hex');
+    pendingMcpOAuthTokens.set(oauthRef,{
+      url:flow.url,
+      oauth:{meta:flow.meta,client:flow.client,...tokens},
+      expiresAt:Date.now()+600000,
+    });
+    return connectionsPage(ctx,preview.length?'OAuth authorized and tools discovered. Select clients and permissions to save.':'OAuth authorized, but no tools were advertised.',preview,null,'',flow.url,false,false,{oauthRef});
+  }catch{
+    return connectionsPage(ctx,'Provider token exchange or tool discovery failed. Retry authorization.',[],null,'',flow.url,true,true,{oauthSupported:true});
+  }
 });
 router.get('/auth/connections/callback/:name',async ctx=>{
   ctx.set('Cache-Control','no-store');
@@ -521,30 +1005,94 @@ router.post('/auth/connections',async ctx=>{
       ctx.redirect(connectionsPath);ctx.status=303;return;
     }catch{return connectionsPage(ctx,'',[],null,'Native operation rejected or unavailable. Check authorization and current connector state.');}
   }
+  if(form.operation==='beeper-probe'){
+    const res=await mcpApi('/beeper/health?probe=1');
+    return connectionsPage(ctx,res?`Beeper functional probe: ${res.state}${res.latency_ms!=null?` (${res.latency_ms} ms)`:''}.`:'Beeper health probe unavailable.');
+  }
   if(!mcpRegistry){ctx.status=503;return;}
-  if(!['discover','add','remove','test','enable','disable'].includes(form.operation)){ctx.status=400;return;}
+  if(!['discover','oauth-start','migrate-native','add','remove','test','enable','disable','grant'].includes(form.operation)){ctx.status=400;return;}
   try{
+    if(form.operation==='oauth-start'){
+      prunePendingOAuth();
+      const targetUrl=String(form.url||'');
+      const meta=await discoverOAuthMetadata(targetUrl);
+      const client=await registerDynamicClient(meta,CENTRAL_OAUTH_CALLBACK);
+      const pkce=createPkceChallenge();
+      pendingMcpOAuthFlows.set(pkce.state,{
+        url:targetUrl,meta,client,pkce,ownerId:process.env.HERMES_OWNER_USER_ID,expiresAt:Date.now()+600000,
+      });
+      const authUrl=buildAuthorizationUrl(meta,client,pkce,CENTRAL_OAUTH_CALLBACK);
+      await audit(db,'owner_mcp_oauth_start',process.env.HERMES_OWNER_USER_ID,null,'started',requestId(ctx));
+      ctx.set('X-Coneale-Provider-Authorization','1');
+      ctx.redirect(authUrl);ctx.status=303;return;
+    }
+    if(form.operation==='migrate-native'){
+      const nativeData=await nativeRequest({operation:'list'});
+      const grants=await listGrants(db,process.env.HERMES_OWNER_USER_ID);
+      const activeClients=[...new Set(grants.filter(g=>g.status==='active').map(g=>g.client))];
+      const summary=await mcpRegistry.migrateNativeConnections(nativeData?.connections||[],activeClients);
+      await audit(db,'owner_mcp_migrate_native',process.env.HERMES_OWNER_USER_ID,null,'success',requestId(ctx));
+      return connectionsPage(ctx,`Migrated ${summary.migrated.length} native integration(s); skipped ${summary.skipped.length}.`);
+    }
     if(form.operation==='discover'){
-      const preview=await mcpRegistry.preview(String(form.url||''),String(form.token||''));
-      return connectionsPage(ctx,'Tool discovery completed. No connection has been saved.',preview);
+      const suppliedToken=String(form.token||'');
+      const preview=await mcpRegistry.preview(String(form.url||''),suppliedToken);
+      let tokenRef='';
+      if(suppliedToken){
+        prunePendingOAuth();
+        tokenRef=randomBytes(16).toString('hex');
+        pendingMcpOAuthTokens.set(tokenRef,{url:String(form.url||''),token:suppliedToken,expiresAt:Date.now()+600000});
+      }
+      return connectionsPage(ctx,preview.length?'Discovery complete. Review permissions before saving.':'No tools found. Check the server URL and try again.',preview,null,'',String(form.url||''),false,false,tokenRef?{tokenRef}:null);
     }
     const name=String(form.name||'');
+    if(form.operation==='grant'){
+      const values=value=>Array.isArray(value)?value:typeof value==='string'&&value?[value]:[];
+      await mcpRegistry.setGrant(name,String(form.client||''),values(form.read),values(form.write),form.write_ack==='yes',form.use_owner_credential==='yes');
+      await audit(db,'owner_mcp_grant',process.env.HERMES_OWNER_USER_ID,null,'success',requestId(ctx));
+      ctx.redirect(connectionsPath);ctx.status=303;return;
+    }
     if(form.operation==='test'){
       const unchanged=await mcpRegistry.test(name);
       return connectionsPage(ctx,unchanged?'The server responded and each authorized tool matches the reviewed schema.':'The server responded, but one or more authorized tools changed. Review the tools before using this connection.');
     }
-    if(form.operation==='add')await mcpRegistry.add({...form,client:resolveDestination(form,await nativeConnectorClients())});
+    if(form.operation==='add'){
+      prunePendingOAuth();
+      const oauthRef=String(form.oauth_ref||'');
+      const tokenRef=String(form.token_ref||'');
+      const oauthEntry=oauthRef?pendingMcpOAuthTokens.get(oauthRef):null;
+      const tokenEntry=tokenRef?pendingMcpOAuthTokens.get(tokenRef):null;
+      if(oauthRef)pendingMcpOAuthTokens.delete(oauthRef);
+      if(tokenRef)pendingMcpOAuthTokens.delete(tokenRef);
+      await mcpRegistry.add({
+        ...form,
+        ...(oauthEntry?{oauth:oauthEntry.oauth,token:oauthEntry.oauth.access_token}:{}),
+        ...(tokenEntry?{token:tokenEntry.token}:{}),
+        clients:resolveDestination(form),
+      });
+    }
     else if(form.operation==='remove')await mcpRegistry.remove(name);
     else await mcpRegistry.setEnabled(name,form.operation==='enable');
     await audit(db,'owner_mcp_'+form.operation,process.env.HERMES_OWNER_USER_ID,null,'success',requestId(ctx));
     ctx.redirect(connectionsPath);ctx.status=303;
-  }catch{return connectionsPage(ctx,'Connection unavailable, invalid, already registered or not eligible. No credentials are displayed.');}
+  }catch(error){
+    const oauthRequired=form.operation==='discover'&&(error?.statusCode===401||String(error?.message||'').includes('Upstream HTTP 401'));
+    if(oauthRequired){
+      let oauthSupported=false;
+      try{await discoverOAuthMetadata(String(form.url||''),error?.wwwAuthenticate||'');oauthSupported=true;}catch{}
+      return connectionsPage(ctx,'This provider requires authorization. No integration was saved.',[],null,'',''+String(form.url||''),true,false,{oauthSupported});
+    }
+    return connectionsPage(ctx,'Connection unavailable, invalid, already registered or not eligible. No credentials are displayed.',[],null,'','',false,true);
+  }
 });
 
 // External task approvals use the authenticated owner portal or a verified
 // private Telegram callback. Telegram is a complete owner approval and does
 // not prompt for an additional TOTP code.
 const approvalTokenFile = process.env.PAI_APPROVAL_TOKEN_FILE;
+const consoleTokenFile = process.env.PAI_CONSOLE_TOKEN_FILE;
+let consoleApiToken = null;
+if (consoleTokenFile) { try { consoleApiToken = (await readFile(consoleTokenFile, 'utf8')).trim(); } catch { console.warn(JSON.stringify({event:'console_token_unavailable'})); } }
 let approvalBridge = null;
 if(approvalTokenFile) try { approvalBridge = new ApprovalBridge({
   token:(await readFile(approvalTokenFile,'utf8')).trim(),
@@ -635,6 +1183,12 @@ metadataRouter.get('/.well-known/oauth-authorization-server/pi', (ctx) => {
   };
 });
 metadataRouter.get('/health', (ctx) => { ctx.body = { status:'ok', revision:'owner-controls-v8',same_bot_relay:!!sameBotRelay,same_bot_polling:!!sameBotRelay?.isReady(),mcp_registry_ready:!!mcpRegistry&&!!registryBroker?.listening }; });
+app.use(async (ctx, next) => {
+  await next();
+  if (ctx.method === 'POST' && ctx.path === '/pi/token/revocation' && ctx.status < 400) {
+    await invalidateApiIntrospectionCache();
+  }
+});
 app.use(metadataRouter.routes());
 app.use(metadataRouter.allowedMethods());
 app.use(router.routes());

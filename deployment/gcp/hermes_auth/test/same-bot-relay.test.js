@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createHmac } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { once } from 'node:events';
 import { SameBotRelay, approvalButton, parseApprovalCallback, approvalText } from '../src/same-bot-relay.js';
 import { taskDigest } from '../src/approval-bridge.js';
 
@@ -52,6 +54,28 @@ test('owner callback is acknowledged immediately, recorded once, and edits origi
   await relay.decision(query);assert.equal(resolutionCount,1,'replayed buttons cannot repeat approval');
   const saved=JSON.parse(await readFile(join(dir,'state.json'),'utf8'));
   assert.equal(saved.records[0][1].status,'completed');
+ }finally{await rm(dir,{recursive:true,force:true});}
+});
+
+test('advanceOutcomes stops polling tasks whose terminal status has already been displayed',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-approval-terminal-'));
+ try{
+  const task=newTask();let status='approval_required',statusCalls=0;
+  const bridge={token:key,botToken:bot,chatId:owner,origin:'https://example.test',pending:async()=>status==='approval_required'?[task]:[],
+   resolve:async(id)=>{status='queued';return {task_id:id,approved:true,status};},
+   status:async()=>{statusCalls++;return {task_id:task.task_id,status,operation:task.operation,exit_code:0};}};
+  const fetcher=async(url)=>{const method=url.split('/').at(-1);
+   const result=method==='getMe'?{id:botId,is_bot:true}:method==='getWebhookInfo'?{url:''}:method==='getChat'?{id:123,type:'private'}:method==='sendMessage'?{message_id:7,chat:{id:123}}:true;
+   return {status:200,ok:true,json:async()=>({ok:true,result})};};
+  const relay=new SameBotRelay({bridge,stateFile:join(dir,'state.json'),fetcher});await relay.init();await relay.poll({timeout:0});await relay.notify();
+  assert.equal(statusCalls,1);
+  await relay.decision(callback(task));
+  status='completed';
+  await relay.notify();
+  assert.equal(statusCalls,2);
+  await relay.notify();
+  await relay.notify();
+  assert.equal(statusCalls,2,'terminal displayed tasks must not be polled repeatedly');
  }finally{await rm(dir,{recursive:true,force:true});}
 });
 
@@ -181,4 +205,109 @@ test('maintenance failure includes safe phase and rollback but omits raw output'
  const message=approvalText(task,'failed');
  for(const label of [task.task_id,'oracle','Phase: readiness','Exit code: 1','Previous release restored'])assert.ok(message.includes(label));
  assert.doesNotMatch(message,/private fixture output/);
+});
+
+test('gateway disconnect cancels its Telegram long poll and concurrent requests never masquerade as Telegram 409',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-approval-poll-drain-'));
+ let resolveStarted,resolveAborted,calls=0;
+ const started=new Promise(resolve=>{resolveStarted=resolve;});
+ const aborted=new Promise(resolve=>{resolveAborted=resolve;});
+ const bridge={token:key,botToken:bot,chatId:owner,pending:async()=>[],status:async()=>({})};
+ const fetcher=async(_url,opts)=>{
+  calls++;
+  if(calls===1)return await new Promise((_resolve,reject)=>{
+   resolveStarted();
+   opts.signal.addEventListener('abort',()=>{resolveAborted();const error=new Error('aborted');error.name='AbortError';reject(error);},{once:true});
+  });
+  return {status:200,json:async()=>({ok:true,result:[]})};
+ };
+ const relay=new SameBotRelay({bridge,stateFile:join(dir,'state.json'),fetcher});relay.botId=botId;
+ const server=relay.server();server.listen(0,'127.0.0.1');await once(server,'listening');
+ const origin=`http://127.0.0.1:${server.address().port}`;
+ const poll=signal=>fetch(origin+'/getUpdates',{method:'POST',headers:{Authorization:`Bearer ${bot}`,'Content-Type':'application/json'},body:JSON.stringify({timeout:0,allowed_updates:['message']}),signal});
+ try{
+  const controller=new AbortController();
+  const first=poll(controller.signal).catch(error=>error.name);
+  await started;
+  const overlap=await poll();
+  assert.equal(overlap.status,503);
+  assert.doesNotMatch(await overlap.text(),/Another poll is active/);
+  controller.abort();
+  assert.equal(await first,'AbortError');
+  await aborted;
+  for(let attempt=0;relay.polling&&attempt<20;attempt++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(relay.polling,false);
+  const recovered=await poll();
+  assert.equal(recovered.status,200);
+  assert.equal((await recovered.json()).ok,true);
+  assert.equal(calls,2,'the aborted upstream long poll is cancelled and one replacement poll is made');
+ }finally{
+  server.close();await once(server,'close');await rm(dir,{recursive:true,force:true});
+ }
+});
+
+test('ambiguous Telegram delivery logs only a sanitized transport category and never retries the message',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-approval-send-diagnostic-'));
+ const task=newTask();let sends=0,logged='';
+ const bridge={token:key,botToken:bot,chatId:owner,pending:async()=>[task],status:async()=>({})};
+ const fetcher=async(url,opts)=>{
+  const method=url.split('/').at(-1);
+  if(method==='sendMessage'){
+   sends++;
+   const error=new Error('raw body contains sensitive message text and credential');error.cause={code:'ETIMEDOUT'};throw error;
+  }
+  const result=method==='getMe'?{id:botId,is_bot:true}:method==='getWebhookInfo'?{url:''}:method==='getChat'?{id:123,type:'private'}:true;
+  return {status:200,json:async()=>({ok:true,result})};
+ };
+ const original=console.warn;
+ try{
+  console.warn=value=>{logged+=String(value);};
+  const relay=new SameBotRelay({bridge,stateFile:join(dir,'state.json'),fetcher});await relay.init();relay.lastPoll=Date.now();await relay.notify();await relay.notify();
+  const record=relay.sent.get(task.task_id);
+  assert.equal(sends,1,'an ambiguous Telegram send must not be repeated');
+  assert.equal(record.status,'notification_uncertain');
+  assert.match(logged,/"failure_category":"transport_etimedout"/);
+  assert.doesNotMatch(logged,/raw body|sensitive message text|credential|existing-primary-bot-token/);
+ }finally{console.warn=original;await rm(dir,{recursive:true,force:true});}
+});
+
+test('prunes expired and completed entries when sent map reaches 200 capacity',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-approval-capacity-'));
+ const freshTask=newTask();
+ const stateRecords=[];
+ for(let i=0;i<200;i++){
+  stateRecords.push([
+   'task_'+String(i).padStart(24,'0'),
+   {messageId:i+1,digest:'d'+i,expiresAt:100,version:2,status:'completed',displayedStatus:'completed'}
+  ]);
+ }
+ await writeFile(join(dir,'state.json'),JSON.stringify({
+  keyTag:createHmac('sha256',key).update('same-bot-state-v2').digest('hex'),
+  records:stateRecords
+ }));
+ let sends=0;
+ const bridge={token:key,botToken:bot,chatId:owner,pending:async()=>[freshTask],status:async()=>({})};
+ const fetcher=async(url,opts)=>{
+  const method=url.split('/').at(-1);
+  if(method==='sendMessage'){sends++;return {status:200,json:async()=>({ok:true,result:{message_id:999,chat:{id:123}}})};}
+  const result=method==='getMe'?{id:botId,is_bot:true}:method==='getWebhookInfo'?{url:''}:method==='getChat'?{id:123,type:'private'}:true;
+  return {status:200,json:async()=>({ok:true,result})};
+ };
+ try{
+  const relay=new SameBotRelay({bridge,stateFile:join(dir,'state.json'),fetcher});
+  await relay.init();relay.lastPoll=Date.now();
+  await relay.notify();
+  assert.equal(sends,1,'new pending approval must still be sent after pruning capacity state');
+  assert.ok(relay.sent.has(freshTask.task_id));
+ }finally{await rm(dir,{recursive:true,force:true});}
+});
+
+test('provider shutdown warning uses the existing bot and is deduplicated across restart',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-provider-alert-'));try{
+ const file=join(dir,'state.json');let sends=0;
+ const bridge={token:key,botToken:bot,chatId:owner,origin:'https://example.test',pending:async()=>[],providerAlerts:async()=>[{id:'lightning-'+'a'.repeat(20),message:'Studio shutdown unconfirmed. Check the provider.'}]};
+ const fetcher=async(url,opts)=>{const method=url.split('/').at(-1);const result=method==='getMe'?{id:botId,is_bot:true}:method==='getWebhookInfo'?{url:''}:method==='getChat'?{id:123,type:'private'}:method==='sendMessage'?(sends++,{message_id:7}):[];return {status:200,json:async()=>({ok:true,result})};};
+ let relay=new SameBotRelay({bridge,stateFile:file,fetcher});await relay.init();await relay.poll({timeout:0});await relay.notify();await relay.notify();assert.equal(sends,1);
+ relay=new SameBotRelay({bridge,stateFile:file,fetcher});await relay.init();await relay.poll({timeout:0});await relay.notify();assert.equal(sends,1);
+ }finally{await rm(dir,{recursive:true,force:true});}
 });
