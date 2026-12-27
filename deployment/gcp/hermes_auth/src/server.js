@@ -1,4 +1,5 @@
 import Koa from 'koa';
+import { ApprovalBridge, validTask, validIntent, taskDigest, approvalPath } from './approval-bridge.js';
 import Router from '@koa/router';
 import bodyParser from 'koa-bodyparser';
 import mount from 'koa-mount';
@@ -286,6 +287,71 @@ router.post('/auth/sessions/logout',ctx=>{
   ctx.cookies.set(ADMIN_COOKIE,null,{signed:true,secure:true,httpOnly:true,sameSite:'strict',path:'/'});
   ctx.redirect('/pi/auth/sessions');ctx.status=303;
 });
+// External task approvals are independent of native model/Telegram tool prompts.
+// Only the separately authenticated owner portal can resolve a task.
+const approvalTokenFile = process.env.PAI_APPROVAL_TOKEN_FILE;
+let approvalBridge = null;
+if(approvalTokenFile) try { approvalBridge = new ApprovalBridge({
+  token:(await readFile(approvalTokenFile,'utf8')).trim(),
+  botToken:process.env.PAI_APPROVAL_TELEGRAM_BOT_TOKEN,
+  chatId:process.env.PAI_APPROVAL_TELEGRAM_OWNER_CHAT,
+  origin:new URL(issuer).origin,
+  stateFile:process.env.PAI_APPROVAL_STATE_FILE || '/var/lib/hermes-auth/approval-notifications.json',
+  ...(testMode && process.env.PAI_TEST_APPROVAL_API_BASE ? {apiBase:process.env.PAI_TEST_APPROVAL_API_BASE} : {}),
+}); } catch { console.warn(JSON.stringify({event:'approval_bridge_configuration_unavailable'})); }
+function selection(query) {
+  return validTask(query?.task) && validIntent(query?.intent)
+    ? {task:query.task,intent:query.intent} : null;
+}
+function approvalLogin(ctx, selected, error='', status=200) {
+  const hidden=selected ? '<input type="hidden" name="task" value="'+selected.task+'"><input type="hidden" name="intent" value="'+selected.intent+'">' : '';
+  const body=loginBody('approval-manager',error)
+    .replace('/pi/auth/interaction/approval-manager/login','/pi/auth/approvals/login')
+    .replace('</form>',hidden+'</form>');
+  return interactionPage(ctx,{title:'Task approvals',subtitle:'Verify your identity to review external tasks.',body,status});
+}
+router.get('/auth/approvals',async ctx=>{
+  if(!approvalBridge){ctx.status=503;ctx.body='Owner approval bridge is not configured.';return;}
+  const selected=selection(ctx.query);
+  if(!adminActive(ctx))return approvalLogin(ctx,selected);
+  let tasks;
+  try{tasks=await approvalBridge.pending();}catch{ctx.status=503;ctx.body='Approval queue unavailable.';return;}
+  if(selected) tasks=tasks.filter(t=>t.task_id===selected.task);
+  const cards=tasks.map(t=>{
+    const id=escapeHtml(t.task_id), payload=escapeHtml(JSON.stringify(t.payload,null,2));
+    const hidden='<input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="task" value="'+id+'"><input type="hidden" name="digest" value="'+taskDigest(t)+'">';
+    const form=(intent,label,style)=>'<form method="post" action="/pi/auth/approvals/resolve">'+hidden+'<input type="hidden" name="intent" value="'+intent+'"><button type="submit" class="'+style+'">'+label+'</button></form>';
+    return '<section class="panel"><h2>'+id+'</h2><p>Requester: '+escapeHtml(String(t.client_id))+'</p><p>Node: '+escapeHtml(String(t.target_node))+'</p><p>Operation: '+escapeHtml(String(t.operation))+'</p><p>Created: '+escapeHtml(String(t.created_at))+'</p><pre class="approval-payload">'+payload+'</pre><p>Review the entire payload before deciding. Approval permits this exact task to execute.</p><div class="actions">'+form('approve','Approve this task','primary')+form('deny','Deny this task','secondary')+'</div></section>';
+  }).join('');
+  interactionPage(ctx,{title:'Pending task approvals',subtitle:'Owner controls — decisions are task-specific.',body:(selected?'<p>Requested action: '+escapeHtml(selected.intent)+'</p>':'')+(cards||'<p>No matching pending tasks. It may already have been resolved.</p>')+'<p><a href="/pi/auth/approvals">All pending tasks</a></p>'});
+});
+router.post('/auth/approvals/login',async ctx=>{
+  if(!approvalBridge){ctx.status=503;return;}
+  if(!sameOrigin(ctx)||!csrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+  const selected=selection(ctx.request.body);
+  const owner=await authenticateOwner(ctx.request.body?.method,ctx.request.body?.email,ctx.request.body?.credential,requestId(ctx));
+  if(!owner)return approvalLogin(ctx,selected,'Invalid credentials or too many attempts.',401);
+  await recordOwnerLogin(owner,requestId(ctx));
+  ctx.cookies.set(ADMIN_COOKIE,String(Date.now()+600000),{signed:true,secure:true,httpOnly:true,sameSite:'strict',path:'/',maxAge:600000});
+  ctx.redirect(selected?approvalPath(selected.task,selected.intent):'/pi/auth/approvals');ctx.status=303;
+});
+router.post('/auth/approvals/resolve',async ctx=>{
+  if(!approvalBridge){ctx.status=503;return;}
+  if(!adminActive(ctx)||!sameOrigin(ctx)||!csrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+  const selected=selection(ctx.request.body);
+  if(!selected){ctx.status=400;return;}
+  let result;
+  try{result=await approvalBridge.resolve(selected.task,selected.intent,ctx.request.body?.digest);}catch{ctx.status=409;ctx.body='Task unavailable, changed, or no longer pending. Reopen the approval queue.';return;}
+  interactionPage(ctx,{title:'Decision recorded',subtitle:'Control-plane response',body:'<p>Task: '+escapeHtml(selected.task)+'</p><p>Status: '+escapeHtml(String(result.status))+'</p><p><a href="/pi/auth/approvals">Return to approvals</a></p>'});
+});
+if(approvalBridge && process.env.PAI_APPROVAL_TELEGRAM_BOT_TOKEN && process.env.PAI_APPROVAL_TELEGRAM_OWNER_CHAT){
+  // A notification-state error must not take the OAuth server offline.
+  void approvalBridge.load().then(()=>{
+    const poll=()=>approvalBridge.tick().catch(()=>console.warn(JSON.stringify({event:'approval_notification_retry'})));
+    const timer=setInterval(poll,15000);timer.unref();
+    void poll();
+  }).catch(()=>console.warn(JSON.stringify({event:'approval_notification_state_unavailable'})));
+}
 metadataRouter.get('/.well-known/oauth-protected-resource/pi/mcp/mcp', (ctx) => {
   ctx.body = { resource, authorization_servers: [issuer], scopes_supported: PUBLIC_SCOPES, bearer_methods_supported: ['header'] };
 });

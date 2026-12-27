@@ -2,6 +2,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, scryptSync, createHash } from 'node:crypto';
 import { createServer } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +17,10 @@ let testPassword;
 let privateBase;
 let testIntrospectionId;
 let testIntrospectionSecret;
+let approvalApi;
+const approvalTask={task_id:'task_'+'1'.repeat(24),target_node:'pi5',operation:'exec',client_id:'oauth-fixture',created_at:'2026-12-03',status:'approval_required',requires_approval:true,approved:false,payload:{argv:['echo','<script>fixture</script>']}};
+let fixtureTasks=[approvalTask];
+let decisions=[];
 
 async function freePort() {
   const server = createServer();
@@ -53,8 +58,24 @@ before(async () => {
   const passwordSalt = randomBytes(16);
   testPassword = randomBytes(32).toString('base64url');
   const passwordHash = `${passwordSalt.toString('hex')}:${scryptSync(testPassword, passwordSalt, 64, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }).toString('hex')}`;
+  approvalApi=createHttpServer((req,res)=>{
+    res.setHeader('content-type','application/json');
+    if(req.headers.authorization!=='Bearer approval-test-only'){res.statusCode=403;res.end('{}');return;}
+    if(req.method==='GET'&&req.url==='/v1/tasks/pending-approval?limit=200'){res.end(JSON.stringify({tasks:fixtureTasks}));return;}
+    if(req.method==='POST'&&req.url==='/v1/tasks/'+approvalTask.task_id+'/approve'&&fixtureTasks.length){
+      decisions.push(req.url);fixtureTasks=[];res.end(JSON.stringify({status:'queued'}));return;
+    }
+    res.statusCode=409;res.end('{}');
+  });
+  await new Promise(resolve=>approvalApi.listen(0,'127.0.0.1',resolve));
+  const approvalTokenPath=join(temp,'approval-token');
+  await writeFile(approvalTokenPath,'approval-test-only',{mode:0o600});
   const env = {
     ...process.env,
+    PAI_APPROVAL_TOKEN_FILE:approvalTokenPath,
+    PAI_TEST_APPROVAL_API_BASE:'http://127.0.0.1:'+approvalApi.address().port,
+    PAI_APPROVAL_TELEGRAM_BOT_TOKEN:'',
+    PAI_APPROVAL_TELEGRAM_OWNER_CHAT:'',
     NODE_ENV: 'test',
     OIDC_ISSUER: issuer,
     OIDC_RESOURCE: 'https://relay-gcp.bchbenjamin.in/pi/mcp/mcp',
@@ -85,6 +106,7 @@ after(async () => {
     child.kill('SIGTERM');
     await new Promise((resolve) => child.once('exit', resolve));
   }
+  if(approvalApi) await new Promise(resolve=>approvalApi.close(resolve));
   if (temp) await rm(temp, { recursive: true, force: true });
 });
 
@@ -356,4 +378,42 @@ test('owner session manager requires authenticated cookie and CSRF', async () =>
  const current=managerHtml.match(/name="csrf" value="([^"]+)"/)[1];
  assert.equal((await call('/pi/auth/sessions/logout',{csrf:current})).status,303);
  assert.match(await (await call('/pi/auth/sessions')).text(),/Manage sessions/);
+});
+
+test('owner portal requires login, CSRF, same origin, exact pending task and explicit POST',async()=>{
+  const cookies=new Map();
+  const forwarded={host:'relay-gcp.bchbenjamin.in','x-forwarded-host':'relay-gcp.bchbenjamin.in','x-forwarded-proto':'https'};
+  const path='/pi/auth/approvals', query='?task='+approvalTask.task_id+'&intent=approve';
+  const call=async(route,data,origin='https://relay-gcp.bchbenjamin.in')=>{
+    const response=await fetch(base+route,{method:data?'POST':'GET',redirect:'manual',headers:{...forwarded,...(cookies.size?{cookie:[...cookies].map(([k,v])=>k+'='+v).join('; ')}:{}),...(data?{'content-type':'application/x-www-form-urlencoded',origin}:{})},...(data?{body:new URLSearchParams(data)}:{})});
+    for(const c of response.headers.getSetCookie()){const pair=c.split(';',1)[0],i=pair.indexOf('=');if(i>0)cookies.set(pair.slice(0,i),pair.slice(i+1));}
+    return response;
+  };
+  const csrfOf=html=>html.match(/name="csrf" value="([^"]+)"/)?.[1];
+  let response=await call(path+query);
+  assert.equal(response.status,200);
+  let html=await response.text(),csrf=csrfOf(html);
+  assert.ok(csrf&&html.includes('Verify your identity')&&!html.includes('fixture</script>'));
+  assert.equal(decisions.length,0);
+  response=await call(path+'/resolve',{task:approvalTask.task_id,intent:'approve',csrf,digest:'invalid'});
+  assert.equal(response.status,403);
+  response=await call(path+'/login',{task:approvalTask.task_id,intent:'approve',csrf,method:'password',email:'owner@example.test',credential:testPassword});
+  assert.equal(response.status,303,await response.clone().text());
+  response=await call(path+query);
+  assert.equal(response.status,200);
+  html=await response.text();csrf=csrfOf(html);
+  const digest=html.match(/name="digest" value="([a-f0-9]+)"/)?.[1];
+  assert.ok(csrf&&digest&&html.includes('&lt;script&gt;fixture&lt;/script&gt;'));
+  assert.equal(decisions.length,0);
+  const decision={task:approvalTask.task_id,intent:'approve',csrf,digest};
+  assert.equal((await call(path+'/resolve',decision,'https://evil.example')).status,403);
+  assert.equal((await call(path+'/resolve',{...decision,csrf:'wrong'})).status,403);
+  assert.equal((await call(path+'/resolve',{...decision,digest:'wrong'})).status,409);
+  assert.equal(decisions.length,0);
+  response=await call(path+'/resolve',decision);
+  assert.equal(response.status,200,await response.clone().text());
+  assert.equal(decisions.length,1);
+  response=await call(path+'/resolve',decision);
+  assert.ok([403,409].includes(response.status));
+  assert.equal(decisions.length,1);
 });
