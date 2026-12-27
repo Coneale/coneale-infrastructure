@@ -1,0 +1,18 @@
+[Unit]
+Description=Coneale owner-approved swap operation %i
+RequiresMountsFor=/var/oled
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 /usr/local/libexec/coneale-manage-extension-swap.py %i
+TimeoutStartSec=5min
+TimeoutStopSec=15s
+CPUQuota=30%
+IOWeight=10
+MemoryMax=64M
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+ProtectHome=yes
+UMask=0077

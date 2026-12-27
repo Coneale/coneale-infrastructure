@@ -15,8 +15,9 @@ It does not describe a completed production migration.
 | Existing relay-gcp issuer and MCP resource | Existing Oracle control plane | Preserve OAuth grants, resource identifiers and connector URLs |
 
 Gateway is a product component within the existing control plane. `services/gateway`
-is a pinned Git submodule of `Coneale/ai-agent`, preserving authorship, notices and
-release history. New packages must verify against the Coneale organization workflow identity. Use
+is a pinned Git submodule of `Coneale/ai-agent` and preserves its authorship,
+notices and release history. Verify new packages against the Coneale organization
+workflow identity and use the recorded workflow identity for historical releases. Use
 `git submodule update --init services/gateway` after checkout. A private cross-repo
 checkout needs its own authorized read identity; the default CI repository token
 must not be assumed to have access. Do not put credentials in `.gitmodules`.

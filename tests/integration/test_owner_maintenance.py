@@ -100,7 +100,7 @@ def test_coneale_tasks_deployment_is_bound_to_one_reviewed_artifact(tmp_path,mon
     headers={"Authorization":"Bearer "+deployer}
     action={
         "action":"deploy_coneale_tasks",
-        "repository":"bchbenjamin/coneale-tasks",
+        "repository":"Coneale/coneale-tasks",
         "revision":"c"*40,
         "workflow_run_id":"47332355860",
         "artifact":"coneale-tasks-native-preview-x64",
