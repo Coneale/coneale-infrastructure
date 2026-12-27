@@ -46,6 +46,7 @@ export async function handle(request, upstreamFetch = fetch, origin = PRIVATE_OR
       method: request.method,
       headers,
       body: ['GET', 'HEAD'].includes(request.method) ? undefined : request.body,
+      cache: 'no-store',
       redirect: 'manual',
       // Preserve streaming MCP/SSE semantics; do not buffer response bodies.
       duplex: 'half',

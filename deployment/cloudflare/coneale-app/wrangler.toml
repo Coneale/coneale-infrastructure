@@ -8,5 +8,6 @@ preview_urls = false
 # Enable only after signed release, data migration and actual client acceptance.
 GATEWAY_ENABLED = "false"
 
-# No routes are applied automatically. Bind ai.bchbenjamin.in through the
-# approved hostname cutover after reviewing DNS/Worker/tunnel rollback snapshots.
+[[routes]]
+pattern = "ai.bchbenjamin.in/*"
+zone_name = "bchbenjamin.in"

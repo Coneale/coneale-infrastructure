@@ -39,7 +39,7 @@ export async function handle(request,upstreamFetch=fetch,ORIGIN=LEGACY_ORIGIN){
     const params=url.searchParams;
     const keys=[...params.keys()];
     if(new Set(keys).size!==keys.length||keys.some(k=>!['code','state','error','iss','error_description','error_uri'].includes(k))||!params.get('state')||!!params.get('code')===!!params.get('error'))return error(400);
-    const result=await upstreamFetch(UPSTREAM+url.pathname+url.search,{method:'GET',redirect:'manual',headers:{'accept':'text/plain'}});
+    const result=await upstreamFetch(UPSTREAM+url.pathname+url.search,{method:'GET',cache:'no-store',redirect:'manual',headers:{'accept':'text/plain'}});
     if(result.status!==200)return error(400);
     return new Response('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Return to Coneale</title><main><h1>Authorization received</h1><p>Return to Coneale to check the connection and review its tools.</p><a href="/pi/auth/connections#native-connectors">Return to Coneale</a></main></html>',{headers:{'content-type':'text/html;charset=utf-8','content-security-policy':"default-src 'none'; base-uri 'none'; frame-ancestors 'none'",'cache-control':'no-store','referrer-policy':'no-referrer','x-frame-options':'DENY'}});
   }
@@ -74,7 +74,7 @@ export async function handle(request,upstreamFetch=fetch,ORIGIN=LEGACY_ORIGIN){
   }
   const forwardSearch=(url.pathname==='/pi/auth/connections/oauth/callback'||Boolean(SAFE_PATH_QUERIES[url.pathname]))?url.search:'';
   const upstreamUrl=UPSTREAM+url.pathname+forwardSearch;
-  const response=await upstreamFetch(upstreamUrl,{method:request.method,headers,body,redirect:'manual'});
+  const response=await upstreamFetch(upstreamUrl,{method:request.method,headers,body,cache:'no-store',redirect:'manual'});
   const out=new Headers();
   for(const key of ['content-type','content-security-policy','x-content-type-options','x-frame-options','referrer-policy'])if(response.headers.has(key))out.set(key,response.headers.get(key));
   out.set('cache-control','no-store');out.set('x-frame-options','DENY');out.set('referrer-policy','same-origin');
