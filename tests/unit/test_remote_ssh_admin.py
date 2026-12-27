@@ -120,6 +120,8 @@ def test_incident_regression_awarespan_inspections_and_approval_lifecycle(tmp_pa
 
     previous_store = middleware.token_manager.store
     store = get_store()
+    rid = store.upsert_manual_device("awarespan-training", "AWARESPAN training VM", "129.225.123.226", 22)
+    store.set_device_policy(rid, {"access_level":"full", "device_role":"project", "execution_enabled":False, "privilege_profile":"full"}, "test-owner")
     middleware.token_manager.store = store
     monkeypatch.setattr(worker_admin, "signer_ready", lambda key=None: True)
     monkeypatch.setattr(worker_admin, "SIGNING_KEY", private)
