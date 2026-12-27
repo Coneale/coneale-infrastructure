@@ -64,3 +64,35 @@ test('missing node telemetry has an explicit empty state instead of fabricated d
   assert.match(server, /missing telemetry is never filled with estimates/);
   assert.match(ui, /No telemetry samples received/);
 });
+
+test('CLI integrations report Oracle host authentication rather than exposing credential forms', () => {
+  assert.match(server, /paiApi\('\/v1\/cloud\/cli-status\?run_auth_check=true'\)/);
+  assert.match(server, /control_plane_clis/);
+  assert.match(server, /cliForProvider=\{neon:'neonctl',turso:'turso',cloudflare:'wrangler'/);
+  assert.match(server, /Sign in on Oracle through your authorized SSH session/);
+});
+
+test('InstaBox account OAuth, hosted MCP credential, and worker enrollment are separate', () => {
+  assert.match(server, /InstaBox account &amp; execution node/);
+  assert.match(server, /settings\/oauth-apps/);
+  assert.match(server, /machines:read machines:write/);
+  assert.match(server, /hosted MCP endpoint/);
+  assert.match(server, /existing <span class="mono">instabox<\/span> execution worker is offline/);
+});
+
+test('execution node removal is owner-confirmed, registration-only, and protects primary/control-plane nodes', () => {
+  assert.match(server, /name="action" value="remove">Remove execution node/);
+  assert.match(server, /action==='remove'/);
+  assert.match(server, /paiApi\('\/v1\/nodes\/'\+encodeURIComponent\(nodeId\),'DELETE'\)/);
+  assert.match(server, /This does not shut down or erase the machine/);
+  assert.match(server, /tier==='primary_worker'/);
+  assert.match(server, /'pi5'/);
+});
+
+test('Gateway edit forms are withheld unless a matching management backend responds successfully', async () => {
+  const gatewayUi = await readFile(new URL('../src/gateway-settings.js', import.meta.url), 'utf8');
+  assert.match(gatewayUi, /if\(result\?\.ok\)/);
+  assert.match(gatewayUi, /Live Inference administration is not connected/);
+  assert.match(gatewayUi, /Python service on/);
+  assert.match(gatewayUi, /GoModel management listener/);
+});
