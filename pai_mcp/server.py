@@ -252,6 +252,17 @@ def _api(
                 detail = response.json().get("detail")
             except ValueError:
                 detail = None
+            managed_reasons={
+                "lightning_management_disabled":"Lightning management is disabled until provider authorization and free billing eligibility are verified.",
+                "automatic_wake_disabled":"Lightning automatic wake is disabled. Use an explicitly authorized lifecycle request.",
+                "free_eligibility_unknown":"Lightning free-session eligibility is unverified; no paid credits are authorized.",
+                "provider_or_authentication_unavailable":"Lightning provider access or authentication is unavailable. No startup was authorized.",
+                "insufficient_free_session_time":"Insufficient free-session time remains for the full task timeout.",
+                "lightning_not_accepting_work":"Lightning is draining, stopping or requires attention; new work is blocked.",
+            }
+            if isinstance(detail,dict) and detail.get("reason_code") in managed_reasons:
+                code=detail["reason_code"]
+                raise RuntimeError(f"{code}: {managed_reasons[code]}")
             if detail == NO_WORKERS:
                 raise RuntimeError(NO_WORKERS)
             raise RuntimeError("Target execution node is unavailable. Discover online workers before retrying.")
@@ -279,6 +290,9 @@ def _validate_task_payload(
     node_id: str | None = None,
 ) -> None:
     """Reject incorrect tool arguments before forwarding; API remains authority."""
+    if operation == "node_lifecycle":
+        if node_id!="lightning-01" or set(payload)!={"action"} or payload["action"] not in {"start","stop"}:raise ValueError("Use lightning-01 and action=start or action=stop")
+        return
     if operation == "owner_maintenance":
         from control_plane.owner_maintenance import validate_request
         validate_request("oracle", payload)
@@ -339,7 +353,7 @@ def _validate_task_payload(
 @server.tool()
 def submit_task(
     node_id: str = "auto",
-    operation: Literal["exec", "shell", "service_status", "service_restart", "admin_exec", "package_manage", "remote_ssh_admin", "owner_maintenance"] = "exec",
+    operation: Literal["exec", "shell", "service_status", "service_restart", "admin_exec", "package_manage", "remote_ssh_admin", "owner_maintenance", "node_lifecycle"] = "exec",
     payload: dict[str, Any] = ...,
     reason: str | None = None,
     expected_consequences: str | None = None,
@@ -356,6 +370,7 @@ def submit_task(
 
     exec: {"argv": ["hostname"], "timeout": 10}; no shell parsing of arrays.
     shell: {"command": "pwd; ls", "timeout": 30}; for pipelines and shell syntax.
+    Lightning: explicit node_id=lightning-01; free-only lifecycle gates apply. node_lifecycle {"action":"start"|"stop"} uses services:manage and independent approval. Sleeping is not an authentication failure.
     service_status / service_restart: {"service": "example.service"}.
     admin_exec: {"argv":["/usr/bin/id","-u"],"timeout":10}; exact root command, independently approved and signed for a provisioned worker. Never include credentials.
     package_manage: {"action":"remove","packages":["firefox"]}; independent owner approval required; supported on provisioned Linux workers.
@@ -368,7 +383,7 @@ def submit_task(
     High-impact tasks retain independent owner approval.
     Oracle Hermes is control-plane-only. Use enrolled workers for development,
     builds, tests and ordinary work. Never use SSH as a fallback to Oracle.
-    Production maintenance: owner_maintenance, node_id="oracle". Control-plane upgrades use payload={"action":"deploy_hermes_control_plane","release":"full reviewed Git SHA"}. Coneale Tasks upgrades use exactly {"action":"deploy_coneale_tasks","repository":"bchbenjamin/coneale-tasks","revision":"full main SHA","workflow_run_id":"successful native-preview run ID","artifact":"coneale-tasks-native-preview-x64","artifact_sha256":"full SHA-256"}. Both require deploy:execute and the independent single-click Telegram owner approval. The executor verifies the exact release/artifact, backs up production state, performs health checks and rolls back on failure. It accepts no shell command.
+    Production maintenance: owner_maintenance, node_id="oracle". Control-plane upgrades use payload={"action":"deploy_hermes_control_plane","release":"full reviewed Git SHA"}. Coneale Tasks upgrades use exactly {"action":"deploy_coneale_tasks","repository":"Coneale/coneale-tasks","revision":"full main SHA","workflow_run_id":"successful native-preview run ID","artifact":"coneale-tasks-native-preview-x64","artifact_sha256":"full SHA-256"}. Both require deploy:execute and the independent single-click Telegram owner approval. The executor verifies the exact release/artifact, backs up production state, performs health checks and rolls back on failure. It accepts no shell command.
     """
     _validate_task_payload(operation, payload, node_id=node_id)
     if timeout_seconds is not None:

@@ -1153,6 +1153,26 @@
         "instabox"
       ],
       "source_reference": "pai_mcp/shared_skills/coneale-motion-design/SKILL.md"
+    },
+    {
+      "id": "lightning-cpu",
+      "kind": "provider-managed-node",
+      "scope": "nodes:read",
+      "state": "billing_blocked",
+      "version": "2026-12-21",
+      "doc": "docs/deployment/lightning.md",
+      "description": "Oracle-managed Lightning CPU Studio. No Pi dependency. Automatic starts remain disabled until account-specific free admission is verified. Use explicit lightning-01 target; never infer free eligibility from credits or disk size.",
+      "required_capabilities": [
+        "terminal"
+      ],
+      "dependencies": [
+        "Oracle control plane",
+        "Lightning CLI authorization",
+        "verified account free eligibility"
+      ],
+      "supported_platforms": [
+        "linux-x86_64"
+      ]
     }
   ]
 }

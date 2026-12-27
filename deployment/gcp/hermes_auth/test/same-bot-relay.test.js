@@ -301,3 +301,13 @@ test('prunes expired and completed entries when sent map reaches 200 capacity',a
   assert.ok(relay.sent.has(freshTask.task_id));
  }finally{await rm(dir,{recursive:true,force:true});}
 });
+
+test('provider shutdown warning uses the existing bot and is deduplicated across restart',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'coneale-provider-alert-'));try{
+ const file=join(dir,'state.json');let sends=0;
+ const bridge={token:key,botToken:bot,chatId:owner,origin:'https://example.test',pending:async()=>[],providerAlerts:async()=>[{id:'lightning-'+'a'.repeat(20),message:'Studio shutdown unconfirmed. Check the provider.'}]};
+ const fetcher=async(url,opts)=>{const method=url.split('/').at(-1);const result=method==='getMe'?{id:botId,is_bot:true}:method==='getWebhookInfo'?{url:''}:method==='getChat'?{id:123,type:'private'}:method==='sendMessage'?(sends++,{message_id:7}):[];return {status:200,json:async()=>({ok:true,result})};};
+ let relay=new SameBotRelay({bridge,stateFile:file,fetcher});await relay.init();await relay.poll({timeout:0});await relay.notify();await relay.notify();assert.equal(sends,1);
+ relay=new SameBotRelay({bridge,stateFile:file,fetcher});await relay.init();await relay.poll({timeout:0});await relay.notify();assert.equal(sends,1);
+ }finally{await rm(dir,{recursive:true,force:true});}
+});

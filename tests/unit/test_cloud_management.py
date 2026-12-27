@@ -20,6 +20,7 @@ from personal_ai_api.server.app import app
 
 def test_supported_cloud_providers_and_extensibility():
     assert set(SUPPORTED_PROVIDERS) == {
+        "lightning",
         "oci",
         "gcp",
         "cloudflare",
@@ -129,7 +130,7 @@ def test_cloud_api_routes_permissions_and_persistence(tmp_path, monkeypatch):
 
             cli_res = client.get("/v1/cloud/cli-status?run_auth_check=false", headers=h_admin)
             assert cli_res.status_code == 200
-            assert len(cli_res.json()["clis"]) == 8
+            assert len(cli_res.json()["clis"]) == 9
 
             # Sensitive cloud operations require confirmation and forbid external-brain
             assert (
@@ -224,7 +225,7 @@ def test_central_cloud_credentials_and_github_rest_sync_when_pi_is_offline(tmp_p
         if request.url.path == "/user/repos":
             return httpx.Response(
                 200,
-                json=[{"full_name": "bchbenjamin/coneale-infrastructure", "private": False, "html_url": "https://github.com/bchbenjamin/coneale-infrastructure", "updated_at": "2026-12-17T00:00:00Z"}],
+                json=[{"full_name": "Coneale/coneale-infrastructure", "private": False, "html_url": "https://github.com/Coneale/coneale-infrastructure", "updated_at": "2026-12-17T00:00:00Z"}],
             )
         raise AssertionError(f"Unexpected GitHub path {request.url.path}")
 
@@ -234,7 +235,7 @@ def test_central_cloud_credentials_and_github_rest_sync_when_pi_is_offline(tmp_p
         assert gh_res.auth_state == "connected"
         assert gh_res.account_id == "bchbenjamin"
         assert len(gh_res.resources) == 1
-        assert gh_res.resources[0]["name"] == "bchbenjamin/coneale-infrastructure"
+        assert gh_res.resources[0]["name"] == "Coneale/coneale-infrastructure"
     finally:
         gh_client.close()
 

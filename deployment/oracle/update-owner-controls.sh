@@ -81,6 +81,8 @@ api_files=(
  control-plane/storage.py
  control-plane/cloud/__init__.py
  control-plane/cloud/registry.py
+ control-plane/cloud/lightning.py
+ control-plane/cloud/lightning_provider.py
  control-plane/task-router/router.py
  personal-ai-api/server/app.py
  personal-ai-api/routes/cloud.py
@@ -139,15 +141,20 @@ api_files=(
 )
 executor_file=deployment/oracle/maintenance-executor.py
 executor_unit=deployment/oracle/coneale-maintenance-executor.service
+swap_file=deployment/oracle/manage-extension-swap.py
+swap_unit=deployment/oracle/coneale-oracle-extension-swap@.service
 native_profile_files=(.hermes-pi/config.yaml .hermes-pi/SOUL.md .hermes-pi/skills/worker-routing/SKILL.md .hermes-pi/skills/browser-workflow/SKILL.md .hermes-pi/skills/study-notes/SKILL.md .hermes-pi/skills/video-production/SKILL.md)
 for f in deployment/oracle/install-native-worker-profile.py deployment/oracle/worker-only-native-config.py integrations/hermes/worker-routing.md; do
  [[ -f "$stage/$f" && ! -L "$stage/$f" ]] || { echo "Reviewed release is missing native continuation component: $f" >&2; exit 1; }
 done
 [[ -f "$stage/$executor_file" && ! -L "$stage/$executor_file" && -f "$stage/$executor_unit" && ! -L "$stage/$executor_unit" ]] || { echo 'Reviewed release must include the constrained maintenance executor and unit.' >&2; exit 1; }
+for f in "$swap_file" "$swap_unit"; do
+ [[ -f "$stage/$f" && ! -L "$stage/$f" ]] || { echo "Reviewed release is missing swap maintenance component: $f" >&2; exit 1; }
+done
 for f in deployment/oracle/sync-owner-soul.py deployment/oracle/coneale-owner-soul-sync.service deployment/oracle/coneale-owner-soul-sync.path deployment/systemd/personal-ai-mcp.service; do
  [[ -f "$stage/$f" && ! -L "$stage/$f" ]] || { echo "Reviewed release is missing required owner-profile component: $f" >&2; exit 1; }
 done
-auth_files=(gateway-client.js gateway-settings.js approval-bridge.js same-bot-relay.js same-bot-startup.js interaction-ui.js policy.js mcp-oauth.js mcp-upstream.js mcp-registry.js native-mcp-admin.js grant-control.js pg-adapter.js server.js)
+auth_files=(managed-node-ui.js gateway-client.js gateway-settings.js approval-bridge.js same-bot-relay.js same-bot-startup.js interaction-ui.js policy.js mcp-oauth.js mcp-upstream.js mcp-registry.js native-mcp-admin.js grant-control.js pg-adapter.js server.js)
 for f in "${api_files[@]}"; do [[ -f "$stage/$f" && ! -L "$stage/$f" ]]; done
 for f in "${auth_files[@]}"; do
  [[ -f "$stage/deployment/gcp/hermes_auth/src/$f" && ! -L "$stage/deployment/gcp/hermes_auth/src/$f" ]]
@@ -221,7 +228,11 @@ systemctl is-active --quiet coneale-maintenance-executor.service && executor_was
 systemctl is-enabled --quiet coneale-maintenance-executor.service && executor_was_enabled=1 || true
 backup=$(mktemp -d /var/backups/hermes-owner-controls.XXXXXX)
 chmod 700 "$backup"
-paths=("$authenv" "$apienv" "$approvalfile" "$consolefile" "$botfile" /usr/local/libexec/coneale-maintenance-executor.py /etc/systemd/system/coneale-maintenance-executor.service)
+lightning_socket_was_enabled=0; lightning_socket_was_active=0
+systemctl is-enabled --quiet coneale-lightning-provider.socket && lightning_socket_was_enabled=1 || true
+systemctl is-active --quiet coneale-lightning-provider.socket && lightning_socket_was_active=1 || true
+paths=(/usr/local/libexec/coneale-lightning-provider.py /etc/systemd/system/coneale-lightning-provider.socket /etc/systemd/system/coneale-lightning-provider.service /etc/personal-ai/lightning.json "$authenv" "$apienv" "$approvalfile" "$consolefile" "$botfile" /usr/local/libexec/coneale-maintenance-executor.py /etc/systemd/system/coneale-maintenance-executor.service)
+paths+=(/usr/local/libexec/coneale-manage-extension-swap.py /etc/systemd/system/coneale-oracle-extension-swap@.service)
 paths+=("$maintenanceenv" "$mcpenv" /etc/hermes-auth/mcp-registry-key /etc/hermes-auth/mcp-registry-broker-token /etc/personal-ai/mcp-registry-broker-token)
 paths+=(/etc/personal-ai/remote-ssh-temporary-access.json)
 paths+=(/var/lib/hermes-auth/coneale-mcp-registry.enc)
@@ -331,7 +342,9 @@ rollback() {
   if [[ "$issued" == 1 ]]; then
    run_db_cli revoke-client --client-id "$client" >/dev/null || true
   fi
+  if [[ "$lightning_socket_was_enabled" == 0 ]]; then systemctl disable --now coneale-lightning-provider.socket >/dev/null 2>&1 || true; fi
   systemctl daemon-reload || true
+  if [[ "$lightning_socket_was_active" == 1 ]]; then systemctl restart coneale-lightning-provider.socket || true; fi
   local restore_ok=1
   if [[ -z "$approved_task_id" ]]; then
    systemctl disable --now coneale-maintenance-executor.service >/dev/null 2>&1 || true
@@ -509,6 +522,19 @@ for f in "${api_files[@]}"; do
  install -d -o root -g root -m 0755 "$(dirname "$api/$f")"
  install -o root -g root -m 0644 "$stage/$f" "$api/$f"
 done
+# A socket-activated bridge uses the existing opc SSH/CLI identity. No key copy.
+phase=lightning-provider-interface
+install -o root -g root -m 0644 "$stage/deployment/oracle/lightning-provider.py" /usr/local/libexec/coneale-lightning-provider.py
+for unit in coneale-lightning-provider.socket coneale-lightning-provider.service; do
+ install -o root -g root -m 0644 "$stage/deployment/oracle/$unit" "/etc/systemd/system/$unit"
+done
+if [[ ! -e /etc/personal-ai/lightning.json ]]; then
+ install -o root -g pai-api -m 0640 "$stage/deployment/oracle/lightning/policy.json" /etc/personal-ai/lightning.json
+fi
+systemctl daemon-reload
+systemctl enable --now coneale-lightning-provider.socket
+systemctl is-active --quiet coneale-lightning-provider.socket
+# Policy remains disabled; installation never starts or upgrades a Studio.
 # A Pi-local Beeper grant must never be mistaken for an Oracle Beeper grant.
 # Remove it only when its exact cached bearer is still in the protected MCP
 # environment; unrelated or separately issued credentials remain untouched.
@@ -548,6 +574,8 @@ systemctl enable --now coneale-owner-soul-sync.path >/dev/null
 [[ -f /var/lib/pai-mcp/owner/SOUL.md && ! -L /var/lib/pai-mcp/owner/SOUL.md && $(stat -c '%u:%g:%a' /var/lib/pai-mcp/owner/SOUL.md) == "0:$(getent group pai-mcp | cut -d: -f3):640" ]]
 install -o root -g root -m 0750 "$stage/$executor_file" /usr/local/libexec/coneale-maintenance-executor.py
 install -o root -g root -m 0644 "$stage/$executor_unit" /etc/systemd/system/coneale-maintenance-executor.service
+install -o root -g root -m 0750 "$stage/$swap_file" /usr/local/libexec/coneale-manage-extension-swap.py
+install -o root -g root -m 0644 "$stage/$swap_unit" /etc/systemd/system/coneale-oracle-extension-swap@.service
 systemctl daemon-reload
 systemctl enable coneale-maintenance-executor.service >/dev/null
 for f in "${auth_files[@]}"; do

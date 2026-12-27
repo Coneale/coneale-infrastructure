@@ -37,6 +37,9 @@ async def _workflow_scheduler_loop(interval: float) -> None:
         await asyncio.sleep(interval)
         try:
             await asyncio.to_thread(get_store().dispatch_due_schedules)
+            from control_plane.cloud.lightning import manager
+            lifecycle=await asyncio.to_thread(manager,get_store())
+            if lifecycle is not None:await asyncio.to_thread(lifecycle.tick)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
