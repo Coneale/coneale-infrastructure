@@ -167,6 +167,27 @@ test('concurrent approvals remain bound to their own task and Telegram message',
  }finally{await rm(dir,{recursive:true,force:true});}
 });
 
+test('expired approval tap explains expiry before acknowledging a decision',async()=>{
+ const task={...newTask(),created_at:new Date(Date.now()-16*60*1000).toISOString()};
+ const expiredAt=Math.floor(Date.parse(task.created_at)/1000)+15*60;
+ const methods=[];let pendingCalls=0,resolves=0;
+ const bridge={token:key,botToken:bot,chatId:owner,origin:'https://example.test',
+  pending:async()=>{pendingCalls++;return [];},resolve:async()=>{resolves++;},status:async()=>({status:'expired'})};
+ const fetcher=async(url,opts)=>{
+  const method=url.split('/').at(-1),body=JSON.parse(opts.body);methods.push({method,body});
+  const result=method==='getMe'?{id:botId,is_bot:true}:method==='getWebhookInfo'?{url:''}:method==='getChat'?{id:123,type:'private'}:true;
+  return {status:200,json:async()=>({ok:true,result})};
+ };
+ const relay=new SameBotRelay({bridge,stateFile:'/tmp/unused-approval-test-state',fetcher});
+ relay.botId=botId;
+ const query=callback(task,approvalButton(key,task,'a',expiredAt));
+ await relay.decision(query);
+ const answer=methods.find(item=>item.method==='answerCallbackQuery')?.body;
+ assert.equal(answer?.show_alert,true);
+ assert.match(answer?.text||'',/expired.*nothing was executed/i);
+ assert.equal(pendingCalls,0);assert.equal(resolves,0);
+});
+
 test('unauthorized accounts, groups, forged action, edited message and expired buttons never resolve',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'coneale-approval-reject-'));
  try{

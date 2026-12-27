@@ -245,6 +245,12 @@ export class SameBotRelay {
     if(!ownerCallback(query,this.owner,this.botId)){await this.answer(query,'Only the owner can decide this request.',true);return;}
     const parsed=parseApprovalCallback(query.data);
     if(!parsed){await this.answer(query,'This approval button is invalid or obsolete.',true);return;}
+    // Expiry is encoded in the signed callback itself, so explain stale taps
+    // before acknowledging them as if a decision were being recorded.
+    if(parsed.expiry<=Math.floor(Date.now()/1000)){
+      await this.answer(query,'This approval has expired. Nothing was executed; submit a new request.',true);
+      return;
+    }
     if(this.inFlight.has(parsed.task)){await this.answer(query,'This decision is already being processed.');return;}
     // Remove Telegram's spinner before any network call to the control plane.
     await this.answer(query,'Recording your decision…');
