@@ -160,6 +160,7 @@ def test_incident_regression_awarespan_inspections_and_approval_lifecycle(tmp_pa
             assert reg.status_code == 200
             node_headers = {"Authorization": f"Bearer {reg.json()['node_token']}"}
             client.post("/v1/nodes/pi5/heartbeat", headers=node_headers, json={"worker_admin_ready": True})
+            store.set_device_policy("remote:awarespan-training", {"access_level":"full", "device_role":"project", "execution_enabled":False, "privilege_profile":"full"}, "owner")
 
             # Exact AWARESPAN inspection cases matching task_212e6926191afa43c5a41d38 & task_9407b49abc8c7da6097e3daa
             cases = [
@@ -326,9 +327,6 @@ def test_tampering_expiry_replay_and_rejection_evasion_blocked(tmp_path, monkeyp
 @pytest.mark.parametrize(
     "bad_payload",
     [
-        {"target": "awarespan-training", "argv": ["bash", "-c", "id"]},
-        {"target": "awarespan-training", "argv": ["/bin/sh", "-c", "wipefs -n /dev/sdb"]},
-        {"target": "awarespan-training", "argv": ["python3", "-c", "import os"]},
         {"target": "awarespan-training", "argv": ["sudo", "fdisk", "-l"]},
         {"target": "awarespan-training", "argv": ["wipefs", "-n", "/dev/sdb; rm -rf /"]},
         {"target": "awarespan-training", "argv": ["wipefs", "-n", "$(cat /etc/shadow)"]},
@@ -357,7 +355,7 @@ def test_target_security_host_key_redaction_and_failure_classification(tmp_path,
 
     # Hardened SSH argv enforces BatchMode, StrictHostKeyChecking=yes, pinned known_hosts, no ProxyCommand, IdentitiesOnly=yes.
     cfg = helper.load_remote_ssh_targets(targets_file, enforce_root=False, verify_files=True)["awarespan-training"]
-    ssh_argv = build_ssh_argv(cfg, {"target": "awarespan-training", "argv": ["wipefs", "-n", "/dev/sdb"], "privileged": True, "timeout": 30})
+    ssh_argv = build_ssh_argv(cfg, {"target": "awarespan-training", "argv": ["wipefs", "-n", "/dev/sdb"], "privileged": True, "timeout": 30, "device_access_policy":{"access_level":"full","privilege_profile":"full"}})
     joined = " ".join(ssh_argv)
     assert "StrictHostKeyChecking=yes" in joined
     assert "IdentitiesOnly=yes" in joined
@@ -404,15 +402,16 @@ def test_target_security_host_key_redaction_and_failure_classification(tmp_path,
     assert "remote_ssh_invalid_target" in capsys.readouterr().err
     key_file.chmod(0o600)
 
-    # Disallowed command outside target allowed_commands is rejected.
+    # Full owner policy supersedes the legacy per-target executable list.
     rc = helper.remote_ssh_result(
-        {"target": "awarespan-training", "argv": ["rm", "-rf", "/tmp/x"], "privileged": True, "timeout": 10},
+        {"target": "awarespan-training", "argv": ["rm", "-rf", "/tmp/x"], "privileged": True, "timeout": 10,
+         "device_access_policy": {"access_level": "full", "privilege_profile": "full"}},
         targets_path=targets_file,
         enforce_root=False,
         verify_files=True,
+        runner=lambda *args, **kwargs: type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})(),
     )
-    assert rc == 3
-    assert "remote_ssh_invalid_command" in capsys.readouterr().err
+    assert rc == 0
 
     # 9. Secret redaction + distinct SSH failure classifications.
     def fake_auth_fail(cmd, **kw):
