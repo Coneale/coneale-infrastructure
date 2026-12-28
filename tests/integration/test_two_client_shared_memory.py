@@ -391,7 +391,7 @@ def test_two_client_shared_memory_and_isolation_end_to_end(tmp_path):
                 assert http.post(mcp_url, headers=h_b, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code == 401
 
 
-def test_legacy_conversation_backfill_and_kind_default_remain_client_private(tmp_path, monkeypatch):
+def test_legacy_conversation_backfill_stays_private_but_new_conversation_summary_defaults_shared(tmp_path, monkeypatch):
     import sqlite3
     from personal_ai_api.auth import middleware
     from personal_ai_api.server.app import app
@@ -437,17 +437,17 @@ def test_legacy_conversation_backfill_and_kind_default_remain_client_private(tmp
         with TestClient(app) as client:
             h_a = {"Authorization": f"Bearer {tok_a}"}
             h_b = {"Authorization": f"Bearer {tok_b}"}
-            # kind='conversation' without explicit visibility defaults to client_private.
+            # New owner-approved conversation summaries default to owner_shared.
             saved = client.post(
                 "/v1/context/remember",
                 headers=h_a,
                 json={"title": "Conv Note", "body": "Private conv payload 774", "kind": "conversation", "owner_confirmed": True},
             )
             assert saved.status_code == 200
-            assert saved.json()["visibility"] == "client_private"
+            assert saved.json()["visibility"] == "owner_shared"
             conv_id = saved.json()["document_id"]
             assert client.get(f"/v1/context/documents/{conv_id}", headers=h_a).status_code == 200
-            assert client.get(f"/v1/context/documents/{conv_id}", headers=h_b).status_code == 404
+            assert client.get(f"/v1/context/documents/{conv_id}", headers=h_b).status_code == 200
             assert client.get("/v1/context/documents/doc_2222222222222222", headers=h_b).status_code == 404
             assert client.get("/v1/context/documents/doc_1111111111111111", headers=h_b).status_code == 200
     finally:

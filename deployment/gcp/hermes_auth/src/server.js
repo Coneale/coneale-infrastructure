@@ -1,3 +1,4 @@
+import {sshNodePanel} from './ssh-node-ui.js';
 import Koa from 'koa';
 import {managedNodePanel} from './managed-node-ui.js';
 import {renderGatewaySettings, gatewaySections} from './gateway-settings.js';
@@ -595,7 +596,7 @@ async function nodesPage(ctx){
     ...(reqBrowser?{require_browser:'true'}:{}),
     ...(reqDesktop?{require_desktop:'true'}:{}),
   });
-  const [data,preview]=await Promise.all([paiApi('/v1/nodes'),paiApi('/v1/nodes/placement-preview?'+previewQuery.toString())]);
+  const [data,preview,sshInventory,sshCandidates]=await Promise.all([paiApi('/v1/nodes'),paiApi('/v1/nodes/placement-preview?'+previewQuery.toString()),paiApi('/v1/ssh-nodes'),paiApi('/v1/ssh-nodes/candidates')]);
   const nodes=data?.nodes||[];
   const cards=nodes.map(n=>{
     const m=n.metadata||{};
@@ -617,10 +618,11 @@ async function nodesPage(ctx){
       +'<dt>Tier / Tailscale</dt><dd>'+escapeHtml((n.tier||'worker')+' · '+(n.tailscale_ip||'Unknown'))+'</dd>'
       +'<dt>Last heartbeat</dt><dd>'+escapeHtml(n.last_seen||'Never')+'</dd>'
       +'<dt>Memory / Storage</dt><dd>'+escapeHtml(memAvail+' free / '+memTot+' · '+storage)+'</dd>'
+      +'<dt>Enrollment access</dt><dd>'+escapeHtml(n.access_state||'unknown')+'</dd>'
       +'<dt>Desktop / Browser</dt><dd>'+escapeHtml(desktopLabel+' · '+(m.browser_binary||'none'))+'</dd>'
       +'<dt>Workload eligibility</dt><dd>'+escapeHtml(workloads.join(', ')||'offline/blocked')+'</dd>'
       +'<dt>Capabilities / Tools</dt><dd>'+escapeHtml(caps+' | '+tools)+'</dd></dl>'
-      +((n.tier==='control_plane'||n.tier==='primary_worker'||n.execution_role==='control_plane'||['oracle','control-plane','pi5'].includes(n.node_id))?'':'<form method="post" action="/pi/auth/nodes" class="node-revoke-form"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="node_id" value="'+escapeHtml(n.node_id)+'"><label class="permission-check"><input type="checkbox" name="confirm" value="yes" required><span>Confirm removal of this execution-node registration. This does not shut down or erase the machine.</span></label><div class="actions"><button class="secondary" name="action" value="remove">Remove execution node</button></div></form>')
+      +((n.tier==='control_plane'||n.tier==='primary_worker'||n.execution_role==='control_plane'||['oracle','control-plane','pi5'].includes(n.node_id))?'':'<form method="post" action="/pi/auth/nodes" class="node-revoke-form"><input type="hidden" name="csrf" value="{{CSRF}}"><input type="hidden" name="node_id" value="'+escapeHtml(n.node_id)+'"><label class="permission-check"><input type="checkbox" name="confirm" value="yes" required><span>Confirm access revocation. Registry history is retained; the machine is not shut down or erased.</span></label><div class="actions"><button class="secondary" name="action" value="revoke">Revoke access</button><label>For permanent registry removal, type the node ID<input name="confirm_node_id" autocomplete="off" placeholder="Exact node ID"></label><button class="secondary" name="action" value="remove">Permanently remove node</button></div></form>')
       +'</article>';
   }).join('');
   const previewBox='<section class="panel"><h2>Execution placement preview</h2>'
@@ -633,7 +635,7 @@ async function nodesPage(ctx){
       +(preview.rejected_workers?.length?'<ul>'+preview.rejected_workers.map(r=>'<li><span class="mono">'+escapeHtml(r.node_id)+'</span> ('+escapeHtml(r.status)+'): '+escapeHtml((r.reasons||[]).join('; '))+'</li>').join('')+'</ul>':'')
       :'<p class="hint">Placement preview unavailable.</p>')+'</section>';
   const notice=String(ctx.query?.notice||'').slice(0,300);
-  ownerPage(ctx,{title:'Execution nodes',subtitle:'Authoritative worker inventory, hardware utilization, workload eligibility, and placement preview.',body:ownerNavigation+(notice?'<p class="admin-feedback" role="status">'+escapeHtml(notice)+'</p>':'')+nodes.map(managedNodePanel).join('')+previewBox+(nodes.length?'<div class="console-grid">'+cards+'</div>':'<p class="empty-state">No execution workers registered or API unavailable.</p>')});
+  ownerPage(ctx,{title:'Execution nodes',subtitle:'Authoritative worker inventory, hardware utilization, workload eligibility, and placement preview.',body:ownerNavigation+sshNodePanel(sshInventory,sshCandidates)+(notice?'<p class="admin-feedback" role="status">'+escapeHtml(notice)+'</p>':'')+nodes.map(managedNodePanel).join('')+previewBox+(nodes.length?'<div class="console-grid">'+cards+'</div>':'<p class="empty-state">No execution workers registered or API unavailable.</p>')});
 }
 async function cloudPage(ctx,notice=''){
   if(!adminActive(ctx)){ctx.redirect('/pi/auth/sessions');return;}
@@ -791,16 +793,33 @@ router.get('/auth/overview',overviewPage);
 router.get('/auth/nodes',nodesPage);
 router.post('/auth/nodes',async ctx=>{
  if(!adminActive(ctx)||!adminSameOrigin(ctx)||!ownerCsrfMatches(ctx,ctx.request.body?.csrf)){ctx.status=403;return;}
+ const sshAction=String(ctx.request.body?.action||'');
+ if(['ssh-configure','ssh-validate','ssh-remove'].includes(sshAction)){
+  const target=String(ctx.request.body?.target||'');
+  if(!/^[A-Za-z0-9._-]{1,80}$/.test(target)){ctx.status=400;return;}
+  const base='/v1/ssh-nodes/'+encodeURIComponent(target);
+  let result;
+  if(sshAction==='ssh-configure'){
+   const clients=String(ctx.request.body?.clients||'').split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+   result=await paiApi(base,'PUT',{label:String(ctx.request.body?.label||''),policy:String(ctx.request.body?.policy||''),enabled:ctx.request.body?.enabled==='yes',allowed_client_ids:clients});
+  }else if(sshAction==='ssh-validate')result=await paiApi(base+'/validate','POST',{});
+  else result=await paiApi(base+'/remove','POST',{confirm_target:String(ctx.request.body?.confirm_target||'')});
+  if(!result){ctx.status=409;ctx.body='SSH registration operation was not confirmed. Check policy, pinned configuration, access and confirmation; nothing is assumed successful.';return;}
+  await audit(db,'owner_'+sshAction,process.env.HERMES_OWNER_USER_ID,target,'success',requestId(ctx));
+  ctx.redirect('/pi/auth/nodes?notice='+encodeURIComponent(sshAction==='ssh-validate'?'SSH check: '+result.health:'SSH registration updated. Device and enrollment unchanged.'));ctx.status=303;return;
+ }
  const nodeId=String(ctx.request.body?.node_id||'');
- if(ctx.request.body?.action==='remove'){
+ if(['remove','revoke'].includes(ctx.request.body?.action)){
   if(!/^[A-Za-z0-9._-]{1,80}$/.test(nodeId)||ctx.request.body?.confirm!=='yes'){ctx.status=400;return;}
   const node=await paiApi('/v1/nodes/'+encodeURIComponent(nodeId));
   if(!node){ctx.status=404;ctx.body='Execution node not found. Nothing was removed.';return;}
-  if(node.tier==='control_plane'||node.tier==='primary_worker'||node.execution_role==='control_plane'||['oracle','control-plane','pi5'].includes(nodeId)){ctx.status=403;ctx.body='Protected control-plane registrations cannot be removed here.';return;}
-  const removed=await paiApi('/v1/nodes/'+encodeURIComponent(nodeId),'DELETE');
-  if(removed?.status!=='revoked'){ctx.status=503;ctx.body='Node revocation was not confirmed. Refresh inventory before retrying.';return;}
-  await audit(db,'owner_node_revoke',process.env.HERMES_OWNER_USER_ID,nodeId,'success',requestId(ctx));
-  ctx.redirect('/pi/auth/nodes?notice='+encodeURIComponent('Registration '+nodeId+' revoked. Machine not shut down or erased.'));ctx.status=303;return;
+  if(node.tier==='control_plane'||node.tier==='primary_worker'||node.execution_role==='control_plane'||['oracle','control-plane','pi5'].includes(nodeId)){ctx.status=403;ctx.body='Protected primary-worker or control-plane registrations cannot be changed here.';return;}
+  const permanent=ctx.request.body.action==='remove';
+  if(permanent&&ctx.request.body.confirm_node_id!==nodeId){ctx.status=400;ctx.body='Type the exact node ID to confirm removal.';return;}
+  const removed=await paiApi('/v1/nodes/'+encodeURIComponent(nodeId)+(permanent?'/remove':'/revoke'),'POST',permanent?{confirm_node_id:nodeId}:{});
+  if(removed?.status!==(permanent?'removed':'revoked')){ctx.status=503;ctx.body=permanent?'Registry removal was refused or unconfirmed. Check active tasks, protected status and the exact confirmation.':'Access revocation was refused or unconfirmed. Refresh inventory and check active tasks.';return;}
+  await audit(db,permanent?'owner_node_remove':'owner_node_revoke',process.env.HERMES_OWNER_USER_ID,nodeId,'success',requestId(ctx));
+  ctx.redirect('/pi/auth/nodes?notice='+encodeURIComponent('Registration '+nodeId+(permanent?' permanently removed.':' access revoked; registry retained.')+' Machine not shut down or erased.'));ctx.status=303;return;
  }
  if(ctx.request.body?.node_id!=='lightning-01'||ctx.request.body?.action!=='stop'||ctx.request.body?.confirm!=='yes'){ctx.status=400;return;}
  const result=await paiApi('/v1/tasks','POST',{target_node:'lightning-01',operation:'node_lifecycle',payload:{action:'stop'},timeout_seconds:300,allow_offline_queue:true,reason:'Owner requested Lightning provider shutdown',expected_consequences:'Interrupts active workloads and asks Lightning to stop the Studio. Completion requires provider confirmation.'});

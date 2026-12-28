@@ -83,7 +83,11 @@ def list_nodes(client: dict = Depends(require_scope("nodes:read"))):
     from control_plane.cloud.lightning import overlay
     nodes = [{**n, **placement_info(n)} for n in overlay(get_store().list_nodes(),get_store())]
     online = online_execution_nodes(nodes)
-    return {"nodes": nodes, "online_execution_nodes": [n["node_id"] for n in online],
+    from control_plane.ssh_nodes import inventory
+    ssh = inventory(get_store())
+    if "nodes:admin" not in client["scopes"]:
+        ssh = [r for r in ssh if client["client_id"] in r["allowed_client_ids"]]
+    return {"nodes": nodes, "ssh_nodes": ssh, "online_execution_nodes": [n["node_id"] for n in online],
             "execution_status": "ready" if online else "no_execution_nodes_online",
             "message": None if online else NO_WORKERS}
 
@@ -262,11 +266,18 @@ def get_node(node_id: str, client: dict = Depends(require_scope("nodes:read"))):
     return {**node, **placement_info(node)}
 
 
-@router.delete("/nodes/{node_id}")
+@router.delete("/nodes/{node_id}", deprecated=True)
+@router.post("/nodes/{node_id}/revoke")
 def revoke_node(
     node_id: str, request: Request, client: dict = Depends(require_scope("nodes:admin"))
 ):
-    if not get_store().revoke_node(node_id):
+    try:
+        found = get_store().revoke_node(node_id)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not found:
         raise HTTPException(404, "Node not registered")
     AuditLogger().log(
         client["client_id"],
@@ -279,6 +290,30 @@ def revoke_node(
         request.client.host if request.client else None,
     )
     return {"node_id": node_id, "status": "revoked"}
+
+
+class NodeRemovalBody(BaseModel):
+    confirm_node_id: str
+
+
+@router.post("/nodes/{node_id}/remove")
+def permanently_remove_node(node_id: str, body: NodeRemovalBody, request: Request,
+                            client: dict = Depends(require_scope("nodes:admin"))):
+    if body.confirm_node_id != node_id:
+        raise HTTPException(400, "Type the exact node ID to confirm permanent registry removal")
+    try:
+        found = get_store().remove_node(node_id)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not found:
+        raise HTTPException(404, "Node not registered")
+    AuditLogger(store=get_store()).log(client["client_id"], client["user"], node_id,
+        "nodes:remove", node_id, "not_required", "success",
+        request.client.host if request.client else None,
+        {"device_unchanged": True, "historical_tasks_retained": True})
+    return {"node_id": node_id, "status": "removed", "device_unchanged": True}
 
 
 @router.post("/nodes/register")

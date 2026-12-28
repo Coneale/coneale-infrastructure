@@ -81,6 +81,7 @@ class TaskCreate(BaseModel):
 
 def _required_scope(operation: str, requested: str | None) -> str:
     mapping = {
+        "file_transfer": "files:read",
         "node_lifecycle": "services:manage",
         "exec": "terminal:execute",
         "shell": "terminal:execute",
@@ -126,7 +127,19 @@ def _approval_metadata(task: dict) -> dict:
 def submit_task(
     body: TaskCreate, request: Request, client: dict = Depends(get_current_client)
 ):
-    required = _required_scope(body.operation, body.required_scope)
+    required = _required_scope(body.operation, None if body.operation == "file_transfer" else body.required_scope)
+    if body.operation == "file_transfer":
+        from integrations.files.transfers import validate_request as validate_transfer_request
+        try:
+            validate_transfer_request(body.payload)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if body.payload.get("direction") == "upload":
+            required = "files:write"
+    if body.operation == "file_transfer" and body.payload.get("action") != "begin" and required == "files:read" and "files:read" not in client["scopes"]:
+        required = "files:write"
+    if body.operation == "file_transfer" and body.required_scope and body.required_scope != required:
+        raise HTTPException(400, "required_scope does not match transfer direction")
     if not ScopeValidator.has_scope(client["scopes"], required):
         raise HTTPException(403, f"Operation requires {required}")
     resolved_target = body.target_node
@@ -191,6 +204,11 @@ def submit_task(
             if body.operation == "remote_ssh_admin":
                 from control_plane.remote_ssh import load_temporary_access_policy
 
+                from control_plane.ssh_nodes import enforce
+                try:
+                    enforce(get_store(), body.payload.get("target"), client["client_id"], body.payload)
+                except PermissionError as exc:
+                    raise HTTPException(403, str(exc)) from exc
                 temp_remote_policy = load_temporary_access_policy(
                     target_name=body.payload.get("target") if isinstance(body.payload, dict) else None,
                     node_id=resolved_target,
@@ -243,6 +261,11 @@ def submit_task(
                 raise HTTPException(400, "Unsupported Windows operation")
             needs_approval = True
             trusted_execution = False
+    if body.operation == "file_transfer":
+        # Never accept caller-provided identity, node binding or effective scopes.
+        body.payload = {"request": body.payload,
+                        "principal": json.dumps([client["client_id"], client["user"], resolved_target], separators=(",", ":")),
+                        "scopes": [s for s in client["scopes"] if s in {"files:read", "files:write"}]}
     reason = (body.reason or "").strip()
     consequences = (body.expected_consequences or "").strip()
     if needs_approval:

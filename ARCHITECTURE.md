@@ -54,3 +54,21 @@ Oracle `hermes-network-vnic` is the Coneale control plane and runs the upstream 
 The Raspberry Pi remains a registered worker and the current graphical desktop node. It is not required for Oracle-to-Beeper connectivity. The central integration connects to the Ubuntu Beeper VM (`10.0.1.152`) on the private VCN using a dedicated forced-command key and the existing `coneale-tasks` CLI target. The live integration reports ready; authenticated account listing and message reads were verified. Read and write scopes remain separate, and the current ChatGPT grant has read only. Attachment download is bounded to 6 MiB per item. See `docs/deployment/oracle-beeper-vcn.md` for the current route and limits.
 
 The project identity is Coneale (Cognitive Orchestration Network for Execution, Automation, Learning and Expansion). Existing `hermes.*` hosts, `hermes_session` cookies, upstream Hermes Agent paths and Beeper profile/service identifiers remain compatibility names until their owners authorize and verify their replacements.
+
+## Review13 boundaries
+
+```mermaid
+flowchart LR
+  Client[Authorized owner / MCP client] --> API[Oracle API: scopes, registry, audit, task ownership]
+  API --> Queue[Existing durable task queue]
+  Queue --> Worker[Enrolled execution worker]
+  Worker --> Files[Owner-context chunk controller: allowed roots / private transfer state]
+  API --> SSH[SSH-only policy registrations]
+  SSH --> Reviewed[Existing reviewed SSH targets and independent approvals]
+  API --> Context[Owner-shared project summaries / revisioned checkpoints]
+```
+
+SSH-only registrations never enroll workers. Registry removal never erases devices.
+Binary file transport is independent of Beeper. Shared context requires explicit client
+retrieval; it does not inject into an open ChatGPT conversation. Native reasoning and
+external clients consume the same authoritative API with their actual identity grants.

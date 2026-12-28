@@ -77,3 +77,14 @@ registered clients or unsupported consent flows may require provider-specific
 setup. Native runtime egress follows Hermes' own transport policy, not the
 shared registry's DNS-pinned broker; public endpoint DNS validation is an
 enrollment/probe check, not a persistent network isolation guarantee.
+
+## Review13 device administration
+
+The owner console Nodes page distinguishes execution-worker enrollment from SSH-only
+policy registrations. See [node-lifecycle.md](node-lifecycle.md) for the distinct
+revoke/removal actions, exact confirmation and protected-node checks, and
+[ssh-execution.md](ssh-execution.md) for reviewed-target promotion. These management
+APIs require nodes:admin; external clients cannot self-grant it. Forms retain existing
+owner session and CSRF enforcement. Enrollment access state is separate from heartbeat
+availability. A saved policy, browser consent or successful HTTP response is never
+presented as proof of an executed command, enrolled worker or live graphical session.

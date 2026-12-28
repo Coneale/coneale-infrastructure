@@ -25,3 +25,12 @@
    ```
 3. **Review Architecture Boundaries**:
    Ensure that no proposed changes violate the Layer 1 (Inference) vs Layer 2 (Personal Infrastructure) isolation guarantee.
+
+Review13: preserve existing worktrees before editing. Use focused branches; remove
+only clean, merged worktrees/branches after PR, deployment-reference and active-process
+checks. File-transfer tests run with temporary workspace-owner homes and databases;
+never point fixtures at production files. New reviewed SSH registrations do not grant
+worker placement. Test metadata defaults for both owner_shared and explicit client_private.
+Production deployment remains separately approved after PR review; a green CI is not
+production acceptance. See docs/operations/infrastructure-review-13.md for this review's
+verified evidence, preserved work and cleanup decisions.

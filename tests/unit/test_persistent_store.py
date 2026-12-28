@@ -33,18 +33,18 @@ def test_node_credentials_can_be_revoked(tmp_path):
     store = SQLiteStore(str(tmp_path / "pai.sqlite3"))
     store.register_node(
         {
-            "node_id": "pi5",
-            "hostname": "pi5",
+            "node_id": "disposable-worker",
+            "hostname": "disposable-worker",
             "architecture": "aarch64",
             "ram_mb": 4096,
-            "tier": "primary_worker",
+            "tier": "worker",
         },
         "node-secret",
     )
-    assert store.verify_node_token("pi5", "node-secret")
-    assert store.revoke_node("pi5")
-    assert not store.verify_node_token("pi5", "node-secret")
-    assert store.get_node("pi5")["status"] == "offline"
+    assert store.verify_node_token("disposable-worker", "node-secret")
+    assert store.revoke_node("disposable-worker")
+    assert not store.verify_node_token("disposable-worker", "node-secret")
+    assert store.get_node("disposable-worker")["status"] == "offline"
 
 
 def test_node_registration_queue_and_approval_lifecycle(tmp_path):

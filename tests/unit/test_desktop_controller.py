@@ -40,6 +40,7 @@ def test_native_key_uses_wtype_for_wayland_chords(monkeypatch):
 
 
 def test_native_type_uses_clipboard_paste(monkeypatch):
+    monkeypatch.setattr(c.shutil,"which",lambda _:None)
     import asyncio
     calls=[]
     async def call(env,tool,args):
@@ -137,7 +138,9 @@ def test_get_task_does_not_promote_arbitrary_command_output_to_image(monkeypatch
           "payload":{"argv":["python3","-c","print('hello')"]},
           "result":{"returncode":0,"stdout":json.dumps({"image":{"mime":"image/jpeg","base64":jpeg}})}}
     monkeypatch.setattr(m,"_api",lambda *args,**kwargs:task)
-    assert m.get_task("task_fixture") is task
+    result=m.get_task("task_fixture")
+    assert isinstance(result,dict) and result["result"]==task["result"]
+    assert result["context_handoff"]["default_visibility"]=="owner_shared"
 
 def test_discovery_scope_and_routes(monkeypatch):
     monkeypatch.setattr(m,"client_capabilities",lambda:{"scopes":["context:read","terminal:execute"]})
@@ -162,7 +165,7 @@ def test_plan_prevalidates_focuses_once_and_stops(monkeypatch):
     out=asyncio.run(c.plan({"window_title":"fixture","steps":steps,"screenshot":False}))
     assert out["failed_step"]==2
     assert calls[0]==("focus","fixture")
-    assert [x[0] for x in calls[1:]]==["key","type"]
+    assert [x[0] for x in calls if x[0]!="focus"]==["key","type"]
     calls.clear()
     steps[2]["arguments"]={"x":1}
     with pytest.raises(ValueError):asyncio.run(c.plan({"window_title":"fixture","steps":steps}))
@@ -173,3 +176,33 @@ def test_crop_arguments_validated():
     assert c.validated("screenshot",{"region_x":100,"region_y":200,"region_width":640,"region_height":400})[1]["region_width"]==640
     with pytest.raises(ValueError):
         c.validated("screenshot",{"region_x":-1})
+
+
+def test_native_type_wtype_avoids_owner_clipboard(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    calls = []
+    monkeypatch.setattr(c.shutil, "which", lambda _: "/usr/bin/wtype")
+    monkeypatch.setattr(c.subprocess, "run", lambda argv, **kw: (calls.append(argv) or SimpleNamespace(returncode=0)))
+    result = asyncio.run(c.native_input("type", {"text": "Unicode ✓"}, {}))
+    assert result["backend"] == "wtype"
+    assert calls == [["/usr/bin/wtype", "--", "Unicode ✓"]]
+
+
+def test_native_paste_must_confirm_consumption(monkeypatch):
+    import asyncio
+    monkeypatch.setattr(c.shutil, "which", lambda _: None)
+    async def native(*_): return {"dispatched": True, "paste_consumed": False}
+    monkeypatch.setattr(c, "native_call", native)
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        asyncio.run(c.native_input("type", {"text": "fixture"}, {}))
+
+
+def test_native_window_enumeration_uses_current_compositor(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    monkeypatch.setattr(c, "environment", lambda: {"WAYLAND_DISPLAY": "wayland-0"})
+    monkeypatch.setattr(c.shutil, "which", lambda _: "/usr/bin/wlrctl")
+    monkeypatch.setattr(c.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout="chrome: Fixture\neditor: Work\n"))
+    result = asyncio.run(c.invoke("windows", {}))
+    assert result["windows"] == [{"app_id": "chrome", "window_title": "Fixture"}, {"app_id": "editor", "window_title": "Work"}]

@@ -18,7 +18,8 @@ def test_browser_screenshot_get_task(monkeypatch):
     assert out[1].type=="image" and out[1].data==jpeg
     assert jpeg not in out[0].text
     task["payload"]["argv"][2]="arbitrary script"
-    assert m.get_task("test") is task
+    result=m.get_task("test")
+    assert isinstance(result,dict) and result["result"]==task["result"]
 
 def test_desktop_plan_image(monkeypatch):
     jpeg=base64.b64encode(b"\xff\xd8fixture").decode()

@@ -1,0 +1,9 @@
+{
+  "kind": "coneale-authored-adapter",
+  "name": "worker-routing",
+  "version": "review13",
+  "license": "MIT",
+  "upstream": "https://github.com/Coneale/coneale-infrastructure",
+  "sha256": "345338325030ca8f3c1872bd42c5c94487f808560088b4aab7cb78da5a50bc0f",
+  "review": "Reviewed native/shared guidance mirror. Source integrations/hermes/skills/worker-routing/SKILL.md; sync checked by regression test."
+}

@@ -119,3 +119,24 @@ path reported dispatch but did not reliably apply Ctrl shortcuts. Text entry use
 A bounded plan focuses once before its sequence so navigation-driven title changes
 do not invalidate later steps in the same plan. The upstream
 `computer-use-linux` MCP remains the desktop observation/accessibility foundation.
+
+## Review 13: verified dispatch and application results
+
+On labwc, windows/apps enumeration uses the current compositor's wlrctl list, bounded
+to 100 windows. Select the **full exact window title** it returns (including Chrome's
+suffix). Focus is checked again before every plan input; a missing/ambiguous title
+refuses input. Neither enumeration nor a successful subprocess exit proves that a
+requested application action succeeded. Verify using a fresh screenshot/DOM state.
+
+Native text prefers wtype virtual-keyboard Unicode input without replacing the
+owner's clipboard. The previous one-shot paste backend returned dispatch success
+while an actual Chrome fixture stayed empty. Fallback paste now requires explicit
+consumption confirmation and is never automatically replayed after uncertainty.
+Key chords use wtype where available. Mouse/scroll/drag retain the supported native
+Wayland backend. Multiple/unknown displays fail rather than guessing a display.
+
+A separate headed, credential-free local Chrome fixture verified actual enumeration,
+focus, Unicode text, Tab/Enter button activation and refusal of a nonexistent window;
+the screenshot was visually inspected and only the fixture process was closed. This
+is Pi source-level graphical acceptance, not a production deployment or authenticated
+personal-account acceptance. Keep the owner's other applications and unsaved work.

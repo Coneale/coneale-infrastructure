@@ -289,6 +289,7 @@ NATIVE_PROFILE_INPUTS = (
     "deployment/oracle/worker-only-native-config.py",
     "integrations/hermes/worker-routing.md",
     "integrations/hermes/skills/worker-routing/SKILL.md",
+    "integrations/hermes/skills/shared-context/SKILL.md",
     "integrations/hermes/skills/browser-workflow/SKILL.md",
     "pai_mcp/shared_skills/study-notes/SKILL.md",
     "pai_mcp/shared_skills/video-production/SKILL.md",

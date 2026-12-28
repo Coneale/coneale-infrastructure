@@ -17,9 +17,9 @@ This is a direct tool interface, not an inference proxy. ChatGPT, Claude, Gemini
 
 Use `client_capabilities`, `list_nodes`, `submit_task` and `get_task`. The owner-bound trusted OAuth client can directly queue ordinary exec and shell operations. Other external clients are limited to fixed health probes without approval; high-impact operations retain independent owner approval. Poll an existing task ID; never repeat a mutation after an ambiguous response.
 
-Use `query_context`, then `read_context_document` with pagination, then `remember_context` for explicitly approved facts, outcomes or selected conversations. `owner_confirmed` is a client assertion, not an independently authenticated consent record. The server uses client-scoped provenance and content-addressed IDs, so identical records are idempotent and external clients cannot overwrite ordinary indexed documents via the index endpoint. No automatic bulk export, arbitrary chat history access, native MEMORY.md synchronization or implicit memory write is implemented.
+Use `query_context`, then `read_context_document` with pagination. `remember_context` and `save_workflow_checkpoint` default to `owner_shared`, so concise owner-approved project summaries and workflow state are readable by the same owner's other authorized clients. Set `visibility="client_private"` only for genuinely session-specific notes. The owner has requested standing publication of compact technical project milestones, decisions, commit references, test outcomes, blockers and next actions; agents must write these during substantial work and before handing off, rather than merely offering to save them. `owner_confirmed` remains a client assertion, not an independently authenticated consent record. Content-addressed IDs and per-client provenance preserve attribution. This does not enable bulk export, raw private chat synchronization, arbitrary chat-history access, native MEMORY.md replacement or implicit storage of every conversation. MCP context writes do not push text into an already-open ChatGPT transcript: each reasoning client must query the shared index to retrieve the latest handoff.
 
-Hermes itself must consult its personal_ai MCP context tools at task start and after substantial work. Install the supplied instruction skill or add its guidance to the existing owner-controlled instructions; do not replace Hermes's own memory or history.
+Every MCP reasoning client must consult the shared context at task start, read the matching workflow checkpoint, and publish compact owner-shared handoffs at milestones and task completion. Install the supplied shared-context and worker-routing skills or add their guidance to the existing owner-controlled instructions; do not replace Hermes's native memory or history.
 
 Optional integrations use fixed destinations and credentials stored only in protected service configuration. Oracle Beeper is exposed through the scoped CLI executor on the separate Beeper VM, not a Pi-local profile or a Beeper OAuth proxy. `beeper:read` gates the read allowlist; a distinct owner-issued `beeper:write` scope gates write operations. Coneale Tasks remains read-only. The current ChatGPT grant has read only and its connected tool schema exposes 13 tools; the native server advertises additional operations, but this connector's schema is not refreshed automatically by server changes. Do not claim external write access until the client has reauthorized with `beeper:write` and its live tool schema exposes the write path. See [Oracle Beeper integration status](../../integrations/beeper/README.md). `sessions:read` enables native paginated Hermes history reads through the loopback API; reasoning fields are omitted, and messages are not modified. Telegram content is private and readable only for clients explicitly granted this scope. `box:execute` exposes only fixed read-only health commands (`hostname`, `uptime`, `uname -m`, `free -m`).
 
@@ -78,3 +78,16 @@ Poll get_task using the returned task_id. HTTP 400 for unsupported operations
 (such as terminal or terminal:execute) is an input-contract error, not proof
 of connectivity failure. HTTP 403 is an authorization error. Never retry
 ambiguous mutations or bypass approval gates.
+
+## Review 13 interfaces
+
+`file_transfer` handles bounded resumable binary uploads/downloads with directional
+file scopes, using `get_task` for owned results. See [file-transfer.md](file-transfer.md).
+`node_registration` distinguishes revoke and confirmed removal; see
+[node-lifecycle.md](node-lifecycle.md). `ssh_node_action` manages reviewed SSH-only
+registrations without worker enrollment; see [ssh-execution.md](ssh-execution.md).
+New tools require actual client schema refresh/discovery; server registration alone
+does not prove a cached connector can invoke them. No OAuth scope is broadened.
+Terminal task results include a concise shared-handoff reminder; automatic bounded
+execution checkpoints remain available. Semantic decisions still require the reasoning
+client to publish them. The server cannot inspect or export a client's private reasoning.

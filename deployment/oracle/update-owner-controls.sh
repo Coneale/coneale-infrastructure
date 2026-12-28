@@ -73,6 +73,8 @@ api_files=(
  control-plane/approval_policy.py
  control-plane/authorization/scopes.py
  control-plane/package_management.py
+ control-plane/node_lifecycle.py
+ control-plane/ssh_nodes.py
  control-plane/remote_ssh.py
  control-plane/worker_admin.py
  control-plane/execution_placement.py
@@ -88,6 +90,7 @@ api_files=(
  personal-ai-api/routes/cloud.py
  personal-ai-api/routes/browser.py
  personal-ai-api/routes/gateway.py
+ personal-ai-api/routes/ssh_nodes.py
  personal-ai-api/routes/nodes.py
  personal-ai-api/routes/tasks.py
  personal-ai-api/routes/context.py
@@ -98,9 +101,14 @@ api_files=(
  pai_mcp/adapter.py
  pai_mcp/instructions.py
  pai_mcp/capability_catalog.json
+ integrations/files/transfers.py
  integrations/__init__.py
  integrations/beeper/__init__.py
  integrations/beeper/cli_executor.py
+ pai_mcp/shared_skills/shared-context/SKILL.md
+ pai_mcp/shared_skills/shared-context/UPSTREAM.json
+ pai_mcp/shared_skills/worker-routing/SKILL.md
+ pai_mcp/shared_skills/worker-routing/UPSTREAM.json
  pai_mcp/shared_skills/beeper-cli/SKILL.md
  pai_mcp/shared_skills/coneale-motion-design/SKILL.md
  pai_mcp/shared_skills/coneale-motion-design/UPSTREAM.json
@@ -143,7 +151,7 @@ executor_file=deployment/oracle/maintenance-executor.py
 executor_unit=deployment/oracle/coneale-maintenance-executor.service
 swap_file=deployment/oracle/manage-extension-swap.py
 swap_unit=deployment/oracle/coneale-oracle-extension-swap@.service
-native_profile_files=(.hermes-pi/config.yaml .hermes-pi/SOUL.md .hermes-pi/skills/worker-routing/SKILL.md .hermes-pi/skills/browser-workflow/SKILL.md .hermes-pi/skills/study-notes/SKILL.md .hermes-pi/skills/video-production/SKILL.md)
+native_profile_files=(.hermes-pi/config.yaml .hermes-pi/SOUL.md .hermes-pi/skills/worker-routing/SKILL.md .hermes-pi/skills/shared-context/SKILL.md .hermes-pi/skills/browser-workflow/SKILL.md .hermes-pi/skills/study-notes/SKILL.md .hermes-pi/skills/video-production/SKILL.md)
 for f in deployment/oracle/install-native-worker-profile.py deployment/oracle/worker-only-native-config.py integrations/hermes/worker-routing.md; do
  [[ -f "$stage/$f" && ! -L "$stage/$f" ]] || { echo "Reviewed release is missing native continuation component: $f" >&2; exit 1; }
 done
@@ -154,7 +162,7 @@ done
 for f in deployment/oracle/sync-owner-soul.py deployment/oracle/coneale-owner-soul-sync.service deployment/oracle/coneale-owner-soul-sync.path deployment/systemd/personal-ai-mcp.service; do
  [[ -f "$stage/$f" && ! -L "$stage/$f" ]] || { echo "Reviewed release is missing required owner-profile component: $f" >&2; exit 1; }
 done
-auth_files=(managed-node-ui.js gateway-client.js gateway-settings.js approval-bridge.js same-bot-relay.js same-bot-startup.js interaction-ui.js policy.js mcp-oauth.js mcp-upstream.js mcp-registry.js native-mcp-admin.js grant-control.js pg-adapter.js server.js)
+auth_files=(ssh-node-ui.js managed-node-ui.js gateway-client.js gateway-settings.js approval-bridge.js same-bot-relay.js same-bot-startup.js interaction-ui.js policy.js mcp-oauth.js mcp-upstream.js mcp-registry.js native-mcp-admin.js grant-control.js pg-adapter.js server.js)
 for f in "${api_files[@]}"; do [[ -f "$stage/$f" && ! -L "$stage/$f" ]]; done
 for f in "${auth_files[@]}"; do
  [[ -f "$stage/deployment/gcp/hermes_auth/src/$f" && ! -L "$stage/deployment/gcp/hermes_auth/src/$f" ]]

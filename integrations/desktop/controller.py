@@ -123,6 +123,20 @@ async def native_call(env, tool, args):
             except Exception as exc: raise RuntimeError("Wayland action returned an invalid response") from exc
 
 async def native_input(action, args, env):
+    if action == "type":
+        wtype = shutil.which("wtype")
+        if wtype:
+            # One-shot paste backends can exit before the application consumes the
+            # clipboard. Virtual-keyboard text avoids modifying the owner's clipboard.
+            sent = subprocess.run([wtype, "--", args["text"]], env=env,
+                                  capture_output=True, text=True, timeout=15)
+            if sent.returncode != 0:
+                raise RuntimeError("Wayland text was not dispatched by wtype")
+            return {"dispatched": True, "ok": True, "backend": "wtype"}
+        result = await native_call(env, "type_text", {"text": args["text"], "mode": "paste"})
+        if result.get("paste_consumed") is not True:
+            raise RuntimeError("Clipboard delivery was not confirmed; no automatic replay")
+        return result
     layout=await native_call(env,"desktop_info",{})
     outputs=layout.get("outputs",[])
     if len(outputs)!=1 or outputs[0].get("transform")!="Normal" or outputs[0].get("scale")!=1.0 or outputs[0].get("logical",{}).get("x")!=0 or outputs[0].get("logical",{}).get("y")!=0:
@@ -139,7 +153,6 @@ async def native_input(action, args, env):
             if not 1<=args["click_count"]<=3:raise ValueError("Click count 1–3")
             a["count"]=args["click_count"]
         return await native_call(env,"click",a)
-    if action=="type":return await native_call(env,"type_text",{"text":args["text"],"mode":"paste"})
     if action=="key":
         aliases={"CTRL":"ctrl","CONTROL":"ctrl","ALT":"alt","SHIFT":"shift","SUPER":"logo","META":"logo","ENTER":"Return","ESC":"Escape","ESCAPE":"Escape","TAB":"Tab","SPACE":"space","BACKSPACE":"BackSpace","DELETE":"Delete","HOME":"Home","END":"End","PAGEUP":"Page_Up","PAGEDOWN":"Page_Down"}
         keys=[aliases.get(k.strip().upper(),k.strip().lower()) for k in args["key"].split("+")]
@@ -190,7 +203,7 @@ def focus_with_wlrctl(env,title):
     if len(matches)>1:
         raise RuntimeError("The requested window title is ambiguous; refusing desktop input")
     if not matches:
-        return None
+        raise RuntimeError("Exact requested window was not found; refusing desktop input")
     focused=subprocess.run([exe,"toplevel","focus","title:"+title],env=env,capture_output=True,text=True,timeout=4)
     if focused.returncode!=0:
         raise RuntimeError("labwc could not focus the exact requested window")
@@ -242,6 +255,18 @@ async def focus_native_target(env, title):
 async def invoke(action,args):
     name,args=validated(action,args)
     env=environment()
+    if action in {"windows", "apps"} and shutil.which("wlrctl"):
+        listed = subprocess.run([shutil.which("wlrctl"), "toplevel", "list"], env=env,
+                                capture_output=True, text=True, timeout=4)
+        if listed.returncode != 0:
+            raise RuntimeError("Compositor window enumeration failed")
+        windows = []
+        for line in listed.stdout.splitlines()[:100]:
+            app, sep, title = line.partition(": ")
+            if sep:
+                windows.append({"app_id": app[:512], "window_title": title[:512]})
+        return {"ok": True, "action": action, "backend": "wlrctl", "windows": windows,
+                "truncated": len(listed.stdout.splitlines()) > 100}
     if action=="screenshot":
         keys=("region_x","region_y","region_width","region_height")
         if args and set(args)!=set(keys):raise ValueError("Specify all four region coordinates")
@@ -307,6 +332,8 @@ async def plan(args):
     for i,(action,checked) in enumerate(prepared):
         try:
             if action!="focus":
+                # Seat ownership can change between steps; re-check exact focus each time.
+                await focus_native_target(env,title)
                 native_args={k:v for k,v in checked.items() if k not in ("window_title","title","screenshot_after")}
                 result=await native_input(action,native_args,env)
                 if not isinstance(result,dict) or result.get("dispatched") is not True:

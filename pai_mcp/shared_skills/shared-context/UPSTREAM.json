@@ -1,0 +1,9 @@
+{
+  "kind": "coneale-authored-adapter",
+  "name": "shared-context",
+  "version": "review13",
+  "license": "MIT",
+  "upstream": "https://github.com/Coneale/coneale-infrastructure",
+  "sha256": "828fe76a56dae87a658997b577c42d54065da7edc17dd74eb6afe30bfcb3650e",
+  "review": "Reviewed native/shared guidance mirror. Source integrations/hermes/skills/shared-context/SKILL.md; sync checked by regression test."
+}

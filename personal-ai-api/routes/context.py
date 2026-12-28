@@ -109,7 +109,9 @@ class ExternalMemoryBody(BaseModel):
         if len(self.body.encode("utf-8")) > 96000:
             raise ValueError("Record exceeds 96 KiB")
         if self.visibility is None:
-            self.visibility = "client_private" if self.kind == "conversation" else "owner_shared"
+            # Owner-approved summaries are shared across this owner's authorized clients
+            # unless the caller explicitly marks a session-only record private.
+            self.visibility = "owner_shared"
         return self
 
 
@@ -161,7 +163,7 @@ class WorkflowCheckpointBody(BaseModel):
     acceptance: list[str] = Field(default_factory=list, max_length=50)
     evidence: list[str] = Field(default_factory=list, max_length=50)
     blockers: list[str] = Field(default_factory=list, max_length=50)
-    visibility: Literal["client_private", "owner_shared"] = "client_private"
+    visibility: Literal["client_private", "owner_shared"] = "owner_shared"
 
     @model_validator(mode="after")
     def bounded_list_items(self):
