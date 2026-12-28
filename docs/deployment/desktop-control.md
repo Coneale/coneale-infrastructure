@@ -101,3 +101,42 @@ only when requested and authorized.
 ## Execution-only worker update
 
 The Pi helper derives its Wayland session from the owner runtime directory, not the local Hermes profile. An ambiguous session fails closed. Use `desktop_action(node_id, "screenshot", {"region_x":200,"region_y":100,"region_width":640,"region_height":400})` for a detailed crop. Map a returned image point to capture coordinates with `x = region_x + round(image_x * region_width / image_width)` and the analogous y formula; clamp to the final pixel in the crop. Use the exact focused window title and fresh screenshot for actions. The shared seat remains serialized. No local Oracle desktop execution, public VNC listener, or unbounded input replay is introduced.
+
+
+## Live Pi acceptance and labwc input corrections — 2026-12-25
+
+The Pi's owner-local controller was exercised against a disposable Chrome window:
+full 1440x900 capture, exact window enumeration/focus, click, clipboard-backed text
+paste, Ctrl+L/Enter/close chords, and a successful navigation to `example.com`
+(HTTP 200; top-level title changed to `Example Domain`). The shared seat was
+serialized and the disposable profile was removed after the test.
+
+On labwc, use `wlrctl toplevel list/focus/find` as an exact-title focus path when
+the generic window activation path cannot resolve a visible top-level. Duplicate
+titles fail closed. Use `wtype` for modifier chords; the prior `wayland-mcp key`
+path reported dispatch but did not reliably apply Ctrl shortcuts. Text entry uses
+`wayland-mcp type_text` with clipboard paste and restores the previous clipboard.
+A bounded plan focuses once before its sequence so navigation-driven title changes
+do not invalidate later steps in the same plan. The upstream
+`computer-use-linux` MCP remains the desktop observation/accessibility foundation.
+
+## Review 13: verified dispatch and application results
+
+On labwc, windows/apps enumeration uses the current compositor's wlrctl list, bounded
+to 100 windows. Select the **full exact window title** it returns (including Chrome's
+suffix). Focus is checked again before every plan input; a missing/ambiguous title
+refuses input. Neither enumeration nor a successful subprocess exit proves that a
+requested application action succeeded. Verify using a fresh screenshot/DOM state.
+
+Native text prefers wtype virtual-keyboard Unicode input without replacing the
+owner's clipboard. The previous one-shot paste backend returned dispatch success
+while an actual Chrome fixture stayed empty. Fallback paste now requires explicit
+consumption confirmation and is never automatically replayed after uncertainty.
+Key chords use wtype where available. Mouse/scroll/drag retain the supported native
+Wayland backend. Multiple/unknown displays fail rather than guessing a display.
+
+A separate headed, credential-free local Chrome fixture verified actual enumeration,
+focus, Unicode text, Tab/Enter button activation and refusal of a nonexistent window;
+the screenshot was visually inspected and only the fixture process was closed. This
+is Pi source-level graphical acceptance, not a production deployment or authenticated
+personal-account acceptance. Keep the owner's other applications and unsaved work.

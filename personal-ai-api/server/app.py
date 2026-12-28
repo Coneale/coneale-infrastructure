@@ -19,6 +19,7 @@ from ..routes.health import router as health_router
 from ..routes.gateway import router as gateway_router
 from ..routes.nodes import router as nodes_router
 from ..routes.tasks import router as tasks_router
+from ..routes.ssh_nodes import router as ssh_nodes_router
 
 LOG = logging.getLogger(__name__)
 
@@ -92,6 +93,7 @@ app = FastAPI(
 app.include_router(health_router, tags=["Health"])
 app.include_router(auth_router, prefix="/v1", tags=["Authentication"])
 app.include_router(nodes_router, prefix="/v1", tags=["Nodes"])
+app.include_router(ssh_nodes_router, prefix="/v1", tags=["SSH nodes"])
 app.include_router(tasks_router, prefix="/v1", tags=["Tasks"])
 app.include_router(context_router, prefix="/v1", tags=["Context"])
 app.include_router(cloud_router, prefix="/v1", tags=["Cloud"])

@@ -79,7 +79,7 @@ def plan(profile):
     policy=importlib.util.module_from_spec(spec);spec.loader.exec_module(policy)
     settings=policy.worker_config(yaml.safe_load(config.read_text()))
     files={config:yaml.safe_dump(settings,sort_keys=False,allow_unicode=True),soul:merge_soul(soul.read_text(),(ROOT/"integrations/hermes/worker-routing.md").read_text())}
-    for name in ("worker-routing","browser-workflow"):
+    for name in ("worker-routing","browser-workflow","shared-context"):
         files[profile/"skills"/name/"SKILL.md"]=(ROOT/"integrations/hermes/skills"/name/"SKILL.md").read_text()
     for name in ("study-notes","video-production"):
         files[profile/"skills"/name/"SKILL.md"]=(ROOT/"pai_mcp/shared_skills"/name/"SKILL.md").read_text()+"\nOn Oracle read shared references through Personal AI MCP read_shared_skill and run all worker scripts remotely.\n"

@@ -1173,6 +1173,77 @@
       "supported_platforms": [
         "linux-x86_64"
       ]
+    },
+    {
+      "id": "binary-file-transfer",
+      "kind": "native-mcp",
+      "state": "implemented_not_deployed",
+      "scope": "files:read / files:write by direction",
+      "access": "file_transfer + get_task",
+      "doc": "docs/deployment/file-transfer.md",
+      "dependencies": [
+        "reviewed controller on worker",
+        "existing task API"
+      ],
+      "required_capabilities": [
+        "terminal"
+      ],
+      "supported_platforms": [
+        "linux"
+      ],
+      "version": "review13"
+    },
+    {
+      "id": "ssh-node-registry",
+      "kind": "native-mcp",
+      "state": "implemented_not_deployed",
+      "scope": "nodes:read; nodes:admin for management",
+      "access": "ssh_node_action; existing approved remote_ssh_admin for execution",
+      "doc": "docs/deployment/ssh-execution.md",
+      "dependencies": [
+        "owner-reviewed SSH target configuration"
+      ],
+      "required_capabilities": [],
+      "supported_platforms": [
+        "linux"
+      ],
+      "version": "review13"
+    },
+    {
+      "id": "shared-context",
+      "kind": "skill",
+      "scope": "context:read",
+      "state": "implemented_not_deployed",
+      "version": "review13",
+      "access": "read_shared_skill",
+      "description": "Selective shared project handoffs and safe worker routing.",
+      "required_capabilities": [],
+      "runtime_dependencies": [],
+      "supported_platforms": [
+        "any"
+      ],
+      "upstream_revisions": {
+        "coneale": "review13"
+      },
+      "doc": "integrations/hermes/skills/shared-context/SKILL.md"
+    },
+    {
+      "id": "worker-routing",
+      "kind": "skill",
+      "scope": "context:read",
+      "state": "implemented_not_deployed",
+      "version": "review13",
+      "access": "read_shared_skill",
+      "description": "Selective shared project handoffs and safe worker routing.",
+      "required_capabilities": [],
+      "runtime_dependencies": [],
+      "supported_platforms": [
+        "any"
+      ],
+      "upstream_revisions": {
+        "coneale": "review13"
+      },
+      "doc": "integrations/hermes/skills/worker-routing/SKILL.md"
     }
   ]
 }

@@ -137,3 +137,21 @@ Close the owned session before leaving. Do not infer authenticated-profile
 readiness from a synthetic fixture.
 
 For reusable Linux worker installation and capability checks, see [portable Linux browser workers](portable-linux-browser.md).
+
+
+## Profile isolation correction — 2026-12-25
+
+Browser-session locks are now per actual Chrome profile, not one global lock in
+the IPC directory. A disposable `--qa` session therefore no longer prevents the
+owner's persistent browser session from starting. The persistent owner profile
+remains exclusive to prevent concurrent Chrome processes from corrupting it.
+
+## Review 13 verification boundary
+
+Normal agent sessions lock their actual persistent profile. Disposable localhost QA
+sessions use unique profile directories and independent profile locks. They do not
+reuse authenticated personal profiles. A failed action is not success; retrieve the
+worker exit code/result and inspect a fresh snapshot. Separate browser authorization
+records in the owner console are **consent**, not proof of a live browser connection.
+Do not use their status to claim that a worker browser is running. Real desktop access
+uses the selected active compositor and does not require closing owner dialogs.

@@ -43,7 +43,7 @@ def test_external_brain_shared_memory_and_approval(tmp_path, monkeypatch):
         saved = c.post("/v1/context/workflows/stqa-notes", headers=headers, json=checkpoint)
         assert saved.status_code == 200, saved.text
         assert saved.json()["revision"] == 1
-        assert c.get("/v1/context/workflows/stqa-notes", headers=reader_headers).status_code == 404
+        assert c.get("/v1/context/workflows/stqa-notes", headers=reader_headers).status_code == 200
         assert c.get("/v1/context/workflows/stqa-notes", headers=headers).json()["record"]["pending"] == ["verify figures"]
         assert c.post("/v1/context/workflows/stqa-notes", headers=headers, json=checkpoint).status_code == 409
         checkpoint["revision"] = 1

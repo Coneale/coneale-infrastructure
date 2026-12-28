@@ -21,7 +21,7 @@ def test_workflow_revision_and_isolation(tmp_path):
     import json
     import pytest
     s=SQLiteStore(str(tmp_path/"workflow.db"))
-    record={"objective":"STQA report","status":"running","completed":["draft"],"next_action":"capture test evidence","references":["drive:file-id"],"task_ids":[],"revision":0}
+    record={"visibility":"client_private","objective":"STQA report","status":"running","completed":["draft"],"next_action":"capture test evidence","references":["drive:file-id"],"task_ids":[],"revision":0}
     first=s.save_workflow("client-a","owner","stqa-report",record)
     assert first["revision"]==1
     assert s.get_workflow("client-a","owner","stqa-report")["record"]["revision"]==1

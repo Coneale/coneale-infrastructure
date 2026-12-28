@@ -263,6 +263,7 @@ class SQLiteStore:
             }
             for column, definition in [
                 ("ephemeral", "INTEGER NOT NULL DEFAULT 0"),
+                ("access_revoked", "INTEGER NOT NULL DEFAULT 0"),
                 ("expires_at", "TEXT"),
                 ("allowed_modes_json", "TEXT NOT NULL DEFAULT '[\"AUTOMATIC\",\"BROWSER_ONLY\",\"FULL_DESKTOP\"]'"),
             ]:
@@ -457,7 +458,7 @@ class SQLiteStore:
                    architecture=excluded.architecture,ram_mb=excluded.ram_mb,tier=excluded.tier,
                    capabilities_json=excluded.capabilities_json,tailscale_ip=excluded.tailscale_ip,
                    node_token_hash=COALESCE(excluded.node_token_hash,nodes.node_token_hash),
-                   last_seen=excluded.last_seen,metadata_json=excluded.metadata_json,
+                   last_seen=excluded.last_seen,metadata_json=excluded.metadata_json,access_revoked=0,
                    ephemeral=excluded.ephemeral,expires_at=excluded.expires_at,
                    allowed_modes_json=excluded.allowed_modes_json""",
                 (
@@ -492,12 +493,12 @@ class SQLiteStore:
         return bool(secrets.compare_digest(row["node_token_hash"], self.token_hash(token)))
 
     def revoke_node(self, node_id: str) -> bool:
-        with self.connect() as db:
-            cur = db.execute(
-                "UPDATE nodes SET node_token_hash=NULL,last_seen=NULL WHERE node_id=?",
-                (node_id,),
-            )
-            return cur.rowcount > 0
+        from control_plane.node_lifecycle import mutate
+        return mutate(self, node_id)
+
+    def remove_node(self, node_id: str) -> bool:
+        from control_plane.node_lifecycle import mutate
+        return mutate(self, node_id, remove=True)
 
     def heartbeat(self, node_id: str, metadata: dict[str, Any] | None = None) -> bool:
         now = utcnow()
@@ -611,6 +612,7 @@ class SQLiteStore:
                     "tailscale_ip": row["tailscale_ip"],
                     "registered_at": row["registered_at"],
                     "last_seen": last,
+                    "access_state": "revoked" if row["access_revoked"] else ("enrolled" if row["node_token_hash"] else "not_provisioned"),
                     "ephemeral": ephemeral,
                     "expires_at": expires_at,
                     "expired": expired,
@@ -1535,7 +1537,7 @@ class SQLiteStore:
             "failed", "rejected", "expired", "cancelled",
         }:
             raise ValueError("workflow status is invalid")
-        req_vis = record.get("visibility", "client_private")
+        req_vis = record.get("visibility", "owner_shared")
         if req_vis not in {"client_private", "owner_shared"}:
             raise ValueError("workflow visibility must be client_private or owner_shared")
         for key, value in record.items():

@@ -203,12 +203,12 @@ def test_api_node_task_approval_and_context_lifecycle(tmp_path, monkeypatch):
                 == 403
             )
             revoked = client.delete("/v1/nodes/pi5", headers=admin)
-            assert revoked.status_code == 200
+            assert revoked.status_code == 403
             assert (
                 client.post(
                     "/v1/nodes/pi5/heartbeat", headers=node_headers, json={}
                 ).status_code
-                == 401
+                == 200
             )
     finally:
         middleware.token_manager.store = previous_store

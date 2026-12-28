@@ -80,11 +80,12 @@ test('InstaBox account OAuth, hosted MCP credential, and worker enrollment are s
   assert.match(server, /existing <span class="mono">instabox<\/span> execution worker is offline/);
 });
 
-test('execution node removal is owner-confirmed, registration-only, and protects primary/control-plane nodes', () => {
-  assert.match(server, /name="action" value="remove">Remove execution node/);
-  assert.match(server, /action==='remove'/);
-  assert.match(server, /paiApi\('\/v1\/nodes\/'\+encodeURIComponent\(nodeId\),'DELETE'\)/);
-  assert.match(server, /This does not shut down or erase the machine/);
+test('node revocation and permanent removal have distinct owner confirmation', () => {
+  assert.match(server, /value="revoke">Revoke access/);
+  assert.match(server, /value="remove">Permanently remove node/);
+  assert.match(server, /confirm_node_id/);
+  assert.match(server, /permanent\?'\/remove':'\/revoke'/);
+  assert.match(server, /Machine not shut down or erased/);
   assert.match(server, /tier==='primary_worker'/);
   assert.match(server, /'pi5'/);
 });

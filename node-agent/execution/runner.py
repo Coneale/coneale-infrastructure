@@ -265,6 +265,12 @@ class TaskRunner:
         op = task.get("operation")
         payload = task.get("payload") or {}
         timeout = task.get("timeout_seconds") or payload.get("timeout") or default_task_timeout_seconds()
+        if op == "file_transfer":
+            import json
+            # Fixed controller executes in the workspace owner context using the existing helper.
+            launcher = "import os,sys; p=os.path.expanduser('~/.local/bin/coneale-transfer'); os.execv('/usr/bin/python3',['/usr/bin/python3',p,sys.argv[1]])"
+            return self._run(["/usr/bin/python3", "-c", launcher, json.dumps(payload)],
+                             min(timeout, 120), on_output=on_output, cancel_event=cancel_event)
         if op == "exec":
             return self.run_command(
                 payload.get("argv"),

@@ -101,6 +101,6 @@ def test_plan(tmp_path):
     assert c["delegation"]["max_concurrent_children"] == 2
     assert "wait_seconds=30" in (ROOT/"integrations/hermes/worker-routing.md").read_text()
     assert {"browser","terminal","browser_vault"}<=set(c["agent"]["disabled_toolsets"])
-    assert len(files)==6 and all("scripts" not in str(f) for f in files)
+    assert len(files)==7 and all("scripts" not in str(f) for f in files)
     (p/"skills").symlink_to(p/"elsewhere")
     with pytest.raises(RuntimeError):m.plan(p)
