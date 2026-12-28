@@ -83,8 +83,8 @@ no bulk pruning; commits remain reachable from main.
 
 ## Final local verification
 
-- Complete Python suite:485 passed,6 skipped before the final additional direction-
-  authorization regression; affected transfer suite rerun after that correction.
+- Exact implementation commit86136eb: complete Python suite486 passed,6 skipped;
+  affected transfer/API runtime suite17 passed after the final scope correction.
 - Auth/frontend unit suite:80 passed; edge suite:8 passed.
 - Actual headed fixture and rendered SSH forms described above passed; screenshots
   inspected at390/1280px. The textarea sizing defect found in screenshots was fixed.
@@ -92,3 +92,11 @@ no bulk pruning; commits remain reachable from main.
   affected shell syntax and Node syntax pass. No separate typechecker/build target
   exists for these Python/vanilla-JS components; native services were not rebuilt.
 - Artifacts are local, sanitized fixtures only. No production acceptance is inferred.
+
+
+PR: https://github.com/Coneale/coneale-infrastructure/pull/81. Implementation commit
+86136eb0b45ba7441ff757850e802ea90072c665 passed CI52326303825 (all four jobs) and
+secret scan52326303786. The follow-up adds the already locally verified responsive
+browser fixture to the existing CI job. Shared handoff document:doc_6cf13d5607be975b;
+selective milestone indexed and owner_shared. Stable workflow-write tool is absent
+from the current connector; no successful checkpoint mutation is claimed.

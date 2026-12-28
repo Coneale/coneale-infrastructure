@@ -6,7 +6,7 @@ import {sshNodePanel} from '../src/ssh-node-ui.js';
 const require=createRequire(import.meta.url);
 const {chromium}=require(process.env.CONEALE_PLAYWRIGHT);
 const {html}=renderInteraction({title:'Coneale nodes',csrf:'local-fixture-only',body:sshNodePanel({ssh_nodes:[{target:'fixture-node',label:'Fixture CPU node',health:'unverified',policy:'read_only',enabled:false,allowed_client_ids:['fixture-client']}]},{devices:[{target:'fixture-node',host:'192.0.2.1'}]})});
-const browser=await chromium.launch({executablePath:'/usr/bin/google-chrome',headless:true});
+const browser=await chromium.launch({executablePath:process.env.CONEALE_CHROME||'/usr/bin/google-chrome',headless:true});
 try{
  await mkdir('/tmp/coneale-review13-evidence',{recursive:true});
  for(const width of [390,768,1280]){
